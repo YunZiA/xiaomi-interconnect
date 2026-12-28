@@ -256,6 +256,39 @@ impl FileTransferEngine {
                     bail!("发送过程中文件内容已发生变化，已中止提交（SHA-256 或长度与声明不一致）");
                 }
             }
+            if let Some(coordinator) = self.rate_coordinator() {
+                let wait = coordinator.acquire_outbound_budget(data.len());
+                if !wait.is_zero() {
+                    let deadline = tokio::time::Instant::now() + wait;
+                    while tokio::time::Instant::now() < deadline {
+                        if self.is_cancelled(&transfer_id) {
+                            let _ = write_express_socket_frame(
+                                &mut stream,
+                                &TlvExpressFrame::Bytes(TlvBytes {
+                                    version: 0,
+                                    data: super::protocol::encode_mishare_cancel_frame(
+                                        &transfer_id,
+                                    ),
+                                    msg_type: 0,
+                                }),
+                                session_key,
+                            )
+                            .await;
+                            info!(
+                                %transfer_id,
+                                "MiShare outbound transfer cancelled by user during rate pacing"
+                            );
+                            bail!("MiShare transfer cancelled by user");
+                        }
+                        let slice = deadline
+                            .saturating_duration_since(tokio::time::Instant::now())
+                            .min(std::time::Duration::from_millis(10));
+                        if !slice.is_zero() {
+                            tokio::time::sleep(slice).await;
+                        }
+                    }
+                }
+            }
             write_express_socket_frame(
                 &mut stream,
                 &TlvExpressFrame::Streamlet(TlvStreamlet {

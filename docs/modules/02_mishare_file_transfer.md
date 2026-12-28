@@ -2,10 +2,11 @@
 
 ## 小米电脑双身份局域网接收
 
-在「设置 → 设备互联」保持「小米电脑」和跨设备流转开启。在「网络与直连」打开「纯局域网接收」，首次点击「确认申请并开启」才会向小米申请第二份设备证书。手机和电脑需登录同一账号，并能在局域网内互相发现、访问。手机分享时选择名称带「（局域网）」的目标。手机可能缓存或合并名称，需结合电脑的监听状态和传输介质判定。
+在「设置 → 设备互联」保持「小米电脑」和跨设备流转开启。在「高级网络设置」打开「纯局域网接收」，首次点击「确认申请并开启」才会向小米申请第二份设备证书。手机和电脑需登录同一账号，并能在局域网内互相发现、访问。手机分享时选择名称带「（局域网）」的目标。手机可能缓存或合并名称，需结合电脑的监听状态和传输介质判定。
 
 - 主身份 `PC (4)` 保留原证书、发现、剪贴板、通知、投屏、互传收发和直连策略。手机选中原目标仍可能请求 P2P。副身份失败时不代替用户改选主目标。
 - 副身份 `OTHER_PC (21)` 使用独立设备 ID、证书、可信库和 KCP 端口。只在小米电脑主服务就绪时运行。关闭开关、停用跨设备流转、切换主身份或退出账号会停止接收端。再次启用复用该账号已签发的档案。
+- 停止时立即撤下副身份的拨号入口。若 SDK 清理超时，运行时保留旧引擎，直到确认停止后才允许重新监听。开关按账号保留用户的最新选择，主身份可以继续运行。若界面提示仍在停止，请稍后重试，无需重新申请证书。
 - 副身份只通过 mDNS 发现，物理同步不带 `wifi_capabilities` 或介质 32，可信同步的 `medium_types` 保持 0。只发布 `com.miui.mishare.connectivity:miLyraShare`，标志为 1，不带业务数据。认证后的 WLAN 互传支持 `pcmanager:miLyraShareTransfer` 和 `com.miui.mishare.connectivity:miLyraShareTransfer`，要求同账号认证与线路信任值 `0x30`。两者共用主身份的收件确认、保存目录和任务历史。支持本次连接协商的 Express 数据端口，不为副身份开放固定 TCP 入口。
 
 ### 兼容性与验收
@@ -18,7 +19,7 @@
 
 电脑建组时在成功应答 `Response(0).upgrade` 内携带 `ServerAvailable`，换钥后的新请求也遵循此规则。确认和宽限期满只交接监听，不重复下发独立升级帧。手机建组时仍可接收独立的加密建组参数。
 
-`WifiP2pConfig` 的字段 5 传信道号，不直接填写 MHz。优先查询虚拟接口，无法查询时只在恰有一个已连接的物理无线接口时使用其信道作提示，未知则填 0。物理接口信道可能与实际 GO 不同。字段 5 参考[社区协议定义](https://github.com/q1hangfpv/mi-hyperconnect-lite/blob/c7d1cafd1c0a252ae391ba7a0059428c0bf882c1/crates/proto/proto/lyra.proto#L252-L259)，字段 6 的设备类型和频段编码仍需真机复核。
+`WifiP2pConfig` 的字段 5 传信道号。Windows 按本次建组的 IPv4 地址定位虚拟接口，查询其实际工作频率并换算为信道号。主 Wi-Fi 可能与 GO 不同频，无法确认时填 0。字段 5 参考[社区协议定义](https://github.com/q1hangfpv/mi-hyperconnect-lite/blob/c7d1cafd1c0a252ae391ba7a0059428c0bf882c1/crates/proto/proto/lyra.proto#L252-L259)，字段 6 的设备类型和频段编码仍需真机复核。
 
 [Windows 11 与 HyperOS 4 的反馈](https://github.com/YunZiA/xiaomi-interconnect/issues/4#issuecomment-8101551474)显示，手机开始关联后仍可能遇到驱动拒绝（`status_code=12`）。如需单独试验手机建组，给后台进程设置 `MISHARE_WINDOWS_VIRTUAL_GO=0` 后重启，仍须满足主身份的直连和切网偏好。单网卡加入手机组可能打断主 Wi-Fi 约 3–5 秒。移除变量并重启可恢复默认的本地建组能力。该开关不影响副身份。
 
@@ -26,15 +27,15 @@
 
 业务引擎仍按 `miShareBasic` 归并服务别名，外部声明和线路目标独立配置。参考小米互联服务 Mac 4.0.5 静态资料，`com.xiaomi.hyperConnect` 声明 `miLyraShare`、`miLyraShareTransfer`、`miShareBasic`，其中发现数据为大端八字节整数 1。出站请求发送到 `com.miui.mishare.connectivity:miLyraShareTransfer`。本机应用为 `com.xiaomi.hyperConnect`，平台 5，WLAN 128，信任等级 48，线路协商 15 秒。手机小米互传 5.5.1 已接受正文 `pkg_name` 为 `com.miui.mishare.connectivity` 的请求。
 
-- 同网优先复用已认证的 WLAN 通道。MacBook 关闭独立 Express 监听、固定端口 TCP 回退及同网 `52020` 试探。通道不可用且未获异网许可时提示连接同一局域网。业务拒收或发送中断后不换线路重复发送。
+- 普通发送默认复用同网已认证 WLAN。关闭「同网始终优先局域网」后，可优先尝试保留主 Wi-Fi 的并发直连。「大文件直连」仅授权本批次在需要时临时切网。MacBook 关闭独立 Express 监听、固定端口 TCP 回退及同网 `52020` 试探。业务拒收或发送中断后不换线路重复发送。
 - 个人热点由用户开启并手动连接。系统已关联时，DHCP、设备发现和认证可能尚未完成。`runtime/sync/mishare/hotspot.rs` 在发送线程最多等 25 秒，要求当前热点操作仍有效、同一对端的认证 WLAN 地址与活动接口同网段。等待期间不拨原网缓存地址，不发起 P2P 升级。取消、关闭热点、重新开启或身份变更会终止旧任务。
 - 手机小米互传 5.5.1 在认证的控制通道上先发 Express 握手，数据端口与会话材料仅用于这次传输。互传控制帧仍通过加密的 KCP 通道发送，TCP 只接收或连接与该通道相同的本机及对端地址。收件端在确认前不读正文，不写文件。没有协商 Express 的原生对端仍可使用 KCP 文件流。
 - 协商后的 `STREAM_SND` 第 5 号字段为清单中的文件标签，长度 -1 时取清单值。每一片的正文、流编号、偏移和长度一起认证，零长度尾片须精确落在文件末尾。手机可能在收到同意后重复发出同一清单，同一连接只回应一次，避免手机重复启动流。新连接会重新审批。
 - 原生接收按本次清单逐一匹配文件标签和大小。流长度为 0 或 -1 时取对应文件的已确认大小，批量接收不依赖顺序或包编号。MacBook 每次确认都使用独立的本地进度标识，控制回复仍保留原任务号。
 - 加密流在下载目录中独占临时文件，文件名只能是单个分量。完整接收后校验可识别的十六进制 SHA-256，然后提交文件。并发同名文件依次使用带序号的新文件名，历史记录保留实际路径。只有提交成功才回送流成功帧，提交或摘要校验失败尝试回送 `state=4`。若文件已保存但回执丢失，保留文件并提示确认失败。
-- 仅 BLE 可用且已允许异网时，MacBook 先在 `miShareBasic` 上提交文件声明。手机小米互传 5.5.1 在加密逻辑应答后，可能单独用 V2 复用头返回代理开通通知。仅在路由已认证、目标与客户端编号匹配、代理有效且协商字段长度正确时处理这个通知。文件请求与收件答复仍须通过本轮认证。等待超时会标出当前阶段，通知流结束单独报告。
-- 参考小米互联服务 Mac 4.0.5 的 `createBleChannel` 与 `createP2PChannel`，应用分开处理控制和数据通道。手机同意收件后，应用在同一条 GATT 连接上向 `miLyraShareTransfer` 独立请求介质 32，把 `ServerQuery` 放在新请求里。已连通的 Basic 通道不再接收裸升级查询。直连交接须匹配新逻辑连接的编号、双方地址和已认证的网络参数，沿用本轮客户端与已确认的任务。切网确认独立于收件确认。同网互传仍用 128，电脑兼容模式保留原有协商方式。
-- WLAN 根请求、子路由、BLE 双向升级及最终入组均检查宿主策略。强制 P2P 参数不能绕过禁止切网。macOS 驱动在扫描后、后备命令及 DHCP 等待时复查许可，撤销、超时或失败释放关联。只清理能确认是本次产生的临时首选项，不重启射频，不抢占用户手动连接的其他网络。
+- 选择直连时，MacBook 先在 `miShareBasic` 上提交文件声明。手机小米互传 5.5.1 在加密逻辑应答后，可能单独用 V2 复用头返回代理开通通知。仅在路由已认证、目标与客户端编号匹配、代理有效且协商字段长度正确时处理这个通知。文件请求与收件答复仍须通过本轮认证。等待超时会标出当前阶段，通知流结束单独报告。
+- 参考小米互联服务 Mac 4.0.5 的 `createBleChannel` 与 `createP2PChannel`，应用分开处理控制和数据通道。手机同意收件后，应用在同一条 GATT 连接上向 `miLyraShareTransfer` 独立请求介质 32，把 `ServerQuery` 放在新请求里。已连通的 Basic 通道不再接收裸升级查询。直连交接须匹配新逻辑连接的编号、双方地址和已认证的网络参数，沿用本轮客户端与已确认的任务。由于此时已发出收件请求，后续建组或握手失败也不能再从 WLAN 请求一次。
+- WLAN 根请求、子路由、BLE 双向升级及最终入组均检查宿主策略。协议要求 P2P 本身不构成切网许可。macOS 驱动在扫描后、后备命令及 DHCP 等待时复查许可，撤销、超时或失败释放关联。只清理能确认是本次产生的临时首选项，不重启射频，不抢占用户手动连接的其他网络。
 
 ### 验证记录
 
@@ -59,7 +60,7 @@
 > 涉及关键源码：
 > - `src/services/file_transfer/protocol.rs`：`MiShareFileSendProtocol` 信封、`MiShareFileSendRequest`、Express TLV 帧编解码与 SHA-256 校验
 > - `src/services/file_transfer/engine/`：双向传输引擎（`mod.rs` 状态与分块、`inbound_tcp.rs` 入站监听、`outbound_express.rs` Express 通道、`outbound_kcp.rs` Continuity KCP 通道）
-> - `src/runtime/sync/mishare.rs`：路由调度器（KCP → Express TCP → BLE GATT；P2P KCP 为 GATT 内升级）
+> - `src/runtime/sync/mishare.rs` 与 `mishare/ble.rs` 负责出站选路和 GATT 协商。Wi-Fi Direct 通过 GATT 协商后使用 KCP 传输正文。
 > - `src/services/file_transfer/ble_gatt.rs`：BLE GATT 流式分块传输与 ATT WriteRequest 硬件确认流控
 > - `src/platform/wifi_p2p/` 与 `interconnect-sdk/crates/interconnect-driver-{linux,windows,macos}/src/wifi_p2p/`：NetworkManager / Windows WLAN / macOS `CoreWLAN` 临时网络关联、能力探测及恢复守卫（平台桥接位于 `src/platform/wifi_p2p/mod.rs`，原生实现位于 SDK 驱动 crate）
 > - SDK Core 的 `transport/p2p/` 负责介质协商，`session/p2p/` 负责 KCP 会话与通道交接，应用 `src/runtime/p2p_services.rs` 提供准入与保活策略
@@ -70,36 +71,58 @@
 
 ## 1. 业务全景与路由拓扑
 
-小米互传（MiShare / 隔空投送）支持电脑（Linux / Windows）与小米手机/平板之间的大文件互投。路由是**顺序尝试**，不是三路并发竞速：
+### 本次使用大文件直连
+
+在「小米互传」点击「大文件直连」，阅读切网提示后点选手机并选择文件，或将文件拖到手机卡片。可一次选择多个文件，不按大小自动切网。已有待发送文件时，先选直连再点设备即可发送。取消选择、离开页面、切换账号或设备身份后，需要重新选择直连。
+
+两端须开启蓝牙和 Wi-Fi。即使同网且已选择局域网优先，本批文件也只走 Wi-Fi Direct。蓝牙用于认证和协商。网卡支持时可用独立接口并发，必要时电脑会暂时断开当前 Wi-Fi，加入手机建立的临时组。完成、失败或取消后，驱动释放临时连接并尝试恢复原网络。实际能否建组、恢复及传输速度取决于手机、网卡和系统。不会自动连接个人热点。
+
+「仅使用局域网」和禁用 P2P 仍然有效。直连不可用时停止发送，不会经普通 WLAN 或蓝牙重发。下一批普通发送、投屏和入站收件仍按原设置处理。
+
+### 普通发送
+
+要在同网时优先尝试无损并发直连，在「设置 → 设备互联 → 网络与直连」选择「智能连接」，在「高级网络设置」关闭「同网始终优先局域网」。此开关按设备身份保存，不授予主 Wi-Fi 切换权限。
+
+电脑向手机发送时，先检查 WLAN 认证路由。同网优先直连要求蓝牙端点通过准入、主 Wi-Fi 可监测、驱动允许独立接口并发且未触发熔断。对仅由驱动声明支持、尚未实测通过的能力，应用在主网保护下尝试建链。显式热点和指定 IP 的 Express 路径沿用原有选路。没有并发条件时使用可用的 WLAN，不因文件大小或传输速度中途重发。
+
+电脑及平板身份先协商直连，再请求手机收件。直连不可用且请求尚未发出时，检查原 WLAN 对端证书仍匹配后回退一次，日志显示 `P2P → WLAN`。这次协商不会把文件正文交给蓝牙。MacBook 身份先请求收件，再建立直连。所有身份发生认证失败、取消、账号或运行代次变更、已发出收件请求时均停止改路。
 
 ```mermaid
 graph TD
-    Start[用户发起文件投送] --> KCP[一级: 局域网 KCP<br/>com.miui.mishare.connectivity:miShareBasic]
+    Start[发送文件] --> Mode{本次选择大文件直连?}
+    Mode -->|是| Only[蓝牙认证并协商直连]
+    Only -->|成功| P2P
+    Only -->|不可用| Stop[结束本次发送]
+    Mode -->|否| Choice{已认证 WLAN 可用且优先并发直连?}
+    Choice -->|是| Direct[蓝牙协商并发直连]
+    Direct -->|直连成功| P2P[直连 KCP]
+    Direct -->|请求前介质不可用| KCP[已认证 WLAN]
+    Choice -->|否| KCP
     KCP -->|成功| Done[continuity_kcp]
-    KCP -->|失败| Express{已知对端 IP?}
-    Express -->|是| TCP[二级: ExpressChannel TCP<br/>TlvExpressFrame 握手 + Streamlet]
+    KCP -->|请求前不可用且尚未尝试直连| Express{显式指定 IP 且支持 Express?}
+    Express -->|是| TCP[ExpressChannel TCP]
     TCP -->|成功| Done2[express_channel]
-    TCP -->|失败| BLE
-    Express -->|否| BLE[三级: BLE GATT 代理通道]
-    BLE -->|channel_desc = Wi-Fi 直连| P2P[GATT 内升级为 P2P KCP]
+    TCP -->|建连失败且允许回退| BLE
+    Express -->|否且允许回退| BLE[BLE GATT 代理通道]
+    BLE -->|直连成功| P2P
     P2P --> Done3[continuity_p2p_kcp]
     BLE -->|普通 GATT 流| Done4[continuity_ble_gatt]
 ```
 
 ### 通道定义与端口
 
-1. **Wi-Fi KCP（一级通道）**：
+1. **WLAN KCP**：
    - 入站监听广播端口固定为 UDP **52117**（`discovery::mdns::FIXED_INBOUND_KCP_PORT`），手机缓存该端口并会持续重试；
    - 会话级 KCP 监听器在 `52118..=52160` 内轮转申请物理 UDP 端口租约，区间耗尽时沿用内核动态分配回退，通过 `ResponseOfPeerPort` 通告端口（`interconnect-core::channel_rpc`）；已连接数据会话继续持有租约。原固定区间循环在启用 `SO_REUSEADDR` 时可能使并发监听器共享端口，现已由本地并发协商测试覆盖；手机真机兼容性仍待复验；
    - 出站时遍历对端 mDNS 广播的 `kcp_socket_addresses()`。
-2. **ExpressChannel TCP（二级通道）**：
+2. **ExpressChannel TCP**：
    - 默认端口 `14930`（`file_transfer::protocol::DEFAULT_FILE_TRANSFER_PORT`）；
    - 入站 Express 监听器使用 `14931..=14960` 并在末尾回绕（`services::file_transfer::channel_inbound`）；
    - `14929` 是剪贴板兼容 TCP 端口（`host::config::sync_port`），**不是** ExpressChannel。
-3. **BLE GATT（三级通道）**：
+3. **BLE GATT**：
    - 通过 BlueZ/WinRT 写入手机 `miShareBasic` GATT 服务，采用 ATT `WriteOp::Request` 逐包确认，收发进度 1:1 对齐；
-   - 当 GATT 流解析出 `channel_desc == "Wi-Fi 直连"` 时，表示已在其内部升级为 Wi-Fi P2P KCP，最终标签记为 `continuity_p2p_kcp`；否则记为 `continuity_ble_gatt`。
-   - Wi-Fi P2P 由 `platform::wifi_p2p` 建组：Linux 使用 NetworkManager (`nmcli`)；Windows 优先通过 WinRT `WiFiDirectAdvertisementPublisher`（Autonomous GO + LegacySettings）在 Wi-Fi Direct 虚拟网卡上建组（不切换主物理 Wi-Fi），并经 IP Helper 做非 APIPA（拒绝 `169.254.0.0/16`）IPv4 网关自检，若被系统中止或 2.2 s 内未获得有效私网网关则立即 RAII 停播并自动回退至 `wlanapi` 临时 profile + `WlanConnect` 客户端入组。当前虚拟网卡选址/凭据单测与协议层回环测试已覆盖，Windows 真机实测仍待验证，见 [Windows 实施方案](../windows_wifi_direct_implementation_plan.md)。
+   - 本机建组和独立客户端入组成功后，文件通道均记为 `continuity_p2p_kcp`。只有实际用蓝牙发送正文才记为 `continuity_ble_gatt`。
+   - Linux 通过独立虚拟接口建组或并发入组。Windows 通过 WinRT `WiFiDirectAdvertisementPublisher` 在虚拟网卡建组，并通过 IP Helper 排除不可用网关。建组失败会释放虚拟接口，同网并发尝试不会退到物理网卡入组。Windows 真机实测仍待验证，见 [Windows 实施方案](../windows_wifi_direct_implementation_plan.md)。
 
 实际写入传输记录的标签：`continuity_kcp`、`express_channel`、`continuity_p2p_kcp`、`continuity_ble_gatt`。
 
@@ -150,6 +173,24 @@ NetworkManager 选项语义参考 [1.46.2 nmcli 手册](https://www.networkmanag
 |---|---|---|
 | `WIFI_CAPABILITIES_BASE` | `0x0018_B0EF` | 原生抓包值 `0x0078_BCEF` 去掉 P2P 四位后的基数 |
 | `WIFI_CAPABILITIES_P2P_BITS` | `0x0060_0C00` | `bit10` / `bit11` 使能门 + `bit21` / `bit22` 能力标志 |
+
+### 单网卡并发直连策略、闭环限速与物理链路共享
+
+完整规范见[《单网卡并发直连适配实施方案》](../single_nic_concurrent_direct_plan.md)。当前分支已完成以下策略与传输机制落地及离线单元测试覆盖（多品牌真机并发表现仍待阶段 10 实测）：
+
+1. **`WifiDirectMode` 三档单源网络策略**（替代旧版分散的切网布尔值镜像；业务服务层严禁直接读取切网偏好静态截断 `WlanChannelProfile`，由 `scripts/check_arch.sh` 静态门禁强制约束）：
+   - **`LanOnly`（仅使用局域网）**：严格只允许局域网路径（复用已认证链路与同网 WLAN / Express TCP），**零 P2P 建组/入组、零 BLE GATT 文件传输回退**；无可用局域网路由时立即快速失败并提示接入同一局域网，剪贴板/通知/响铃等轻量蓝牙业务不受影响。
+   - **`ConcurrentOnly`（智能连接 · 默认不断网）** 普通任务仅尝试不打断主 Wi-Fi 的并发直连（`STA + GO` / `STA + 独立 P2P GC`）。同网默认优先局域网，可在高级设置中调整顺序。「大文件直连」仅允许本次选中的出站互传任务临时加入手机直连组，不改变本模式或其他任务的权限。
+   - **`AllowSwitch`（允许切换网络）**：在局域网与无损并发均不可用时，允许经显式授权临时切入手机 GO 并在传输结束后于安全前提下恢复原 Wi-Fi。
+2. **动作级切网门控与虚拟 GO 失败零 15 秒黑洞**：
+   - `WifiP2pDriver::switches_primary_wifi_for(P2pAction)` 按具体动作（`HostAutonomousGo`、`JoinConcurrentGc`、`JoinLegacySwitchSta`）精确判定是否打断主 Wi-Fi，避免驱动静态布尔把虚拟 GO 失败后的物理入组误判为「免切网」。
+   - `RouteStage::PreparingLocalP2pGo` 建组失败或超时准备回退时，先调用 `allow_client_join_for_service` 校验该业务是否允许入组。没有获准的入组动作时，不向手机回发 `can_be_client = true`，避免诱发手机建组后空等。
+   - 小米电脑可启用[类型 21 副身份](#小米电脑双身份局域网接收)。副身份固定使用 `LanOnly`，主身份的三档网络模式和单次大文件直连授权均不会改变副身份的策略。
+3. **闭环限速与入站窗口反压**：
+   - `TransferRateCoordinator` 复用 `BulkStreamController` 的双桶 `min_rtt_us`、`srtt_us` 与重传信号实施低优先级退让（类 LEDBAT 策略），在主网拥塞或妙享投屏处于 `Streaming` 时自动下调文件互传带宽配额并在恢复空闲后平滑回升。
+   - 出站（桌面 → 手机）由统一令牌桶同时覆盖 KCP 文件流（`EncryptedChannelStream::send_from_reader`）与 Express TCP（`outbound_express.rs`）；入站（手机 → 桌面）**严禁**写盘前简单 `sleep` 阻塞，而是通过动态收敛 KCP 接收通告窗口与 Express TCP 套接字读取节拍实施平滑反压，避免触发手机端 KCP 重传风暴。
+4. **同对端物理直连共享**：
+   - `P2pPolicy` 与 `src/runtime/p2p_services.rs` 按已认证对端维护活跃物理直连的引用计数租约：同一手机已通过虚拟 GO 或并发直连建立物理链路时，互传与投屏直接复用同一物理地址并各自保持独立加密逻辑通道；仅当该对端全部关联业务均结束后，才按空闲宽限期回收虚拟网卡与 P2P 租约。
 ---
 
 ## 2. 手机互传协议规范
@@ -235,7 +276,12 @@ Express 通道（`libmiexpress-jni.so` / `ExpressChannelImpl`）的 TCP 流帧�
 
 ### 2.5 分块与流式传输参数
 
-- **Continuity KCP 文件流（`Packet::FromFile`）**：严格保留 `miShareBasic` 物理/逻辑握手与 `Packet::FromFile` 线协议不变（业务层分块 `CHANNEL_FILE_DATA_CHUNK_LEN = 64_592` 字节 = 48 个 KCP PUSH 分段，加密分片明文上限 `CHANNEL_FRAGMENT_PLAINTEXT_LEN = 65_244` 字节）；待对端返回流接受帧后在发送侧本地启用 `enable_bulk_stream_mode()`（`fast_resend = 5`、`min_rto_ms = 60`）+ `wait_for_bulk_send_slot()`：初始水位固定为 `XIAOMI_KCP_STREAM_HIGH_WATERMARK = 24` 段，通过 `BulkStreamController`（`wire/kcp/bulk_control.rs`）结合「BDP 自适应窗口（上限 `1280` 段且受对端 `rmt_wnd` 约束）+ 随有效窗口伸缩的 ACK 令牌桶（不再用旧版 84 段硬顶丢弃批量 ACK）+ 基于时间的微突发平滑（`>= 250 us` 分块间隔，避免大批量 ACK 到达时背靠背冲爆 Android 默认 `rmem_default = 212_992` B 的约 85 包接收上限）」协同调度，直接解析入站 KCP `CMD_ACK` 时间戳计算单批最小 RTT、双桶滑动 `min_rtt`（5s/10s）与对端 ACK 批处理间隔 `ack_gap`，并区分真实拥塞/缓冲溢出丢包与偶发空口随机丢包；发送槽与 ACK 排空的 30 秒超时按真实 ACK 推进（待发分段数严格下降）动态顺延，避免慢速但持续前进的链路误超时；底层 UDP 套接字配置 4 MiB 收发缓冲、对 `WouldBlock` 与 macOS `ENOBUFS` / Windows `WSAENOBUFS` 做有界重试，并通过 `poll`（Unix）/ `WSAPoll`（Windows）与亚毫秒平滑等待驱动唤醒；流式发送与排空期间实时消费对端发来的 `FileSendCancel` / `FileSendError` / `state=4` 立即中止，同时经 `HashingReader` 边发边校验实际传输字节的 SHA-256，在发出 `state=3` 提交帧前发现文件被替换则发送 `state=4` 中止；流结束发送 `state=3` 后留出 60 秒终态确认窗口；
+- **Continuity KCP 文件流（`Packet::FromFile`）**保留 `miShareBasic` 物理与逻辑握手和文件线协议。标准业务块为 `CHANNEL_FILE_DATA_CHUNK_LEN = 64_592` 字节，对应 48 个 KCP PUSH 分段，加密分片明文上限为 `CHANNEL_FRAGMENT_PLAINTEXT_LEN = 65_244` 字节。
+  - 对端接受文件流后，发送端启用 `enable_bulk_stream_mode()`，通过 `wait_for_bulk_send_slot()` 控制入队。`BulkStreamController` 的初始水位为 24 段，最高 1280 段，并受对端 `rmt_wnd` 和共享配额约束。ACK 额度随有效水位变化。分块节拍最短为 250 微秒，减少连续突发对小接收缓冲的压力。
+  - 发送端从 `CMD_ACK` 时间戳提取批次最小 RTT，通过两个 5 秒桶更新近期最低 RTT，并观测 ACK 间隔。低延迟慢启动按最新窗口探测带宽，稳态按相邻窗口的总交付量和总耗时估速。突发重传触发退让后，至少等待一个平滑 RTT 且不少于 15 毫秒再扩窗。
+  - 快速重传阈值保持 `fast_resend = 5`。本地重传超时下限默认为 60 毫秒。待发和未确认的分段合计达到 192 段，且过去 60 毫秒没有单次 1～4 段的零星重传时，下限提高至 100 毫秒，降低短暂积压引发的整批重传风险。下限用于后续 ACK 更新，不改写已发分段的截止时间。
+  - 发送槽与 ACK 排空的 30 秒超时随待发分段数下降而顺延。UDP 套接字配置 4 MiB 收发缓冲，对 `WouldBlock`、macOS `ENOBUFS` 和 Windows `WSAENOBUFS` 做有界重试，使用 `poll`（Unix）、`WSAPoll`（Windows）及亚毫秒等待驱动唤醒。
+  - 流式发送和排空期间收到 `FileSendCancel`、`FileSendError` 或 `state=4` 立即中止。`HashingReader` 校验实际发送字节的 SHA-256，提交前发现文件被替换时发送 `state=4` 中止。发送 `state=3` 后留出 60 秒终态确认窗口。
 - **ExpressChannel / `ExpressDataSocket` TCP 流**：Streamlet 载荷 `EXPRESS_STREAMLET_CHUNK_SIZE = 128 KiB`，监听套接字在 `bind()`/`listen()` 前即预设 4 MiB `SO_RCVBUF` 以确保 `SYN-ACK` 协商充足的 RFC 7323 窗口缩放因子（`WSOPT`），连接建立后启用 `TCP_NODELAY`，接收线程复用会话级 `Aes256Gcm` 在环形游标缓冲内原地解密（`decrypt_express_data_payload_in_place`）；
 - **流式磁盘 I/O 与同盘原子落盘**：出站（KCP / Express / BLE GATT）统一通过 `BufReader` + `read_full_chunk` 顺序流式读取，不将整份文件读入内存（流式互传上限 `MAX_MISHARE_STREAM_FILE_LEN = 64 GiB`）；入站（`ExpressDataSocket` 与 KCP `Packet::FromFile`）通过 1 MiB `BufWriter` 直接写入下载目录同盘 `.mishare_inbound_*.part`，刷盘关闭句柄后优先同目录 `rename` 提交（跨挂载点自动回退 `copy`）；
 - **内部测试管道参数**：`DEFAULT_CHUNK_SIZE = 512 KiB`，元数据校验上限 `chunk_size ≤ 4 MiB`（`FileTransferMetaRequest::validate`）。
@@ -270,6 +316,7 @@ sequenceDiagram
     end
 ```
 
+- KCP 文件流在最后一个数据块的全部分片入队后，保留本次流的首个有效 `state=3` 确认。即使确认先于本地提交到达，发送端仍要校验 SHA-256、发送提交帧并等待 KCP 确认全部分段。排空期间的取消、错误或 `state=4` 仍会中止发送。只有缺少流确认时才继续等待，最长 60 秒。相关时序由[回环测试](../../interconnect-sdk/crates/interconnect-core/src/channel_rpc/stream/confirmation_tests.rs)覆盖。
 - 进度通过 `mishare.transfers` 的 `TransferProgress` 暴露（`total_bytes`/`transferred_bytes`/
   `total_chunks`/`received_chunks`/`is_complete`/`phase`/`transport_channel`）。同一个任务 ID 贯穿 WLAN、Express 或 BLE 介质选择，`phase` 区分连接、等待许可、传输、等待完成确认、完成、失败、取消和结果未知。出站完成必须基于对端明确的流级接收确认（`Packet::FromFile state=3` / `STREAM_RCV_END(status=0)`）并在发送且刷出 `FileSendComplete` 后收到匹配的 `FileSendCompleteResponse`（10 秒超时），或明确观测到对端主动关闭连接/路由（`CloseReason::PeerClosed` 或底层传输 EOF/Reset）；通道仍打开但超时未回、或本地取消/运行时停止/账号切换/路由撤销均不得宣布成功，进入 `AwaitingConfirmation` → `OutcomeUnknown` 或失败态。
 - 手机明确拒绝接收时，任务保持 `phase=failed` 并携带 `rejected=true`。旧记录缺少该字段时按普通失败处理。桌面通过 [Application API](12_application_api.md) 订阅任务变更，按任务 ID 合并进度，拒收对应 `AppError::TransferRejected`。
@@ -346,7 +393,6 @@ RUST_LOG=info,xiaomi_interconnect::services::file_transfer=debug,xiaomi_intercon
   ./target/release/xiaomi_interconnect
 ```
 
-- KCP 成功：`MiShare background transfer completed` 且 `transport=continuity_kcp`。
-- KCP 失败后回退：`MiShare Continuity KCP transfer attempt failed` → `express_channel` 或
-  `continuity_ble_gatt` / `continuity_p2p_kcp`。
+- `MiShare background transfer completed` 中，`transport=continuity_kcp` 对应 WLAN，`transport=continuity_p2p_kcp` 对应直连。
+- 直连在请求收件前不可用且原 WLAN 仍有效时，可在本次传输的回退记录中看到 `P2P → WLAN`。
 - 全部失败：`MiShare background transfer failed`，同时 `last_error` 记录「隔空互传发送失败」。

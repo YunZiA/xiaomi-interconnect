@@ -133,6 +133,12 @@ pub struct CloudMediaView {
     pub small_thumb_url: String,
     pub large_thumb_url: String,
     pub local_thumb_path: Option<PathBuf>,
+    /// 仅供当前同步预取使用，封装信息不经 IPC 传递。
+    #[serde(skip)]
+    pub(crate) thumb_info: Value,
+    /// 受保护的缩略图只在当前会话传递，使用 Base64 限制 JSON 帧开销。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) session_thumb: Option<String>,
     pub local_download_path: Option<PathBuf>,
 }
 
@@ -147,11 +153,39 @@ pub struct CloudTransferTaskView {
     pub local_path: Option<PathBuf>,
 }
 
+/// 仅描述本轮同步。沿用旧快照的 `sync_errors` 模块名列表，新增字段缺失时不推断失败原因。
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CloudSyncErrors {
+    #[serde(rename = "sync_errors")]
+    pub modules: Vec<String>,
+    /// 需要可信设备验证的模块，不包含仅要求调整请求头的模块。
+    pub e2ee_modules: Vec<String>,
+    /// 至少一个失败模块沿用了当前账号的非空数据。
+    pub retained_cache: bool,
+    /// 本轮未取得加密状态，普通内容只能沿用同账号旧缓存，禁止用本轮结果覆盖磁盘。
+    #[serde(default)]
+    pub(crate) content_unconfirmed: bool,
+}
+
+/// 同一账号内，只有相同的可读状态才可合并本地编辑或复用预览。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum CloudContentScope {
+    #[default]
+    Plain,
+    Locked,
+    Authorized(u64),
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CloudSnapshot {
     pub user_id: String,
     pub synced_at_ms: i64,
+    /// 受保护快照仅供当前会话展示，禁止序列化到普通磁盘缓存。
     pub e2ee_enabled: bool,
+    /// 仅已授权的快照携带本次授权的随机标识，普通缓存和锁定状态均为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) authorization_id: Option<u64>,
     pub quota: CloudQuotaView,
     pub find_devices: Vec<CloudFindDeviceView>,
     pub todos: Vec<CloudTodoView>,
@@ -165,7 +199,49 @@ pub struct CloudSnapshot {
     pub deleted_medias: Vec<CloudMediaView>,
     #[serde(default)]
     pub transfers: Vec<CloudTransferTaskView>,
-    /// 本次同步未成功的模块；这些模块的数据仍沿用旧快照。
-    #[serde(default)]
-    pub sync_errors: Vec<String>,
+    #[serde(flatten)]
+    pub sync_errors: CloudSyncErrors,
+}
+
+impl CloudSnapshot {
+    /// 缺少授权标识的受保护结果不能用于恢复编辑器，关闭提示也不会解锁。
+    pub(crate) fn content_scope(&self) -> CloudContentScope {
+        if !self.sync_errors.e2ee_modules.is_empty() {
+            CloudContentScope::Locked
+        } else if let Some(id) = self.authorization_id {
+            CloudContentScope::Authorized(id)
+        } else if self.e2ee_enabled {
+            CloudContentScope::Locked
+        } else {
+            CloudContentScope::Plain
+        }
+    }
+
+    /// 一次授权覆盖所有内容业务，任一分支发现失效都要撤回其他分支已返回的明文。
+    pub(crate) fn lock_content(&mut self) {
+        self.clear_content();
+        self.e2ee_enabled = true;
+        self.authorization_id = None;
+        for name in ["待办", "笔记", "已删除笔记", "相册", "已删除相册"] {
+            let errors = &mut self.sync_errors;
+            if !errors.modules.iter().any(|m| m == name) {
+                errors.modules.push(name.into());
+            }
+            if !errors.e2ee_modules.iter().any(|m| m == name) {
+                errors.e2ee_modules.push(name.into());
+            }
+        }
+    }
+
+    /// 授权失效时，独立的配额与查找设备仍可使用。
+    pub(crate) fn clear_content(&mut self) {
+        self.todos.clear();
+        self.note_folders.clear();
+        self.notes.clear();
+        self.deleted_notes.clear();
+        self.albums.clear();
+        self.medias.clear();
+        self.deleted_medias.clear();
+        self.transfers.clear();
+    }
 }

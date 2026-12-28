@@ -1,7 +1,42 @@
 mod inbound_fallback;
+mod local_close_reap;
 mod p2p_upgrade_tests;
 
 use super::*;
+use crate::{
+    channel_rpc::ChannelRpcServer,
+    service_contract::registry::WlanChannelProfile,
+    session::shared_routes::send_subroute_accept_response_with_upgrade,
+    transport::p2p::P2P_MEDIUM_TYPE,
+    wire::{
+        logical_channel::{encode_connected_payload_v2, encode_protocol_miconnect_frame},
+        netbus_frame::{
+            request_inner_frame, response_ack_inner_frame, upgrade_inner_frame,
+            LogiConnResponseAckFrame, LogiConnServerQueryFrame, LogiConnUpgradeFrame,
+        },
+    },
+};
+
+/// 为测试端 `auth` 分配 `N` 个不与本端根线路 `route_ids().0` 冲突的非零子路由 `local_id`。
+fn test_subroute_local_ids<const N: usize>(auth: &AuthenticatedWlan) -> [u8; N] {
+    let root_local = auth.route_ids().0;
+    let mut iter = (1..=u8::MAX).filter(|&id| id != root_local);
+    std::array::from_fn(|_| iter.next().expect("测试子路由 local_id 耗尽"))
+}
+
+/// 按 `auth` 记录的对端根线路 `route_ids().1` 分配 `N` 个不冲突的模拟对端子路由 `peer_id`。
+fn test_peer_subroute_ids<const N: usize>(auth: &AuthenticatedWlan) -> [u8; N] {
+    let root_peer = auth.route_ids().1;
+    let mut iter = (1..=u8::MAX).filter(|&id| id != root_peer);
+    std::array::from_fn(|_| iter.next().expect("测试对端子路由 peer_id 耗尽"))
+}
+
+/// 分配 `N` 个从 `base` 起递增且不与根线路 `route_ids().2` 冲突的非零 `logi_conn_id`。
+fn test_subroute_conn_ids<const N: usize>(auth: &AuthenticatedWlan, base: u32) -> [u32; N] {
+    let root_conn = auth.route_ids().2;
+    let mut iter = (base..=u32::MAX).filter(|&id| id != 0 && id != root_conn);
+    std::array::from_fn(|_| iter.next().expect("测试子路由 logi_conn_id 耗尽"))
+}
 use crate::{
     channel_rpc::{receive_encrypted_business_packet_with_fallback, send_encrypted_packet,
         unwrap_packet_bytes, wrap_packet_bytes},
@@ -1348,7 +1383,7 @@ fn hyperos_outbound_empty_reciprocal_service_and_plain_v2_port_response_succeed(
             keys: auth.keys().clone(),
             request: None,
             used_fallback_auth: false,
-            stage: RouteStage::AwaitingPort(dummy_client),
+            stage: RouteStage::Handshaking(AuthPhase::AwaitingPort(dummy_client)),
             sender: None,
             lease: None,
             alive: Arc::new(AtomicBool::new(true)),
@@ -1378,7 +1413,7 @@ fn hyperos_outbound_empty_reciprocal_service_and_plain_v2_port_response_succeed(
             keys: auth.keys().clone(),
             request: None,
             used_fallback_auth: false,
-            stage: RouteStage::AwaitingPort(ChannelRpcClient::new()),
+            stage: RouteStage::Handshaking(AuthPhase::AwaitingPort(ChannelRpcClient::new())),
             sender: None,
             lease: None,
             alive: Arc::new(AtomicBool::new(true)),

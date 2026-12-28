@@ -47,11 +47,11 @@ impl RemoteFileService {
         let dev_id_owned = canonical_peer_key(raw_device_id);
         let device_id = dev_id_owned.as_str();
         let state = self
+            .session
+            .read()?
             .devices
-            .read()
-            .unwrap()
             .get(device_id)
-            .cloned()
+            .map(|ctx| ctx.state.clone())
             .ok_or_else(|| anyhow!("未找到设备 {device_id}"))?;
         if state.peer_ip.is_empty() {
             bail!("当前未建立与手机的局域网连接，无法挂载手机存储");
@@ -68,12 +68,12 @@ impl RemoteFileService {
             Err(err) => {
                 let safe_err = Self::redact_mount_secret(&err.to_string(), &samba.password);
                 warn!(%device_id, error = %safe_err, "系统原生 SMB 挂载失败");
-                let mut guard = self.devices.write().unwrap();
-                if let Some(s) = guard.get_mut(device_id) {
-                    if s.peer_ip == state.peer_ip && s.samba_info.as_ref() == Some(samba) {
-                        s.local_mount_path = None;
-                        s.last_error = Some(safe_err.clone());
-                        s.updated_at_ms = unix_ms_i64();
+                let mut session = self.session.write()?;
+                if let Some(ctx) = session.devices.get_mut(device_id) {
+                    if ctx.state.peer_ip == state.peer_ip && ctx.state.samba_info.as_ref() == Some(samba) {
+                        ctx.state.local_mount_path = None;
+                        ctx.state.last_error = Some(safe_err.clone());
+                        ctx.state.updated_at_ms = unix_ms_i64();
                     }
                 }
                 bail!("{safe_err}");
@@ -81,12 +81,12 @@ impl RemoteFileService {
         };
 
         {
-            let mut guard = self.devices.write().unwrap();
-            if let Some(s) = guard.get_mut(device_id) {
-                if s.peer_ip == state.peer_ip && s.samba_info.as_ref() == Some(samba) {
-                    s.local_mount_path = Some(mount_target.clone());
-                    s.last_error = None;
-                    s.updated_at_ms = unix_ms_i64();
+            let mut session = self.session.write()?;
+            if let Some(ctx) = session.devices.get_mut(device_id) {
+                if ctx.state.peer_ip == state.peer_ip && ctx.state.samba_info.as_ref() == Some(samba) {
+                    ctx.state.local_mount_path = Some(mount_target.clone());
+                    ctx.state.last_error = None;
+                    ctx.state.updated_at_ms = unix_ms_i64();
                 }
             }
         }
@@ -390,6 +390,7 @@ impl RemoteFileService {
         if raw_url.is_null() {
             bail!("无法构造有效的 macOS SMB 挂载地址");
         }
+        // SAFETY: 已确认 `raw_url` 非空且由 `CFURLCreateWithString` 按 Create Rule 分配，所有权安全转移给 `CFURL`。
         let cf_url = unsafe { CFURL::wrap_under_create_rule(raw_url) };
         let cf_mount_url = CFURL::from_path(&mount_point, true)
             .ok_or_else(|| anyhow!("无法构造 macOS SMB 本地挂载点 URL"))?;

@@ -11,15 +11,27 @@ use interconnect_core::sdk::{
 // 手机可仅提供此项。Mac 通过 CoreWLAN 作为普通客户端接入，不宣称有建组能力。
 const STA_SOFT_AP: i32 = 4;
 
-pub(super) fn query(policy: &P2pPolicy, peer: Option<&LogiConnServerQueryFrame>) -> LogiConnUpgradeFrame {
+pub(super) fn query(
+    policy: &P2pPolicy,
+    service_name: &str,
+    peer: Option<&LogiConnServerQueryFrame>,
+) -> anyhow::Result<LogiConnUpgradeFrame> {
     let mut frame = match peer {
-        None => policy.build_p2p_upgrade_query_frame(),
-        Some(query) => policy.build_p2p_upgrade_reply_for_query(Some(query), ""),
+        None => policy
+            .build_p2p_upgrade_query_frame_for_service(service_name, false)
+            .ok_or_else(|| anyhow::anyhow!("当前策略不允许发起 Wi-Fi 直连协商"))?,
+        Some(query) => {
+            anyhow::ensure!(
+                policy.allow_client_join_for_service(service_name, false),
+                "当前策略不允许作为客户端切换 Wi-Fi 入组"
+            );
+            policy.build_p2p_upgrade_reply_for_query(Some(query), "")
+        }
     };
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "macos") && policy.allow_client_join_for_service(service_name, false) {
         add_station_role(&mut frame, peer);
     }
-    frame
+    Ok(frame)
 }
 
 fn add_station_role(frame: &mut LogiConnUpgradeFrame, peer: Option<&LogiConnServerQueryFrame>) {

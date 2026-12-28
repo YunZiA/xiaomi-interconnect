@@ -1,22 +1,26 @@
 //! 设备信息由工作台在整窗遮罩上绘制，正文独立滚动，避免长名称或多条地址挤出关闭按钮。
 
-use gpui::{div, prelude::*, px, App, Div, FontWeight, Role, Stateful};
+use gpui::{div, prelude::*, px, App, Context, Div, Entity, FontWeight, Stateful};
 
 use super::{DeviceInfo, InterconnectView, ThemePalette};
 use crate::gpui_app::components::{
-    ui_icon_button, ui_popover_backdrop, ui_popover_surface, FONT_MD, RADIUS_DIALOG,
+    ui_icon_button, ui_modal_dialog, ui_popover_backdrop, ui_popover_surface, FocusScopeExt,
+    IconButtonExt, FONT_MD, RADIUS_DIALOG,
 };
+use crate::i18n::{current_locale, tr, Locale};
 
 impl InterconnectView {
     /// 弹窗仅展示当前详情对应的最新快照，不保留离线前的网络和屏幕读数。
-    pub(crate) fn device_info_modal(
-        &self,
+    pub(crate) fn device_info_modal<T: 'static>(
+        entity: &Entity<Self>,
         palette: ThemePalette,
-        cx: &App,
+        cx: &mut Context<T>,
         close: impl Fn(&mut App) + Clone + 'static,
     ) -> Option<Stateful<Div>> {
-        let snapshot = self.snapshot(cx);
-        let device = self.detail_device(&snapshot)?;
+        let this = entity.read(cx);
+        let snapshot = this.snapshot(cx);
+        let device = this.detail_device(&snapshot)?;
+        let trap_focus = this.device_info_focus.clone();
         let dismiss = close.clone();
         let header = div()
             .w_full()
@@ -31,7 +35,7 @@ impl InterconnectView {
             .text_size(px(17.0))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(palette.text_primary)
-            .child("设备信息")
+            .child(tr("设备信息", "Device Info"))
             .child(
                 ui_icon_button(
                     "dev-detail-info-close",
@@ -39,12 +43,18 @@ impl InterconnectView {
                     palette.text_secondary,
                     palette,
                 )
+                .with_hint(tr("关闭设备信息", "Close device info"), palette)
                 .debug_selector(|| "dev-detail-info-close".into())
-                .role(Role::Button)
-                .aria_label("关闭设备信息")
                 .rounded_full()
                 .on_click(move |_, _, cx| close(cx)),
             );
+        let surface = ui_popover_surface("dev-detail-info", palette)
+            .debug_selector(|| "dev-detail-info".into())
+            .w(px(376.0))
+            .rounded(px(RADIUS_DIALOG))
+            .pb_3()
+            .child(header)
+            .child(info_fields(device, palette));
         Some(
             ui_popover_backdrop("dev-detail-info-backdrop", move |_, cx| dismiss(cx))
                 .debug_selector(|| "dev-detail-info-backdrop".into())
@@ -52,17 +62,12 @@ impl InterconnectView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(
-                    ui_popover_surface("dev-detail-info", palette)
-                        .debug_selector(|| "dev-detail-info".into())
-                        .role(Role::Dialog)
-                        .aria_label("设备信息")
-                        .w(px(376.0))
-                        .rounded(px(RADIUS_DIALOG))
-                        .pb_3()
-                        .child(header)
-                        .child(info_fields(device, palette)),
-                ),
+                .focus_trap_scope(21, &trap_focus, cx)
+                .child(ui_modal_dialog(
+                    "dev-detail-info-modal",
+                    tr("设备信息", "Device Info"),
+                    surface,
+                )),
         )
     }
 }
@@ -103,33 +108,41 @@ fn info_fields(device: &DeviceInfo, palette: ThemePalette) -> Stateful<Div> {
         .flex_col()
         .text_size(px(FONT_MD))
         .line_height(px(20.0))
-        .child(field("设备名称", device.name.clone()))
+        .child(field(
+            tr("设备名称", "Device Name"),
+            device.display_name().to_owned(),
+        ))
         .when_some(device.battery.filter(|_| device.connected() || device.battery_from_cloud), |info, level| {
-            let source = if device.battery_from_cloud { "云端上报" } else { "本地同步" };
+            let source = if device.battery_from_cloud {
+                tr("云端上报", "Cloud")
+            } else {
+                tr("本地同步", "Local")
+            };
             let time = device.battery_updated_ms
                 .map(|ts| crate::gpui_app::views::micloud::format_timestamp_ms(ts as i64))
-                .unwrap_or_else(|| "时间未知".into());
+                .unwrap_or_else(|| tr("时间未知", "Unknown").into());
             let charging = match device.battery_charging {
-                Some(true) => " · 充电中",
-                Some(false) => " · 未充电",
+                Some(true) => tr(" · 充电中", " · Charging"),
+                Some(false) => tr(" · 未充电", " · Not charging"),
                 None => "",
             };
-            info.child(field("电量", format!("{level}%{charging}")))
-                .child(field("更新时间", format!("{source} · {time}")))
+            info.child(field(tr("电量", "Battery"), format!("{level}%{charging}")))
+                .child(field(tr("更新时间", "Updated"), format!("{source} · {time}")))
         })
         .when_some(device.model_display_label(), |info, model| {
-            info.child(field("设备型号", model))
+            info.child(field(tr("设备型号", "Model"), model))
         })
         .when_some(device.screen_state_label(), |info, (screen, _)| {
             info.child(
-                field("屏幕状态", screen.into()).debug_selector(|| "dev-detail-screen".into()),
+                field(tr("屏幕状态", "Screen"), screen.into())
+                    .debug_selector(|| "dev-detail-screen".into()),
             )
         })
         .child(field(
             if device.connected() {
-                "连接方式"
+                tr("连接方式", "Connection")
             } else {
-                "连接状态"
+                tr("连接状态", "Status")
             },
             device.channel_label().into(),
         ))
@@ -139,8 +152,12 @@ fn info_fields(device: &DeviceInfo, palette: ThemePalette) -> Stateful<Div> {
             )
         })
         .when(network && !device.ip_addresses.is_empty(), |info| {
+            let sep = match current_locale() {
+                Locale::ZhCn => "、",
+                Locale::EnUs => ", ",
+            };
             info.child(
-                field("IP 地址", device.ip_addresses.join("、"))
+                field(tr("IP 地址", "IP Address"), device.ip_addresses.join(sep))
                     .debug_selector(|| "dev-detail-ip".into()),
             )
         })

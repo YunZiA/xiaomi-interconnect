@@ -4,10 +4,11 @@
 //! 同时按正数毫秒超时定时调用 `CloseNotification`，避免 GNOME Shell 忽略 `expire_timeout`
 //! 并在键鼠空闲时长期滞留通知横幅。
 
+use crate::host::lock_policy::CacheMutex;
 use anyhow::{Context, Result};
 use notify_rust::{Notification, Timeout};
 use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
+use std::sync::LazyLock;
 use std::time::Duration;
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::message::{Message, Type};
@@ -16,10 +17,11 @@ use zbus::MatchRule;
 
 const SERVICE: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
-static CONNECTION: LazyLock<Mutex<Option<Connection>>> = LazyLock::new(|| Mutex::new(None));
+static CONNECTION: LazyLock<CacheMutex<Option<Connection>>> =
+    LazyLock::new(|| CacheMutex::new_default("Linux 桌面通知会话连接"));
 
 fn connection() -> Result<Connection> {
-    let mut slot = CONNECTION.lock().unwrap_or_else(|e| e.into_inner());
+    let mut slot = CONNECTION.lock();
     if slot.as_ref().is_none_or(Connection::is_closed) {
         *slot = Some(Connection::session().context("连接桌面通知会话失败")?);
     }

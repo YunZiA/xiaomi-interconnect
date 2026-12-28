@@ -5,13 +5,14 @@ use crate::{
     delivery::{ClaimedDelivery, DeliveryReceipt, PendingDelivery},
     domain::peer::PeerIdentity,
     domain::channel::{AuthenticatedTrust, ChannelDirection, MediumKind, TrustPolicy},
+    util::lock_policy::{CriticalMutex, CriticalRwLock},
     wire::sync_frame::build_message_center_sync,
 };
 use anyhow::{ensure, Result};
 use std::{
     any::{Any, TypeId},
     collections::HashMap,
-    sync::{Arc, Mutex, RwLock, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
 };
 
 pub use crate::domain::topic::{TopicEnvelope, TopicKey};
@@ -94,15 +95,18 @@ struct LocalOutcome {
 }
 
 /// 回调异常退出也会关闭本地结果和线路应答窗口，避免保存的 Context 在其他线程继续使用。
-struct CallbackScope(Arc<Mutex<ReplyState>>);
+struct CallbackScope(Arc<CriticalMutex<ReplyState>>);
 
 impl CallbackScope {
     fn close(&self) -> (Vec<PendingDelivery<TopicEnvelope>>, Option<Box<dyn Any + Send>>) {
-        let mut state = self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        state.accepting = false;
-        let outgoing = std::mem::take(&mut state.envelopes);
-        let local = state.outcome.take().and_then(|outcome| outcome.value);
-        (outgoing, local)
+        let mut out = (Vec::new(), None);
+        self.0.teardown(|state| {
+            state.accepting = false;
+            let outgoing = std::mem::take(&mut state.envelopes);
+            let local = state.outcome.take().and_then(|outcome| outcome.value);
+            out = (outgoing, local);
+        });
+        out
     }
 }
 
@@ -115,21 +119,21 @@ pub struct TopicContext {
     pub route: TopicRouteContext,
     key: TopicKey,
     sequence: u8,
-    replies: Arc<Mutex<ReplyState>>,
+    replies: Arc<CriticalMutex<ReplyState>>,
 }
 
 impl TopicContext {
     /// 旧业务调用者使用的本地结果窗口，不属于线上 Topic 回复。
     #[doc(hidden)]
     pub fn has_local_result(&self) -> bool {
-        self.replies.lock().unwrap().outcome.is_some()
+        self.replies.lock().is_ok_and(|state| state.outcome.is_some())
     }
 
     /// 迁移期同步业务适配：交付一项仅供本地调用者消费的分类结果。
     /// 它不会被编码为线上回复；普通 Topic 回调无需使用，也不拥有此槽位。
     #[doc(hidden)]
     pub fn complete<T: Any + Send>(&self, value: T) -> Result<()> {
-        let mut state = self.replies.lock().unwrap();
+        let mut state = self.replies.lock()?;
         ensure!(state.accepting, "Topic 本地结果窗口已关闭");
         let outcome = state.outcome.as_mut().ok_or_else(|| anyhow::anyhow!("当前 Topic 调用没有本地结果接收槽"))?;
         ensure!(outcome.expected == TypeId::of::<T>() && outcome.value.is_none(), "Topic 本地结果类型不匹配或已交付");
@@ -145,7 +149,7 @@ impl TopicContext {
 
     /// 应答与主动发布共用交付凭据，但仍保持原线路的回复序号与认证路由。
     pub fn reply_tracked(&self, base_data: Vec<u8>, extend_data: Vec<u8>) -> Result<DeliveryReceipt> {
-        let mut state = self.replies.lock().unwrap();
+        let mut state = self.replies.lock()?;
         ensure!(state.accepting, "Topic 回调应答窗口已关闭");
         let len = base_data.len().saturating_add(extend_data.len());
         ensure!(state.envelopes.len() < 32 && state.bytes.saturating_add(len) <= 64 * 1024,
@@ -177,9 +181,16 @@ struct RegisteredTopic {
 }
 
 /// 引擎实例的主题注册表。未知主题不触发业务；业务回调不在 Registry 锁内执行。
-#[derive(Default)]
 pub struct TopicRegistry {
-    entries: RwLock<HashMap<TopicKey, Arc<RegisteredTopic>>>,
+    entries: CriticalRwLock<HashMap<TopicKey, Arc<RegisteredTopic>>>,
+}
+
+impl Default for TopicRegistry {
+    fn default() -> Self {
+        Self {
+            entries: CriticalRwLock::new(HashMap::new(), "MessageCenter 主题注册表"),
+        }
+    }
 }
 
 impl TopicRegistry {
@@ -189,24 +200,26 @@ impl TopicRegistry {
 
     pub fn register_with_policy(&self, key: TopicKey, trust: TrustPolicy, handler: Arc<dyn TopicHandler>) -> Result<()> {
         key.validate()?;
-        let mut entries = self.entries.write().unwrap();
+        let mut entries = self.entries.write()?;
         ensure!(!entries.contains_key(&key), "Topic 已注册");
         entries.insert(key, Arc::new(RegisteredTopic { handler, trust, enabled: AtomicBool::new(true) }));
         Ok(())
     }
 
     pub fn contains(&self, key: &TopicKey) -> bool {
-        self.entries.read().unwrap().contains_key(key)
+        self.entries.read().is_ok_and(|entries| entries.contains_key(key))
     }
 
     pub fn set_enabled(&self, key: &TopicKey, enabled: bool) -> Result<()> {
-        let entry = self.entries.read().unwrap().get(key).cloned().ok_or_else(|| anyhow::anyhow!("Topic 未注册"))?;
+        let entry = self.entries.read()?.get(key).cloned().ok_or_else(|| anyhow::anyhow!("Topic 未注册"))?;
         entry.enabled.store(enabled, Ordering::Release);
         Ok(())
     }
 
     pub fn is_enabled(&self, key: &TopicKey) -> bool {
-        self.entries.read().unwrap().get(key).is_some_and(|entry| entry.enabled.load(Ordering::Acquire))
+        self.entries
+            .read()
+            .is_ok_and(|entries| entries.get(key).is_some_and(|entry| entry.enabled.load(Ordering::Acquire)))
     }
 
     /// 兼容专用线路上的命名主题。已登记项即使禁用也不会流入旧业务回调。
@@ -269,10 +282,13 @@ impl TopicRegistry {
     ) -> Result<(Vec<PendingDelivery<TopicEnvelope>>, Option<Box<dyn Any + Send>>)> {
         ensure!(is_active() && !route.peer.cert_did.is_empty() && route.channel_id != 0, "MessageCenter 未建立认证路由");
         payload.validate()?;
-        let Some(entry) = self.entries.read().unwrap().get(&payload.key).cloned() else { return Ok((Vec::new(), None)); };
+        let Some(entry) = self.entries.read()?.get(&payload.key).cloned() else { return Ok((Vec::new(), None)); };
         if !entry.enabled.load(Ordering::Acquire) { return Ok((Vec::new(), None)); }
         ensure!(entry.trust != TrustPolicy::SameAccount || route.trust == AuthenticatedTrust::SameAccount, "Topic 未满足同账号信任要求");
-        let replies = Arc::new(Mutex::new(ReplyState { accepting: true, bytes: 0, envelopes: Vec::new(), outcome }));
+        let replies = Arc::new(CriticalMutex::new(
+            ReplyState { accepting: true, bytes: 0, envelopes: Vec::new(), outcome },
+            "Topic 回调应答状态",
+        ));
         let context = TopicContext {
             route: route.clone(), key: payload.key.clone(), sequence: payload.sequence,
             replies: replies.clone(),
@@ -287,13 +303,18 @@ impl TopicRegistry {
 }
 
 /// Topic 发布序号属于运行代次；重启须构造新的序号表。
-#[derive(Default)]
-pub struct TopicSequencer(Mutex<HashMap<TopicKey, u8>>);
+pub struct TopicSequencer(CriticalMutex<HashMap<TopicKey, u8>>);
+
+impl Default for TopicSequencer {
+    fn default() -> Self {
+        Self(CriticalMutex::new(HashMap::new(), "Topic 发布序号表"))
+    }
+}
 
 impl TopicSequencer {
     pub fn next(&self, key: TopicKey) -> Result<u8> {
         key.validate()?;
-        let mut sequences = self.0.lock().unwrap();
+        let mut sequences = self.0.lock()?;
         let value = sequences.entry(key).or_insert(0);
         let next = *value;
         *value = value.wrapping_add(1) & MAX_TOPIC_SEQUENCE;
@@ -303,6 +324,7 @@ impl TopicSequencer {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use super::*;
     use crate::domain::peer::ShortDeviceId;
 

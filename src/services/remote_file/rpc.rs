@@ -8,24 +8,30 @@ impl RemoteFileService {
         if device_id.is_empty() {
             return;
         }
-        let mut guard = self.outbound_rpc.lock().unwrap();
-        guard.entry(device_id).or_default().push_back(packet);
+        if let Ok(mut session) = self.session.write() {
+            session.device_mut(&device_id).outbound_rpc.push_back(packet);
+        }
     }
 
     pub fn drain_outbound_rpc(&self, raw_device_id: &str) -> Vec<Vec<u8>> {
         let device_id = canonical_peer_key(raw_device_id);
-        let mut guard = self.outbound_rpc.lock().unwrap();
-        guard
+        let Ok(mut session) = self.session.write() else {
+            return Vec::new();
+        };
+        session
+            .devices
             .get_mut(&device_id)
-            .map(|q| q.drain(..).collect())
+            .map(|ctx| ctx.outbound_rpc.drain(..).collect())
             .unwrap_or_default()
     }
 
     pub(crate) fn requeue_outbound_rpc(&self, raw_device_id: &str, packets: Vec<Vec<u8>>) {
         if packets.is_empty() { return; }
         let device_id = canonical_peer_key(raw_device_id);
-        let mut guard = self.outbound_rpc.lock().unwrap();
-        let queue = guard.entry(device_id).or_default();
+        let Ok(mut session) = self.session.write() else {
+            return;
+        };
+        let queue = &mut session.device_mut(&device_id).outbound_rpc;
         for packet in packets.into_iter().rev() {
             queue.push_front(packet);
         }
@@ -99,14 +105,13 @@ impl RemoteFileService {
             if let Ok(paths) = serde_json::from_value::<Vec<RemoteStoragePathInfo>>(result.clone())
             {
                 if !paths.is_empty() {
-                    let _cache = self.cache_lock.lock().unwrap();
-                    let mut guard = self.devices.write().unwrap();
-                    let state = guard.entry(device_id.to_string()).or_insert_with(|| {
-                        RemoteDeviceFileState {
-                            device_id: device_id.to_string(),
-                            ..Default::default()
-                        }
-                    });
+                    let Ok(_cache) = self.cache_lock.lock() else {
+                        return None;
+                    };
+                    let Ok(mut session) = self.session.write() else {
+                        return None;
+                    };
+                    let state = &mut session.device_mut(device_id).state;
                     state.storage_info = paths.clone();
                     state.updated_at_ms = unix_ms_i64();
                     info!(
@@ -114,7 +119,7 @@ impl RemoteFileService {
                         volumes = state.storage_info.len(),
                         "Updated remote storage PathInfo from DistributedFile RPC"
                     );
-                    drop(guard);
+                    drop(session);
                     let cache_dir = &self.cache_dir;
                     if std::fs::create_dir_all(&cache_dir).is_ok() {
                         if let Ok(bytes) = serde_json::to_vec(&paths) {
@@ -162,13 +167,10 @@ impl RemoteFileService {
                     });
                 let mut peer_ip = String::new();
                 {
-                    let mut guard = self.devices.write().unwrap();
-                    let state = guard.entry(device_id.to_string()).or_insert_with(|| {
-                        RemoteDeviceFileState {
-                            device_id: device_id.to_string(),
-                            ..Default::default()
-                        }
-                    });
+                    let Ok(mut session) = self.session.write() else {
+                        return;
+                    };
+                    let state = &mut session.device_mut(device_id).state;
                     if code == 0 {
                         if let Some(info) = &samba_info {
                             state.local_mount_path = None;
@@ -223,7 +225,7 @@ impl RemoteFileService {
                         // 在独立线程中异步预挂载，避免阻塞 RPC ACK 回传和单测流程。
                         #[cfg(not(test))]
                         {
-                            let devices = Arc::clone(&self.devices);
+                            let session = Arc::clone(&self.session);
                             let peer_id = device_id.to_string();
                             let ip = peer_ip;
                             let info = info.clone();
@@ -231,12 +233,13 @@ impl RemoteFileService {
                                 .name("remote-file-premount".into())
                                 .spawn(move || match RemoteFileService::try_mount_smb_native(&ip, &info) {
                                     Ok(mount_path) => {
-                                        let mut guard = devices.write().unwrap();
-                                        if let Some(state) = guard.get_mut(&peer_id) {
-                                            if state.peer_ip == ip
-                                                && state.samba_info.as_ref() == Some(&info)
-                                            {
-                                                state.local_mount_path = Some(mount_path);
+                                        if let Ok(mut guard) = session.write() {
+                                            if let Some(ctx) = guard.devices.get_mut(&peer_id) {
+                                                if ctx.state.peer_ip == ip
+                                                    && ctx.state.samba_info.as_ref() == Some(&info)
+                                                {
+                                                    ctx.state.local_mount_path = Some(mount_path);
+                                                }
                                             }
                                         }
                                     }
@@ -257,10 +260,11 @@ impl RemoteFileService {
                     if let Ok(paths) =
                         serde_json::from_value::<Vec<RemoteStoragePathInfo>>(paths_val.clone())
                     {
-                        let mut guard = self.devices.write().unwrap();
-                        if let Some(state) = guard.get_mut(device_id) {
-                            state.storage_info = paths;
-                            state.updated_at_ms = unix_ms_i64();
+                        if let Ok(mut session) = self.session.write() {
+                            if let Some(ctx) = session.devices.get_mut(device_id) {
+                                ctx.state.storage_info = paths;
+                                ctx.state.updated_at_ms = unix_ms_i64();
+                            }
                         }
                     }
                 }
@@ -271,14 +275,10 @@ impl RemoteFileService {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 info!(%device_id, %event, "收到手机 DistributedFile onNotifyEvent 回调");
-                let mut guard = self.devices.write().unwrap();
-                let state =
-                    guard
-                        .entry(device_id.to_string())
-                        .or_insert_with(|| RemoteDeviceFileState {
-                            device_id: device_id.to_string(),
-                            ..Default::default()
-                        });
+                let Ok(mut session) = self.session.write() else {
+                    return;
+                };
+                let state = &mut session.device_mut(device_id).state;
                 match event {
                     "authing" => {
                         state.auth_status = "waiting_phone_confirm".to_string();

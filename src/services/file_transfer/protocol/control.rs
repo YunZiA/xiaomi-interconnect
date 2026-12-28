@@ -99,14 +99,14 @@ impl TransferPolicy for DefaultTransferPolicy {}
 impl FileTransferEngine {
     /// 业务策略由文件传输实例持有，不与另一个宿主共享。
     pub fn install_transfer_policy(&self, policy: std::sync::Arc<dyn TransferPolicy>) {
-        match interconnect_core::sdk::util::lock_policy::write_required(&self.transfer_policy, "互传控制策略") {
+        match self.transfer_policy.write() {
             Ok(mut slot) => *slot = policy,
             Err(error) => tracing::warn!(%error, "拒绝替换互传控制策略"),
         }
     }
 
     fn current_transfer_policy(&self) -> Option<std::sync::Arc<dyn TransferPolicy>> {
-        interconnect_core::sdk::util::lock_policy::read_required(&self.transfer_policy, "互传控制策略").ok().map(|slot| slot.clone())
+        self.transfer_policy.read().ok().map(|slot| slot.clone())
     }
 
     pub(crate) fn report_failure(

@@ -3,6 +3,8 @@ use super::*;
 use flate2::read::GzDecoder;
 use std::{fs, io::Read};
 
+mod kcp;
+
 fn capture(work: impl FnOnce()) -> Vec<Record> {
     let (tx, rx) = mpsc::sync_channel(32);
     let layer = LogLayer {
@@ -22,6 +24,28 @@ pub(crate) fn write_example(dir: &Path) {
             Timer::fallback(FallbackRoute::WlanToBle, Reason::Timeout);
         });
         Trace::background(Operation::Login).run(|| tracing::info!("示例登录"));
+        let token_wait_ms: f64 = 13.25;
+        tracing::info!(
+            kcp_file_id = 1234567_u64,
+            quota_pct = 30_u8,
+            token_wait_ms,
+            slot_wait_ms = 29.5_f64,
+            burst_loss_shrinks = 2_u64,
+            bytes = 15_728_640_u64,
+            elapsed_ms = 1_200_u64,
+            throughput_mb_s = 12.5_f64,
+            srtt_ms = 2.75_f64,
+            retransmits = 3_u64,
+            rmt_wnd = 1024_u16,
+            "KCP 文件流示例"
+        );
+        tracing::debug!(
+            kcp_file_id = 1234567_u64,
+            stream_elapsed_ms = 1_000_u64,
+            sample_bytes = 0_u64,
+            throughput_mb_s = 0.0_f64,
+            "KCP 文件流采样示例"
+        );
     });
     storage::append(dir, "app.log", &rows, storage::LIMIT, true).unwrap();
 }

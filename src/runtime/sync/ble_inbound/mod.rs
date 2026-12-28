@@ -19,8 +19,9 @@ use self::pull::{
 use super::ble_poll_scheduler::{IdlePollTracker, LatestPullScheduler};
 #[cfg(test)]
 use super::ble_poll_scheduler::{latest_pull_due, should_queue_latest};
+use crate::host::lock_policy::{CacheMutex, LatchMutex};
 use crate::services::clipboard::ble_priority::{ClipboardPriority, UrgentClipboardGuard};
-use crate::runtime::sync_lock::MutexExt;
+use crate::runtime::sync::ServiceGeneration;
 use crate::runtime::{Runtime, XiaomiInboundClipboardEvent};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -64,15 +65,36 @@ impl Runtime {
         let device_name = self.engine.snapshot().peers.into_iter()
             .find(|peer| route.peer.matches(&peer.device_id))
             .map(|peer| peer.device_name).unwrap_or_default();
-        let slot = self.transport.ble_native_fetch_tx.lock_or_recover();
-        anyhow::ensure!(self.account_session_generation() == account_generation
-            && self.transport.ble_roles.generation() == Some(sdk_generation), "BLE 认证代次已变更");
-        slot.as_ref().ok_or_else(|| anyhow::anyhow!("BLE 剪贴板调度器未运行"))?
-            .try_send(NativeBleFetch {
-                sdk_generation, account_generation,
-                pull: AdvertisedPull { target_endpoint, device_id, device_name, source_name: route.peer.cert_did.clone(),
-                    sequence_id, item_id, mime_code },
-            }).map_err(|_| anyhow::anyhow!("BLE 剪贴板调度队列不可用"))
+        let current_gen = self
+            .transport
+            .current_generation()
+            .ok_or_else(|| anyhow::anyhow!("BLE 代次已停止"))?;
+        current_gen.sessions.with(|sessions| {
+            anyhow::ensure!(
+                self.account_session_generation() == account_generation
+                    && current_gen.sdk_generation == sdk_generation
+                    && self.transport.ble_roles.generation() == Some(sdk_generation),
+                "BLE 认证代次已变更"
+            );
+            sessions
+                .ble_native_fetch_tx
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("BLE 剪贴板调度器未运行"))?
+                .try_send(NativeBleFetch {
+                    sdk_generation,
+                    account_generation,
+                    pull: AdvertisedPull {
+                        target_endpoint,
+                        device_id,
+                        device_name,
+                        source_name: route.peer.cert_did.clone(),
+                        sequence_id,
+                        item_id,
+                        mime_code,
+                    },
+                })
+                .map_err(|_| anyhow::anyhow!("BLE 剪贴板调度队列不可用"))
+        })
     }
 
     /// 显式业务读取候选端点时复核账号、类型和当前 BLE 运行代次。后续仍须完成业务认证。
@@ -81,22 +103,28 @@ impl Runtime {
         device_id: &str,
     ) -> Option<interconnect_core::driver_api::BleEndpoint> {
         let key = device_id.trim().to_ascii_uppercase();
-        let admission = self.transport.ble_admission.lock_or_recover().clone()?;
-        let endpoint = self
-            .transport
+        let current_gen = self.transport.current_generation()?;
+        let admission = current_gen
+            .sessions
+            .with(|sessions| sessions.ble_admission.clone())?;
+        let endpoint = current_gen
+            .peers
+            .read()
+            .ok()?
             .ble_device_endpoints
-            .lock_or_recover()
             .get(&key)
             .cloned()?;
         if admission.admitted_type(self, &key, &endpoint).is_some() {
             return Some(endpoint);
         }
-        let mut endpoints = self.transport.ble_device_endpoints.lock_or_recover();
-        if endpoints
-            .get(&key)
-            .is_some_and(|existing| existing.peripheral_id == endpoint.peripheral_id)
-        {
-            endpoints.remove(&key);
+        if let Ok(mut peers) = current_gen.peers.write() {
+            if peers
+                .ble_device_endpoints
+                .get(&key)
+                .is_some_and(|existing| existing.peripheral_id == endpoint.peripheral_id)
+            {
+                peers.ble_device_endpoints.remove(&key);
+            }
         }
         None
     }
@@ -108,7 +136,13 @@ impl Runtime {
         endpoint: &interconnect_core::driver_api::BleEndpoint,
     ) -> bool {
         let key = device_id.trim().to_ascii_uppercase();
-        let Some(admission) = self.transport.ble_admission.lock_or_recover().clone() else {
+        let Some(current_gen) = self.transport.current_generation() else {
+            return false;
+        };
+        let Some(admission) = current_gen
+            .sessions
+            .with(|sessions| sessions.ble_admission.clone())
+        else {
             return false;
         };
         admission.admitted_type(self, &key, endpoint).is_some()
@@ -117,13 +151,15 @@ impl Runtime {
     pub(crate) fn admitted_ble_endpoints(
         &self,
     ) -> Vec<(String, interconnect_core::driver_api::BleEndpoint)> {
-        let ids: Vec<_> = self
-            .transport
-            .ble_device_endpoints
-            .lock_or_recover()
-            .keys()
-            .cloned()
-            .collect();
+        let Some(current_gen) = self.transport.current_generation() else {
+            return Vec::new();
+        };
+        let ids: Vec<_> = current_gen
+            .peers
+            .read()
+            .ok()
+            .map(|peers| peers.ble_device_endpoints.keys().cloned().collect())
+            .unwrap_or_default();
         ids.into_iter()
             .filter_map(|id| {
                 self.admitted_ble_route_endpoint(&id)
@@ -132,63 +168,127 @@ impl Runtime {
             .collect()
     }
 
-    /// 诊断页的适配器 / 无线电状态会随用户开关蓝牙、插拔适配器变化，
-    /// 而 `start_ble_discovery` 只在启动时写一次，页面会永久停在旧值。
-    /// 这里复用进程级共享异步运行时按固定间隔重读，只在结果变化时写槽位。
+    /// 跟踪本机蓝牙适配器开关与就绪状态变化，只在状态真发生变更时写槽位并通知界面刷新。
+    ///
+    /// - macOS：通过进程级只读 `AdapterStateObserver` 纯异步事件流驱动，不开关蓝牙时零唤醒、零 XPC；
+    /// - Linux / Windows：启动时做一次初始探测，静默后台零定时轮询，仅在存在活跃交互客户端连接时按需刷新。
     pub(crate) fn spawn_adapter_info_refresher(self: &Arc<Self>) {
-        const INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
         let runtime = Arc::downgrade(self);
         crate::host::async_rt::spawn(async move {
-            loop {
-                let generation = match runtime.upgrade() {
-                    Some(owner) if !owner.is_closed() => owner.transport.ble_roles.generation(),
-                    _ => return,
+            #[cfg(target_os = "macos")]
+            {
+                let Ok((initial, mut state_rx)) =
+                    crate::runtime::driver_factory::subscribe_ble_adapter_info().await
+                else {
+                    return;
                 };
-                let probed = crate::runtime::driver_factory::probe_ble_adapter()
-                    .await
-                    .ok();
                 match runtime.upgrade() {
-                    Some(owner) if !owner.is_closed() => owner.transport.ble_roles.update_info(generation, probed),
+                    Some(owner) if !owner.is_closed() => {
+                        let generation = owner.transport.ble_roles.generation();
+                        if owner.transport.ble_roles.update_info(generation, Some(initial)) {
+                            owner.changes.notify(crate::application_events::Domain::Device);
+                        }
+                    }
+                    _ => return,
+                }
+                while state_rx.changed().await.is_ok() {
+                    let info = state_rx.borrow_and_update().clone();
+                    match runtime.upgrade() {
+                        Some(owner) if !owner.is_closed() => {
+                            let generation = owner.transport.ble_roles.generation();
+                            if owner.transport.ble_roles.update_info(generation, Some(info)) {
+                                owner.changes.notify(crate::application_events::Domain::Device);
+                            }
+                        }
+                        _ => return,
+                    }
+                }
+            }
+
+            #[cfg(not(target_os = "macos"))]
+            {
+                const INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+                let mut interactive_rx = match runtime.upgrade() {
+                    Some(owner) if !owner.is_closed() => {
+                        let generation = owner.transport.ble_roles.generation();
+                        let probed = crate::runtime::driver_factory::probe_ble_adapter()
+                            .await
+                            .ok();
+                        if owner.transport.ble_roles.update_info(generation, probed) {
+                            owner.changes.notify(crate::application_events::Domain::Device);
+                        }
+                        owner.subscribe_interactive_clients()
+                    }
                     _ => return,
                 };
-                tokio::time::sleep(INTERVAL).await;
+
+                loop {
+                    if *interactive_rx.borrow_and_update() == 0 {
+                        if interactive_rx.wait_for(|&count| count > 0).await.is_err() {
+                            return;
+                        }
+                    }
+                    let generation = match runtime.upgrade() {
+                        Some(owner) if !owner.is_closed() => owner.transport.ble_roles.generation(),
+                        _ => return,
+                    };
+                    let probed = crate::runtime::driver_factory::probe_ble_adapter()
+                        .await
+                        .ok();
+                    match runtime.upgrade() {
+                        Some(owner) if !owner.is_closed() => {
+                            if owner.transport.ble_roles.update_info(generation, probed) {
+                                owner.changes.notify(crate::application_events::Domain::Device);
+                            }
+                        }
+                        _ => return,
+                    }
+                    tokio::select! {
+                        biased;
+                        res = interactive_rx.wait_for(|&count| count == 0) => {
+                            if res.is_err() {
+                                return;
+                            }
+                        }
+                        _ = tokio::time::sleep(INTERVAL) => {}
+                    }
+                }
             }
         });
     }
 
     /// 启动应用业务观察和原有剪贴板拉取调度。扫描、广播、GATT 外设及中心管理器由 SDK 唯一拥有。
-    pub(crate) fn start_ble_discovery(self: &Arc<Self>) {
+    pub(crate) fn start_ble_discovery(
+        self: &Arc<Self>,
+        service_gen: Arc<ServiceGeneration>,
+    ) {
         let Some(adapter) = self.engine.ble_sessions() else { return; };
         let Some(sdk_stop) = self.engine.stop_token() else { return; };
         let Some(sdk_generation) = self.transport.ble_roles.generation() else { return; };
-        let Some(generation) = self.transport.ble_run_state.start() else {
+        let Some(generation) = service_gen.ble_run_state.start() else {
             tracing::debug!("BLE 业务观察工作者已经运行");
             return;
         };
         let mut rx = self.engine.subscribe_ble_observations(64);
         let runtime = Arc::clone(self);
+        let worker_gen = Arc::clone(&service_gen);
         let spawned = std::thread::Builder::new()
             .name("xiaomi-ble-disc".to_string())
             .spawn(move || {
-                struct BleRunningGuard(Arc<Runtime>, u64);
+                struct BleRunningGuard(Arc<ServiceGeneration>, u64);
                 impl Drop for BleRunningGuard {
                     fn drop(&mut self) {
-                        {
-                            let mut slot = self.0.transport.ble_admission.lock_or_recover();
-                            if self.0.transport.ble_run_state.is_current(self.1) { *slot = None; }
-                        }
-                        {
-                            let mut slot = self.0.transport.ble_refresh_tx.lock_or_recover();
-                            if self.0.transport.ble_run_state.is_current(self.1) { *slot = None; }
-                        }
-                        {
-                            let mut slot = self.0.transport.ble_native_fetch_tx.lock_or_recover();
-                            if self.0.transport.ble_run_state.is_current(self.1) { *slot = None; }
-                        }
-                        self.0.transport.ble_run_state.finish(self.1);
+                        self.0.sessions.with(|sessions| {
+                            if self.0.ble_run_state.is_current(self.1) {
+                                sessions.ble_admission = None;
+                                sessions.ble_refresh_tx = None;
+                                sessions.ble_native_fetch_tx = None;
+                            }
+                        });
+                        self.0.ble_run_state.finish(self.1);
                     }
                 }
-                let _running_guard = BleRunningGuard(Arc::clone(&runtime), generation);
+                let _running_guard = BleRunningGuard(Arc::clone(&worker_gen), generation);
                 // 直接在 `xiaomi-ble-disc` 线程上运行单线程 Tokio 执行器，避免额外常驻多线程 worker，
                 // 同时保留代次退出时 `drop(rt)` 的完整任务隔离与清理语义。
                 let rt = match tokio::runtime::Builder::new_current_thread()
@@ -202,7 +302,8 @@ impl Runtime {
                     }
                 };
                 rt.block_on(async move {
-                    let is_current = || runtime.transport.ble_run_state.is_current(generation)
+                    let is_current = || worker_gen.ble_run_state.is_current(generation)
+                        && !worker_gen.stop.is_stopped()
                         && runtime.transport.ble_roles.generation() == Some(sdk_generation)
                         && adapter.is_active();
                     if !is_current() { return; }
@@ -235,15 +336,23 @@ impl Runtime {
                             }
                         }
                     }
-                    let last_polled_text = Arc::new(std::sync::Mutex::new(initial_polled_text));
-                    let advertisement_states = Arc::new(std::sync::Mutex::new(AdvertisementStates::default()));
+                    let last_polled_text = Arc::new(CacheMutex::new(
+                        initial_polled_text,
+                        "BLE 轮询剪贴板去重缓存",
+                    ));
+                    let advertisement_states: Arc<CacheMutex<AdvertisementStates>> =
+                        Arc::new(CacheMutex::new_default("BLE 广播去重状态"));
                     let admission = BleAdmission::new(generation, sdk_generation);
-                    {
-                        let mut slot = runtime.transport.ble_admission.lock_or_recover();
-                        if !is_current() { return; }
-                        *slot = Some(admission.clone());
+                    if !worker_gen.sessions.with(|sessions| {
+                        if !is_current() {
+                            return false;
+                        }
+                        sessions.ble_admission = Some(admission.clone());
+                        true
+                    }) {
+                        return;
                     }
-                    let active_gatt_pulls = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
+                    let active_gatt_pulls = Arc::new(LatchMutex::new(HashSet::<String>::new()));
                     let mut latest_pulls = LatestPullScheduler::default();
                     let mut pending_urgent = HashMap::<String, UrgentClipboardGuard>::new();
                     let priority = ClipboardPriority::new();
@@ -257,8 +366,8 @@ impl Runtime {
                         Arc::new(tokio::sync::Mutex::new(HashMap::new()));
                     let learned_d2d_keys: Arc<tokio::sync::Mutex<HashMap<String, ([u8; 32], u32)>>> =
                         Arc::new(tokio::sync::Mutex::new(HashMap::new()));
-                    let consecutive_ble_failures: Arc<std::sync::Mutex<HashMap<String, u8>>> =
-                        Arc::new(std::sync::Mutex::new(HashMap::new()));
+                    let consecutive_ble_failures: Arc<CacheMutex<HashMap<String, u8>>> =
+                        Arc::new(CacheMutex::new_default("BLE 连续失败计数"));
                     let idle_ble_polls = Arc::new(IdlePollTracker::default());
                     let last_device_info_sync = Arc::new(identity_refresh::DeviceInfoRefresh::default());
                     let mut pull_tick = tokio::time::interval(std::time::Duration::from_secs(1));
@@ -266,15 +375,15 @@ impl Runtime {
                     // UI「刷新状态」信号通道；循环退出时 Drop 会清空槽位。
                     let (ble_refresh_tx, mut ble_refresh_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
                     let (native_fetch_tx, mut native_fetch_rx) = tokio::sync::mpsc::channel::<NativeBleFetch>(16);
-                    {
-                        let mut slot = runtime.transport.ble_refresh_tx.lock().unwrap();
-                        if !is_current() { return; }
-                        *slot = Some(ble_refresh_tx);
-                    }
-                    {
-                        let mut slot = runtime.transport.ble_native_fetch_tx.lock_or_recover();
-                        if !is_current() { return; }
-                        *slot = Some(native_fetch_tx);
+                    if !worker_gen.sessions.with(|sessions| {
+                        if !is_current() {
+                            return false;
+                        }
+                        sessions.ble_refresh_tx = Some(ble_refresh_tx);
+                        sessions.ble_native_fetch_tx = Some(native_fetch_tx);
+                        true
+                    }) {
+                        return;
                     }
                     loop {
                         if !is_current() {
@@ -303,6 +412,7 @@ impl Runtime {
                                     let admitted = admission.admitted_type(&runtime, &device.device_id, &endpoint).is_some();
                                     let should_keep_existing = |existing_endpoint: Option<interconnect_core::driver_api::BleEndpoint>| {
                                         let runtime = Arc::clone(&runtime);
+                                        let worker_gen = Arc::clone(&worker_gen);
                                         let adapter = Arc::clone(&adapter);
                                         let admission = admission.clone();
                                         let device_id = device.device_id.clone();
@@ -310,11 +420,14 @@ impl Runtime {
                                         async move {
                                             match existing_endpoint {
                                                 Some(prev) if prev.peripheral_id != endpoint_id => {
-                                                    let prior_authenticated = runtime
-                                                        .transport
-                                                        .ble_authenticated_devices
-                                                        .lock_or_recover()
-                                                        .contains(&device_id.to_ascii_uppercase());
+                                                    let prior_authenticated = worker_gen
+                                                        .peers
+                                                        .read()
+                                                        .is_ok_and(|peers| {
+                                                            peers
+                                                                .ble_authenticated_devices
+                                                                .contains(&device_id.to_ascii_uppercase())
+                                                        });
                                                     if prior_authenticated
                                                         && admission
                                                             .admitted_type(&runtime, &device_id, &prev)
@@ -334,47 +447,52 @@ impl Runtime {
                                             device.device_id.clone(),
                                             (endpoint.clone(), std::time::Instant::now()),
                                         );
-                                        let existing_endpoint = runtime
-                                            .transport
-                                            .ble_device_endpoints
-                                            .lock()
-                                            .unwrap()
-                                            .get(&device.device_id.to_ascii_uppercase())
-                                            .cloned();
+                                        let existing_endpoint = worker_gen
+                                            .peers
+                                            .read()
+                                            .ok()
+                                            .and_then(|peers| {
+                                                peers
+                                                    .ble_device_endpoints
+                                                    .get(&device.device_id.to_ascii_uppercase())
+                                                    .cloned()
+                                            });
                                         if !should_keep_existing(existing_endpoint).await {
-                                            runtime
-                                                .transport
-                                                .ble_device_endpoints
-                                                .lock()
-                                                .unwrap()
-                                                .insert(device.device_id.to_ascii_uppercase(), endpoint.clone());
+                                            if let Ok(mut peers) = worker_gen.peers.write() {
+                                                peers
+                                                    .ble_device_endpoints
+                                                    .insert(device.device_id.to_ascii_uppercase(), endpoint.clone());
+                                            }
                                         }
                                     } else if admitted && is_canonical_id {
                                         let has_fresh_fcc0 = latest_fcc0_endpoint
                                             .get(&device.device_id)
                                             .is_some_and(|(_, seen)| seen.elapsed() < std::time::Duration::from_secs(60));
                                         if !has_fresh_fcc0 {
-                                            let existing_endpoint = runtime
-                                                .transport
-                                                .ble_device_endpoints
-                                                .lock()
-                                                .unwrap()
-                                                .get(&device.device_id.to_ascii_uppercase())
-                                                .cloned();
+                                            let existing_endpoint = worker_gen
+                                                .peers
+                                                .read()
+                                                .ok()
+                                                .and_then(|peers| {
+                                                    peers
+                                                        .ble_device_endpoints
+                                                        .get(&device.device_id.to_ascii_uppercase())
+                                                        .cloned()
+                                                });
                                             if !should_keep_existing(existing_endpoint).await {
-                                                runtime
-                                                    .transport
-                                                    .ble_device_endpoints
-                                                    .lock()
-                                                    .unwrap()
-                                                    .insert(device.device_id.to_ascii_uppercase(), endpoint.clone());
+                                                if let Ok(mut peers) = worker_gen.peers.write() {
+                                                    peers
+                                                        .ble_device_endpoints
+                                                        .insert(device.device_id.to_ascii_uppercase(), endpoint.clone());
+                                                }
                                             }
                                         }
                                     } else if !admitted {
                                         let key = device.device_id.to_ascii_uppercase();
-                                        let mut endpoints = runtime.transport.ble_device_endpoints.lock_or_recover();
-                                        if endpoints.get(&key).is_some_and(|existing| existing.peripheral_id == endpoint.peripheral_id) {
-                                            endpoints.remove(&key);
+                                        if let Ok(mut peers) = worker_gen.peers.write() {
+                                            if peers.ble_device_endpoints.get(&key).is_some_and(|existing| existing.peripheral_id == endpoint.peripheral_id) {
+                                                peers.ble_device_endpoints.remove(&key);
+                                            }
                                         }
                                         if latest_fcc0_endpoint.get(&device.device_id).is_some_and(|(existing, _)| existing.peripheral_id == endpoint.peripheral_id) {
                                             latest_fcc0_endpoint.remove(&device.device_id);
@@ -438,9 +556,7 @@ impl Runtime {
                                             // 来源身份由通过认证的密钥记录决定，不能用广播中的自报 ID 代替。
                                             let Some(peer) = gatt_auth::trusted_current_peer(&runtime, &source_name) else { continue; };
                                             if !peer.short_id.eq_ignore_ascii_case(&device.device_id) { continue; }
-                                            let Ok(mut states) = advertisement_states.lock() else {
-                                                continue;
-                                            };
+                                            let mut states = advertisement_states.lock();
                                             if states.observe(
                                                 &device.device_id,
                                                 AdvertisementIdentity::Inline(sequence_id, text.clone()),
@@ -449,14 +565,12 @@ impl Runtime {
                                             ) {
                                                 idle_ble_polls.reset(&device.device_id);
                                                 pending_urgent.remove(&device.device_id.to_ascii_uppercase());
-                                                if let Ok(mut last) = last_polled_text.lock() {
-                                                    remember_polled_clipboard(
-                                                        &mut last,
-                                                        &device.device_id,
-                                                        Some(i32::from(sequence_id)),
-                                                        &text,
-                                                    );
-                                                }
+                                                remember_polled_clipboard(
+                                                    &mut last_polled_text.lock(),
+                                                    &device.device_id,
+                                                    Some(i32::from(sequence_id)),
+                                                    &text,
+                                                );
                                                 tracing::info!(text_len = text.len(), %source_name, is_fcc0 = adv.is_fcc0, "Decrypted and extracted inline clipboard text from BLE advertisement!");
                                                 runtime.handle_xiaomi_clipboard_event(&sdk_stop, XiaomiInboundClipboardEvent {
                                                     kind: "text".to_string(),
@@ -484,30 +598,27 @@ impl Runtime {
                                                 continue;
                                             }
                                             // WLAN 按设备和时间记录的成功不能证明这个序号已送达。
-                                            let changed = if let Ok(mut states) = advertisement_states.lock() {
-                                                states.observe(
-                                                    &device.device_id,
-                                                    AdvertisementIdentity::Long(sequence_id, item_id, mime_code),
-                                                    Some(AdvertisedPull {
-                                                        target_endpoint: endpoint.clone(),
-                                                        device_id: device.device_id.clone(),
-                                                        device_name: device.device_name.clone(),
-                                                        source_name,
-                                                        sequence_id,
-                                                        item_id,
-                                                        mime_code,
-                                                    }),
-                                                    std::time::Instant::now(),
-                                                )
-                                            } else {
-                                                false
-                                            };
+                                            let changed = advertisement_states.lock().observe(
+                                                &device.device_id,
+                                                AdvertisementIdentity::Long(sequence_id, item_id, mime_code),
+                                                Some(AdvertisedPull {
+                                                    target_endpoint: endpoint.clone(),
+                                                    device_id: device.device_id.clone(),
+                                                    device_name: device.device_name.clone(),
+                                                    source_name,
+                                                    sequence_id,
+                                                    item_id,
+                                                    mime_code,
+                                                }),
+                                                std::time::Instant::now(),
+                                            );
                                             if changed && admission.can_connect(&runtime, &device.device_id, &endpoint) {
                                                 idle_ble_polls.reset(&device.device_id);
                                                 pending_urgent.insert(device.device_id.to_ascii_uppercase(), priority.enter());
                                             }
                                             spawn_advertised_clipboard_pull(
                                                 Arc::clone(&runtime),
+                                                Arc::clone(&worker_gen),
                                                 Arc::clone(&adapter),
                                                 &priority,
                                                 &admission,
@@ -541,9 +652,9 @@ impl Runtime {
                                                 continue;
                                             }
                                             if !unrelated {
-                                                if let Ok(mut states) = advertisement_states.lock() {
-                                                    states.observe_opaque(&device.device_id, &signature);
-                                                }
+                                                advertisement_states
+                                                    .lock()
+                                                    .observe_opaque(&device.device_id, &signature);
                                             }
                                             let pull_endpoint = if let Some(working_endpoint) =
                                                 successful_ble_peers.lock().await.get(&device.device_id).map(|(ep, _)| ep.clone())
@@ -581,6 +692,7 @@ impl Runtime {
                                                 now,
                                                 periodic_pull_interval(
                                                     &runtime,
+                                                    &worker_gen,
                                                     &device.device_id,
                                                     &consecutive_ble_failures,
                                                     &idle_ble_polls,
@@ -600,12 +712,16 @@ impl Runtime {
                                 }
                                 let pull = fetch.pull;
                                 let device_id = pull.device_id.clone();
-                                let alias_matches = runtime
-                                    .transport
-                                    .sdk_peer_aliases
-                                    .lock_or_recover()
-                                    .get(&device_id.to_ascii_uppercase())
-                                    .copied();
+                                let alias_matches = worker_gen
+                                    .peers
+                                    .read()
+                                    .ok()
+                                    .and_then(|peers| {
+                                        peers
+                                            .sdk_peer_aliases
+                                            .get(&device_id.to_ascii_uppercase())
+                                            .copied()
+                                    });
                                 if !gatt_auth::trusted_current_peer(&runtime, &pull.source_name)
                                     .is_some_and(|peer| {
                                         peer.short_id.eq_ignore_ascii_case(&device_id)
@@ -617,17 +733,17 @@ impl Runtime {
                                     || !admission.can_connect(&runtime, &device_id, &pull.target_endpoint) {
                                     continue;
                                 }
-                                let changed = advertisement_states.lock().is_ok_and(|mut states| states.observe(
+                                let changed = advertisement_states.lock().observe(
                                     &device_id,
                                     AdvertisementIdentity::Long(pull.sequence_id, pull.item_id, pull.mime_code),
                                     Some(pull), std::time::Instant::now(),
-                                ));
+                                );
                                 if changed {
                                     idle_ble_polls.reset(&device_id);
                                     pending_urgent.insert(device_id.to_ascii_uppercase(), priority.enter());
                                 }
                                 spawn_advertised_clipboard_pull(
-                                    Arc::clone(&runtime), Arc::clone(&adapter), &priority, &admission, &device_id,
+                                    Arc::clone(&runtime), Arc::clone(&worker_gen), Arc::clone(&adapter), &priority, &admission, &device_id,
                                     Arc::clone(&cached_keys), Arc::clone(&last_polled_text),
                                     Arc::clone(&advertisement_states), Arc::clone(&active_gatt_pulls),
                                     &mut pending_urgent, Arc::clone(&consecutive_ble_failures), poll_retry_tx.clone(), load_d2d_keys,
@@ -653,11 +769,10 @@ impl Runtime {
                                         .keys()
                                         .cloned()
                                         .collect();
-                                    if let Ok(states) = advertisement_states.lock() {
-                                        for key in states.entries.keys() {
-                                            if !ids.iter().any(|id| id.eq_ignore_ascii_case(key)) {
-                                                ids.push(key.clone());
-                                            }
+                                    let states = advertisement_states.lock();
+                                    for key in states.entries.keys() {
+                                        if !ids.iter().any(|id| id.eq_ignore_ascii_case(key)) {
+                                            ids.push(key.to_string());
                                         }
                                     }
                                     ids
@@ -669,9 +784,15 @@ impl Runtime {
                                 }
                                 for device_id in &device_ids {
                                     let endpoint = successful_ble_peers.lock().await.get(device_id).map(|(ep, _)| ep.clone())
-                                        .or_else(|| advertisement_states.lock().ok().and_then(|states| {
-                                            states.entries.get(&device_id.to_ascii_uppercase())?.pull.as_ref().map(|pull| pull.target_endpoint.clone())
-                                        }));
+                                        .or_else(|| {
+                                            advertisement_states
+                                                .lock()
+                                                .entries
+                                                .get(&device_id.to_ascii_uppercase())?
+                                                .pull
+                                                .as_ref()
+                                                .map(|pull| pull.target_endpoint.clone())
+                                        });
                                     if !endpoint.as_ref().is_some_and(|ep| admission.can_connect(&runtime, device_id, ep)) {
                                         continue;
                                     }
@@ -707,7 +828,11 @@ impl Runtime {
                                 // 广播可能停止，已知设备仍需周期拉取；在途的新广播也在此补拉。
                                 let now = std::time::Instant::now();
                                 admission.expire(&runtime, now);
-                                runtime.transport.ble_device_endpoints.lock_or_recover().retain(|id, endpoint| admission.admitted_type(&runtime, id, endpoint).is_some());
+                                if let Ok(mut peers) = worker_gen.peers.write() {
+                                    peers
+                                        .ble_device_endpoints
+                                        .retain(|id, endpoint| admission.admitted_type(&runtime, id, endpoint).is_some());
+                                }
                                 latest_fcc0_endpoint.retain(|id, (endpoint, _)| admission.admitted_type(&runtime, id, endpoint).is_some());
                                 let peers = {
                                     let mut peers = successful_ble_peers.lock().await;
@@ -721,21 +846,22 @@ impl Runtime {
                                         }
                                     });
                                     if !revoked.is_empty() {
-                                        let mut authenticated = runtime.transport.ble_authenticated_devices.lock_or_recover();
-                                        let mut clipboard = runtime.transport.ble_clipboard_peers.lock_or_recover();
-                                        let mut failures = consecutive_ble_failures.lock().unwrap();
+                                        let mut failures = consecutive_ble_failures.lock();
                                         let mut removed_any = false;
+                                        if let Ok(mut gen_peers) = worker_gen.peers.write() {
+                                            for id in &revoked {
+                                                let upper = id.to_ascii_uppercase();
+                                                removed_any |= gen_peers.ble_authenticated_devices.remove(&upper);
+                                                removed_any |= gen_peers.ble_clipboard_peers.remove(&upper);
+                                            }
+                                        }
                                         for id in revoked {
                                             let upper = id.to_ascii_uppercase();
-                                            removed_any |= authenticated.remove(&upper);
-                                            removed_any |= clipboard.remove(&upper);
                                             failures.remove(&upper);
                                             idle_ble_polls.reset(&upper);
                                             latest_pulls.forget_device(&id);
                                         }
                                         drop(failures);
-                                        drop(clipboard);
-                                        drop(authenticated);
                                         if removed_any {
                                             runtime.changes.notify(crate::application_events::Domain::Device);
                                         }
@@ -748,20 +874,20 @@ impl Runtime {
                                         *k = load_keys();
                                     }
                                 }
-                                let advertised_ids: Vec<_> = advertisement_states.lock()
-                                    .map(|states| {
-                                        pending_urgent.retain(|device_id, _| {
-                                            states.entries.get(device_id).is_some_and(|state| {
-                                                state.pull.as_ref().is_some_and(|pull| admission.can_connect(&runtime, device_id, &pull.target_endpoint))
-                                                    && now.saturating_duration_since(state.last_seen) < std::time::Duration::from_secs(600)
-                                            })
-                                        });
-                                        states.entries.keys().cloned().collect()
-                                    })
-                                    .unwrap_or_default();
+                                let advertised_ids: Vec<String> = {
+                                    let states = advertisement_states.lock();
+                                    pending_urgent.retain(|device_id, _| {
+                                        states.entries.get(device_id).is_some_and(|state| {
+                                            state.pull.as_ref().is_some_and(|pull| admission.can_connect(&runtime, device_id, &pull.target_endpoint))
+                                                && now.saturating_duration_since(state.last_seen) < std::time::Duration::from_secs(600)
+                                        })
+                                    });
+                                    states.entries.keys().cloned().collect()
+                                };
                                 for device_id in advertised_ids {
                                     spawn_advertised_clipboard_pull(
                                         Arc::clone(&runtime),
+                                        Arc::clone(&worker_gen),
                                         Arc::clone(&adapter),
                                         &priority,
                                         &admission,
@@ -779,6 +905,7 @@ impl Runtime {
                                 for (device_id, (endpoint, name)) in peers {
                                     let periodic = periodic_pull_interval(
                                         &runtime,
+                                        &worker_gen,
                                         &device_id,
                                         &consecutive_ble_failures,
                                         &idle_ble_polls,
@@ -794,6 +921,7 @@ impl Runtime {
                                 for device_id in latest_pulls.due(now, |id| {
                                     periodic_pull_interval(
                                         &runtime,
+                                        &worker_gen,
                                         id,
                                         &consecutive_ble_failures,
                                         &idle_ble_polls,
@@ -808,6 +936,7 @@ impl Runtime {
                                     }
                                     if spawn_ble_clipboard_pull(
                                         Arc::clone(&runtime),
+                                        Arc::clone(&worker_gen),
                                         Arc::clone(&adapter),
                                         &priority,
                                         &admission,
@@ -839,7 +968,7 @@ impl Runtime {
                 });
             });
         if let Err(error) = spawned {
-            self.transport.ble_run_state.finish(generation);
+            service_gen.ble_run_state.finish(generation);
             tracing::warn!(%error, "无法启动 BLE 业务观察线程");
         }
     }
@@ -1022,7 +1151,7 @@ mod tests {
     #[test]
     fn wrapped_sequence_and_in_flight_failure_do_not_poison_new_event() {
         let now = Instant::now();
-        let active = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let active = Arc::new(LatchMutex::new(HashSet::new()));
         let slot = PullSlot::acquire(&active, "phone").unwrap();
         let mut states = AdvertisementStates::default();
         observe_long(&mut states, 127, now);

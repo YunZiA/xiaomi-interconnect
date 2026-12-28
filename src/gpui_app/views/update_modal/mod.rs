@@ -4,7 +4,7 @@ mod layout;
 
 use std::collections::HashSet;
 
-use gpui::{Context, Window};
+use gpui::{Context, FocusHandle, Window};
 
 use crate::application_api::{events::Domain, InstallCapability, UpdaterPhase, UpdaterView};
 use crate::gpui_app::store::{ConfirmGuard, Confirmable, ViewServices};
@@ -13,6 +13,7 @@ use crate::gpui_app::views::page::{impl_page_services, PageEvent, WorkspacePage}
 pub(crate) struct UpdateModal {
     services: ViewServices,
     confirm: ConfirmGuard,
+    trap_focus: FocusHandle,
     /// 只在当前工作台存续期间去重。「忽略此版本」另由后台持久化。
     shown_builds: HashSet<String>,
     applying: bool,
@@ -57,9 +58,15 @@ impl UpdateModal {
         Self {
             services,
             confirm: Default::default(),
+            trap_focus: cx.focus_handle(),
             shown_builds: HashSet::new(),
             applying: false,
         }
+    }
+
+    /// 返回更新弹窗模态焦点陷阱句柄，供工作台在打开弹窗时聚焦。
+    pub(crate) fn trap_focus(&self) -> FocusHandle {
+        self.trap_focus.clone()
     }
 
     /// 后台静默下载期间不抢焦点，安装包就绪后再提示。手动查看不受去重限制。
@@ -91,9 +98,15 @@ impl UpdateModal {
                     {
                         cx.emit(PageEvent::CloseUpdate);
                     }
-                    this.show_toast("已忽略该版本提醒", cx);
+                    this.show_toast(crate::i18n::tr("已忽略该版本提醒", "Version skipped"), cx);
                 }
-                Err(err) => this.show_toast(format!("忽略版本失败：{err}"), cx),
+                Err(err) => {
+                    let msg = match crate::i18n::current_locale() {
+                        crate::i18n::Locale::ZhCn => format!("忽略版本失败：{err}"),
+                        crate::i18n::Locale::EnUs => format!("Failed to skip version: {err}"),
+                    };
+                    this.show_toast(msg, cx);
+                }
             });
         })
         .detach();
@@ -104,7 +117,11 @@ impl UpdateModal {
         cx.spawn(async move |this, cx| {
             if let Err(err) = client.updater().start_download().await {
                 let _ = this.update(cx, |this, cx| {
-                    this.show_toast(format!("启动下载失败：{err}"), cx);
+                    let msg = match crate::i18n::current_locale() {
+                        crate::i18n::Locale::ZhCn => format!("启动下载失败：{err}"),
+                        crate::i18n::Locale::EnUs => format!("Failed to start download: {err}"),
+                    };
+                    this.show_toast(msg, cx);
                 });
             }
         })
@@ -116,7 +133,11 @@ impl UpdateModal {
         cx.spawn(async move |this, cx| {
             if let Err(err) = client.updater().cancel_download().await {
                 let _ = this.update(cx, |this, cx| {
-                    this.show_toast(format!("取消下载失败：{err}"), cx);
+                    let msg = match crate::i18n::current_locale() {
+                        crate::i18n::Locale::ZhCn => format!("取消下载失败：{err}"),
+                        crate::i18n::Locale::EnUs => format!("Failed to cancel download: {err}"),
+                    };
+                    this.show_toast(msg, cx);
                 });
             }
         })
@@ -149,7 +170,7 @@ impl UpdateModal {
         cx.spawn(
             async move |this, cx| match client.updater().apply_ready(true).await {
                 Ok(outcome) if outcome.restarting => {
-                    let _ = cx.update(|cx| {
+                    cx.update(|cx| {
                         let _ = win_handle.update(cx, |_, window, _| window.remove_window());
                         cx.quit();
                     });
@@ -160,9 +181,20 @@ impl UpdateModal {
                         match result {
                             Ok(_) => {
                                 cx.emit(PageEvent::CloseUpdate);
-                                this.show_toast("已打开安装包", cx);
+                                this.show_toast(
+                                    crate::i18n::tr("已打开安装包", "Installer opened"),
+                                    cx,
+                                );
                             }
-                            Err(err) => this.show_toast(format!("启动更新失败：{err}"), cx),
+                            Err(err) => {
+                                let msg = match crate::i18n::current_locale() {
+                                    crate::i18n::Locale::ZhCn => format!("启动更新失败：{err}"),
+                                    crate::i18n::Locale::EnUs => {
+                                        format!("Failed to start update: {err}")
+                                    }
+                                };
+                                this.show_toast(msg, cx);
+                            }
                         }
                         cx.notify();
                     });

@@ -1,5 +1,6 @@
 //! MiShare 批量发送任务准备与后台执行；外部控制面和 GPUI 共用相同入口。
 use super::{CommandError, CommandResult, Runtime};
+use crate::host::device_profile::MiShareSendMode;
 use crate::host::logging::{Operation, Reason, Stage, Timer, Trace};
 use interconnect_core::sdk::host_adapter::HostAdapter;
 use std::{path::PathBuf, sync::Arc};
@@ -19,6 +20,7 @@ impl Runtime {
         self: &Arc<Self>,
         paths: &[PathBuf],
         target: &str,
+        mode: MiShareSendMode,
     ) -> CommandResult<MishareSendBatch> {
         self.require_cross_device_flow()?;
         // 计算文件摘要和等待前一批任务都可能跨越一次身份切换。
@@ -30,8 +32,22 @@ impl Runtime {
                 "Missing 'path' or 'paths' parameter",
             ));
         }
+        // 在读取大文件摘要之前检查直连条件。临时许可只随这一批任务进入串行队列。
+        let direct = match mode {
+            MiShareSendMode::Auto => None,
+            MiShareSendMode::P2pOnly { device_mode, account_generation: selected } => {
+                if selected != account_generation {
+                    return Err(CommandError::new("cancelled", "账号已变更，请重新选择直连设备"));
+                }
+                Some(self.prepare_mishare_direct(target, device_mode, revision)
+                    .map_err(|reason| CommandError::new("mishare_direct_unavailable", reason))?)
+            }
+        };
         let mut tasks = Vec::with_capacity(paths.len());
         for path in paths {
+            if direct.as_ref().is_some_and(|request| request.revoked()) {
+                return Err(CommandError::new("cancelled", "本次直连授权已撤销"));
+            }
             let path = path.clone();
             let transfer_id = uuid::Uuid::new_v4().to_string();
             let meta =
@@ -57,7 +73,7 @@ impl Runtime {
                     "该设备不支持文件互传",
                 ));
             }
-            Ok(Some(device)) => Some(device.clone()),
+            Ok(Some(device)) => Some(device),
             Ok(None) if target.trim().is_empty() => {
                 return Err(CommandError::new(
                     "no_eligible_device",
@@ -67,7 +83,10 @@ impl Runtime {
             Ok(None) => None,
             Err(error) => return Err(CommandError::new("ambiguous_device", error.to_string())),
         };
-        let is_ble_only = matched_dev
+        if direct.is_some() && !matched_dev.is_some_and(|device| device.device_id.eq_ignore_ascii_case(target)) {
+            return Err(CommandError::new("device_offline", "直连目标已离线，请重新选择设备"));
+        }
+        let is_ble_only = direct.is_none() && matched_dev
             .as_ref()
             .is_some_and(|d| d.ip_addresses.is_empty() || d.kcp_port.is_none());
         let target_display = matched_dev
@@ -80,6 +99,7 @@ impl Runtime {
             .unwrap_or_else(|| target.to_owned());
         if self.account_session_generation() != account_generation
             || self.sdk_host.snapshot().identity_revision != revision
+            || direct.as_ref().is_some_and(|request| request.revoked())
         {
             return Err(CommandError::new("cancelled", "设备身份已切换，请重新选择接收设备"));
         }
@@ -105,7 +125,16 @@ impl Runtime {
         let spawned = std::thread::Builder::new()
             .name("mishare-send-batch".into())
             .spawn(move || trace.run(|| {
-                let _serial = owner.mishare_send_lock.lock().unwrap();
+                let _serial = match owner.mishare_send_lock.lock() {
+                    Ok(guard) => guard,
+                    Err(error) => {
+                        tracing::error!(%error, "互传发送串行锁已中毒，中止本批发送");
+                        for (_, meta) in tasks {
+                            ft.mark_failed(&meta.transfer_id, format!("互传发送串行锁已异常中断：{error}"));
+                        }
+                        return;
+                    }
+                };
                 for (path_buf, meta) in tasks {
                     let tid = meta.transfer_id.clone();
                     let timer = Timer::start(Stage::BatchItem);
@@ -118,6 +147,7 @@ impl Runtime {
                     if !owner.cross_device_flow_enabled()
                         || owner.account_session_generation() != account_generation
                         || owner.sdk_host.snapshot().identity_revision != revision
+                        || direct.as_ref().is_some_and(|request| request.revoked())
                     {
                         ft.request_cancel(&tid);
                         timer.finish(Some(Reason::Cancelled));
@@ -126,7 +156,7 @@ impl Runtime {
                     let size_str = crate::services::file_transfer::engine::format_bytes_human(meta.file_size);
                     let size_with_hint = if is_ble_only { format!("{size_str} · 连接同一 Wi-Fi 更快") } else { size_str };
                     crate::host::notify::mishare_sending(&fname, &size_with_hint, (!display.is_empty()).then_some(display.as_str()), Some(&path_buf));
-                    match owner.send_mishare_to_device(&path_buf, &meta, &tgt) {
+                    match owner.send_mishare_to_device(&path_buf, &meta, &tgt, direct.as_ref()) {
                 Ok((target_name, transport)) => {
                     if ft.is_cancelled(&tid) || owner.account_session_generation() != account_generation {
                         timer.finish(Some(Reason::Cancelled));

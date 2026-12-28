@@ -15,7 +15,7 @@ const IPV4_DSTADDR_OPTION: libc::c_int = libc::IP_RECVDSTADDR;
 
 pub(super) fn enable(socket: &UdpSocket) -> io::Result<()> {
     let enabled: libc::c_int = 1;
-    // 安全性：描述符借自有效套接字，选项指针与长度对应一个已初始化的整数。
+    // SAFETY: 文件描述符借自有效 UDP 套接字，`enabled` 为已初始化的栈上 `c_int`，指针与长度匹配。
     let result = unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
@@ -36,9 +36,9 @@ pub(super) fn recv(
     socket: &UdpSocket,
     buffer: &mut [u8],
 ) -> io::Result<(usize, SocketAddr, Ipv4Addr)> {
-    // 安全性：这些 C 结构仅含标量与指针，全零初始化有效；所有输出缓冲区
-    // 在 recvmsg 返回前均存活，指针不会逃逸出本函数。
+    // SAFETY: `libc::sockaddr_in` 为纯 C POD 结构体，全零初始化安全合法。
     let mut peer: libc::sockaddr_in = unsafe { zeroed() };
+    // SAFETY: `libc::msghdr` 仅含标量与可空指针，全零初始化安全合法，后续字段均在 `recvmsg` 调用前赋值。
     let mut message: libc::msghdr = unsafe { zeroed() };
     let mut vector = libc::iovec {
         iov_base: buffer.as_mut_ptr().cast(),
@@ -59,7 +59,7 @@ pub(super) fn recv(
     {
         message.msg_controllen = size_of_val(&control) as libc::socklen_t;
     }
-    // 安全性：message 引用的缓冲区可写，且长度与声明一致。
+    // SAFETY: `socket` 文件描述符有效，`message` 指向的 `peer`、`vector`、`buffer` 与 `control` 缓冲区均在调用期间存活且可写，长度与声明一致。
     let length = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut message, 0) };
     if length < 0 {
         return Err(io::Error::last_os_error());
@@ -73,8 +73,7 @@ pub(super) fn recv(
             "incomplete KCP UDP address metadata",
         ));
     }
-    // 安全性：recvmsg 已初始化辅助数据及其长度，CMSG 函数仅遍历该缓冲区。
-    // 读取辅助结构前核对长度，read_unaligned 不额外假设数据对齐。
+    // SAFETY: `recvmsg` 已初始化辅助数据区及其长度，`CMSG_FIRSTHDR`/`CMSG_NXTHDR` 仅遍历该有效缓冲区；读取具体结构体前已校验 `cmsg_len`，且使用 `read_unaligned` 避免对齐假设。
     let destination = unsafe {
         let mut header = libc::CMSG_FIRSTHDR(&message);
         let mut destination = None;

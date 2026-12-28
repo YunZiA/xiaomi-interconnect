@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use super::device_profile::{DeviceMode, TransferPreferences, TransferSettings};
+use super::device_profile::{DeviceMode, NetworkDirectSettings, TransferSettings};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -28,8 +28,9 @@ pub struct AppConfig {
     pub mirror_relay_enabled: bool,
     #[serde(default)]
     pub device_mode: DeviceMode,
+    /// 按设备身份持久化的单源网络与直连配置（`WifiDirectMode` + `NetworkAdvancedSettings`）。
     #[serde(default)]
-    pub transfer_settings: TransferSettings,
+    pub network_direct: NetworkDirectSettings,
     /// 跨端剪贴板同步开关（收口至单一 `AppConfig` 持久化）。
     #[serde(default = "default_clipboard_sync_enabled")]
     pub clipboard_sync_enabled: bool,
@@ -48,6 +49,9 @@ pub struct AppConfig {
     /// 用户主动忽略的远端构建标识（不再在侧栏展示未读红点或后台自动下载）。
     #[serde(default)]
     pub ignored_update_build_id: Option<String>,
+    /// 界面显示语言偏好（`system` 跟随系统、`zh-CN` 简体中文、`en-US` 英文）。
+    #[serde(default)]
+    pub language: crate::i18n::LanguagePreference,
     pub data_dir: PathBuf,
 }
 
@@ -118,14 +122,32 @@ impl AppConfig {
                     raw_val["device_mode"] = serde_json::json!(DeviceMode::default());
                     raw_val["cross_device_flow_enabled"] = false.into();
                 }
-                if raw_val.get("transfer_settings").is_some_and(|v| !v.is_object()) {
-                    let safe = TransferPreferences::defaults(DeviceMode::MacBook);
-                    raw_val["transfer_settings"] = serde_json::json!({"pc":safe, "macbook":safe, "pad":safe});
+                if raw_val.get("network_direct").is_some_and(|v| !v.is_object()) {
+                    raw_val["network_direct"] =
+                        serde_json::json!(NetworkDirectSettings::all_lan_only_fallback());
+                }
+                if raw_val
+                    .get("language")
+                    .is_some_and(|v| serde_json::from_value::<crate::i18n::LanguagePreference>(v.clone()).is_err())
+                {
+                    raw_val["language"] = serde_json::json!(crate::i18n::LanguagePreference::default());
                 }
                 if let Ok(mut config) = serde_json::from_value::<AppConfig>(raw_val.clone()) {
                     // 调用方指定的私有数据目录为权威目录，避免陈旧配置重定向凭据路径。
                     config.data_dir = data_dir.to_path_buf();
                     let mut migration = Migration::default();
+                    if raw_val.get("network_direct").is_none() {
+                        if let Some(legacy_val) = raw_val.get("transfer_settings") {
+                            config.network_direct = if legacy_val.is_object() {
+                                serde_json::from_value::<TransferSettings>(legacy_val.clone())
+                                    .map(|legacy| NetworkDirectSettings::migrate_from_legacy(&legacy))
+                                    .unwrap_or_else(|_| NetworkDirectSettings::all_lan_only_fallback())
+                            } else {
+                                NetworkDirectSettings::all_lan_only_fallback()
+                            };
+                            migration.save = true;
+                        }
+                    }
                     if raw_val.get("device_mode").is_none() && raw_val.get("spoof_as_pad").is_some() {
                         if raw_val["spoof_as_pad"] == true {
                             config.device_mode = DeviceMode::XiaomiPad;
@@ -183,13 +205,14 @@ impl AppConfig {
             notification_relay_enabled: true,
             mirror_relay_enabled: true,
             device_mode: DeviceMode::default(),
-            transfer_settings: TransferSettings::default(),
+            network_direct: NetworkDirectSettings::default(),
             clipboard_sync_enabled,
             mishare_save_dir,
             update_channel: None,
             auto_check_updates: true,
             auto_download_updates: None,
             ignored_update_build_id: None,
+            language: crate::i18n::LanguagePreference::default(),
             data_dir: data_dir.to_path_buf(),
         };
         (config, Migration { save: true, ..Default::default() })
@@ -312,7 +335,11 @@ pub(crate) fn resolve_configured_download_dir(custom: Option<String>) -> PathBuf
 
 #[cfg(test)]
 mod tests {
-    use super::{AppConfig, DeviceMode, TransferPreferences};
+    use super::{AppConfig, DeviceMode};
+    use crate::host::device_profile::{
+        derive_legacy_preferences, migrate_legacy_preferences, NetworkAdvancedSettings,
+        TransferPreferences, WifiDirectMode,
+    };
 
     #[test]
     fn migration_preserves_unrelated_settings_and_legacy_files() {
@@ -335,19 +362,161 @@ mod tests {
         assert!(legacy.exists());
         assert!(!std::fs::read_to_string(&path).unwrap().contains("spoof_as_pad"));
         migrated.device_mode = DeviceMode::MacBook;
-        migrated.transfer_settings.set(DeviceMode::XiaomiPc, TransferPreferences::defaults(DeviceMode::XiaomiPc));
+        migrated
+            .network_direct
+            .set_wifi_direct_mode(DeviceMode::XiaomiPc, WifiDirectMode::AllowSwitch);
+        migrated
+            .network_direct
+            .set_wifi_direct_mode(DeviceMode::MacBook, WifiDirectMode::LanOnly);
         migrated.save().unwrap();
         assert_eq!(config.current_settings().trusted_device_type, 14);
         let loaded = AppConfig::load_readonly(&root);
-        assert!(loaded.transfer_settings.get(DeviceMode::XiaomiPc).permits_p2p());
-        assert!(!loaded.transfer_settings.get(DeviceMode::MacBook).permits_p2p());
+        assert_eq!(
+            loaded.network_direct.wifi_direct_mode(DeviceMode::XiaomiPc),
+            WifiDirectMode::AllowSwitch
+        );
+        assert_eq!(
+            loaded.network_direct.wifi_direct_mode(DeviceMode::MacBook),
+            WifiDirectMode::LanOnly
+        );
         json["device_mode"] = "macbook".into();
-        json["transfer_settings"]["macbook"] = serde_json::json!({"allow_cross_network": true});
+        json.as_object_mut().unwrap().remove("network_direct");
+        json["transfer_settings"] = serde_json::json!({
+            "macbook": {"allow_cross_network": true}
+        });
         std::fs::write(&path, json.to_string()).unwrap();
         let damaged = AppConfig::load_readonly(&root);
         assert_eq!(damaged.device_id, config.device_id);
         assert_eq!(damaged.device_mode, DeviceMode::MacBook);
-        assert!(!damaged.transfer_settings.get(damaged.device_mode).permits_p2p());
+        assert_eq!(
+            damaged.network_direct.wifi_direct_mode(damaged.device_mode),
+            WifiDirectMode::LanOnly
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn lossless_four_branch_migration_from_legacy_transfer_settings() {
+        // 1. 纯函数四分支映射核验（§10.2）
+        assert_eq!(
+            migrate_legacy_preferences(None),
+            (
+                WifiDirectMode::ConcurrentOnly,
+                NetworkAdvancedSettings::default()
+            )
+        );
+        assert_eq!(
+            migrate_legacy_preferences(Some(TransferPreferences {
+                prefer_lan: false,
+                prevent_wifi_switch: false,
+                allow_cross_network: false,
+            })),
+            (
+                WifiDirectMode::LanOnly,
+                NetworkAdvancedSettings {
+                    prefer_lan_when_concurrent: false,
+                    ..NetworkAdvancedSettings::default()
+                }
+            )
+        );
+        assert_eq!(
+            migrate_legacy_preferences(Some(TransferPreferences {
+                prefer_lan: true,
+                prevent_wifi_switch: true,
+                allow_cross_network: true,
+            })),
+            (
+                WifiDirectMode::ConcurrentOnly,
+                NetworkAdvancedSettings {
+                    prefer_lan_when_concurrent: true,
+                    ..NetworkAdvancedSettings::default()
+                }
+            )
+        );
+        assert_eq!(
+            migrate_legacy_preferences(Some(TransferPreferences {
+                prefer_lan: false,
+                prevent_wifi_switch: false,
+                allow_cross_network: true,
+            })),
+            (
+                WifiDirectMode::AllowSwitch,
+                NetworkAdvancedSettings {
+                    prefer_lan_when_concurrent: false,
+                    ..NetworkAdvancedSettings::default()
+                }
+            )
+        );
+
+        // 2. 单向派生与逆向迁移语义一致
+        for mode in [
+            WifiDirectMode::LanOnly,
+            WifiDirectMode::ConcurrentOnly,
+            WifiDirectMode::AllowSwitch,
+        ] {
+            for prefer_lan in [true, false] {
+                let adv = NetworkAdvancedSettings {
+                    prefer_lan_when_concurrent: prefer_lan,
+                    ..NetworkAdvancedSettings::default()
+                };
+                let derived = derive_legacy_preferences(mode, adv);
+                let (migrated_mode, migrated_adv) = migrate_legacy_preferences(Some(derived));
+                assert_eq!(migrated_mode, mode);
+                assert_eq!(migrated_adv.prefer_lan_when_concurrent, prefer_lan);
+            }
+        }
+
+        // 3. config.json 落盘迁移：load_readonly 绝不写盘，load_or_default 迁移后落盘且保留各身份语义
+        let root = std::env::temp_dir().join(format!(
+            "xiaomi-interconnect-legacy-direct-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let legacy_json = serde_json::json!({
+            "device_id": "test-legacy-id",
+            "device_name": "测试主机",
+            "sync_port": 14929,
+            "poll_interval_ms": 500,
+            "max_history": 50,
+            "device_mode": "xiaomi_pc",
+            "transfer_settings": {
+                "pc": { "prefer_lan": false, "prevent_wifi_switch": false, "allow_cross_network": true },
+                "macbook": { "prefer_lan": true, "prevent_wifi_switch": true, "allow_cross_network": false },
+                "pad": { "prefer_lan": false, "prevent_wifi_switch": true, "allow_cross_network": true }
+            },
+            "data_dir": root
+        });
+        let config_path = root.join("config.json");
+        let raw_before = serde_json::to_string_pretty(&legacy_json).unwrap();
+        std::fs::write(&config_path, &raw_before).unwrap();
+
+        let ro = AppConfig::load_readonly(&root);
+        assert_eq!(
+            ro.network_direct.wifi_direct_mode(DeviceMode::XiaomiPc),
+            WifiDirectMode::AllowSwitch
+        );
+        assert!(!ro.network_direct.network_advanced(DeviceMode::XiaomiPc).prefer_lan_when_concurrent);
+        assert_eq!(
+            ro.network_direct.wifi_direct_mode(DeviceMode::MacBook),
+            WifiDirectMode::LanOnly
+        );
+        assert!(ro.network_direct.network_advanced(DeviceMode::MacBook).prefer_lan_when_concurrent);
+        assert_eq!(
+            ro.network_direct.wifi_direct_mode(DeviceMode::XiaomiPad),
+            WifiDirectMode::ConcurrentOnly
+        );
+        assert!(!ro.network_direct.network_advanced(DeviceMode::XiaomiPad).prefer_lan_when_concurrent);
+        assert_eq!(
+            std::fs::read_to_string(&config_path).unwrap(),
+            raw_before,
+            "load_readonly 绝不能写盘"
+        );
+
+        let migrated = AppConfig::load_or_default(root.clone());
+        assert_eq!(migrated.device_id, "test-legacy-id");
+        let saved_after = std::fs::read_to_string(&config_path).unwrap();
+        assert!(saved_after.contains("network_direct"));
+        assert!(!saved_after.contains("transfer_settings"));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -470,6 +639,53 @@ mod tests {
         // 迁移后旧 txt 已移除，且再次 load_or_default 不会覆写 config.json
         assert!(!data_dir.join("clipboard_sync_enabled.txt").exists());
         assert!(!data_dir.join("mishare_save_dir.txt").exists());
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[test]
+    fn language_preference_defaults_to_system_falls_back_on_corrupt_value_and_roundtrips() {
+        use crate::i18n::LanguagePreference;
+
+        let data_dir = std::env::temp_dir().join(format!(
+            "xiaomi-interconnect-lang-config-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let legacy_json = serde_json::json!({
+            "device_id": "test-lang-dev-id",
+            "device_name": "测试主机",
+            "sync_port": 14929,
+            "poll_interval_ms": 500,
+            "max_history": 50,
+            "data_dir": data_dir
+        });
+        std::fs::write(
+            data_dir.join("config.json"),
+            serde_json::to_vec_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        let mut config = AppConfig::load_or_default(data_dir.clone());
+        assert_eq!(config.language, LanguagePreference::System);
+
+        config.language = LanguagePreference::EnUs;
+        config.save().unwrap();
+        let reloaded = AppConfig::load_readonly(&data_dir);
+        assert_eq!(reloaded.language, LanguagePreference::EnUs);
+        assert_eq!(reloaded.device_id, "test-lang-dev-id");
+
+        // 损坏的 language 字段必须优雅回退为 System 且保留原有 device_id。
+        let mut corrupt = serde_json::to_value(&reloaded).unwrap();
+        corrupt["language"] = serde_json::json!("xx-INVALID");
+        std::fs::write(
+            data_dir.join("config.json"),
+            serde_json::to_vec_pretty(&corrupt).unwrap(),
+        )
+        .unwrap();
+        let recovered = AppConfig::load_readonly(&data_dir);
+        assert_eq!(recovered.language, LanguagePreference::System);
+        assert_eq!(recovered.device_id, "test-lang-dev-id");
+
         std::fs::remove_dir_all(data_dir).unwrap();
     }
 }

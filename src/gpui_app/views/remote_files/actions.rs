@@ -1,10 +1,12 @@
 //! 远程目录查询与文件操作的异步任务。
 
 use super::*;
+use crate::i18n::{current_locale, tr, Locale};
 
 impl RemoteFilesView {
     pub(crate) fn select_remote_file_device(&mut self, device_id: String, cx: &mut Context<Self>) {
         self.confirm.clear();
+        self.last_upload_report = None;
         self.remote_file_device_id = Some(device_id.clone());
         self.remote_file_entries = Arc::default();
         self.remote_file_search_input
@@ -96,7 +98,10 @@ impl RemoteFilesView {
 
     pub(crate) fn connect_remote_file_device(&mut self, device_id: String, cx: &mut Context<Self>) {
         if device_id.trim().is_empty() {
-            self.show_toast("暂无支持远程文件的设备", cx);
+            self.show_toast(
+                tr("暂无支持远程文件的设备", "No devices support remote files"),
+                cx,
+            );
             return;
         }
         if self.remote_file_device_id.is_none() {
@@ -109,7 +114,13 @@ impl RemoteFilesView {
         let cat = self.remote_file_category;
         let generation = self.begin_request(cx);
         let account_generation = self.runtime.read(cx).account_generation();
-        self.show_toast("正在连接手机文件服务并同步目录索引…", cx);
+        self.show_toast(
+            tr(
+                "正在连接手机文件服务并同步目录索引…",
+                "Connecting to phone file service and syncing index…",
+            ),
+            cx,
+        );
         cx.spawn(async move |this, cx| {
             let dev_clone = device_id.clone();
             let path_clone = path.clone();
@@ -151,9 +162,19 @@ impl RemoteFilesView {
                             s.device_id.eq_ignore_ascii_case(&device_id)
                                 && s.auth_status == "waiting_phone_confirm"
                         }) {
-                            this.show_toast("请在手机上确认文件访问请求", cx);
+                            this.show_toast(
+                                tr(
+                                    "请在手机上确认文件访问请求",
+                                    "Please confirm the file access request on your phone",
+                                ),
+                                cx,
+                            );
                         } else {
-                            this.report_error("连接远程文件", error, cx);
+                            this.report_error(
+                                tr("连接远程文件", "Connect remote files"),
+                                error,
+                                cx,
+                            );
                         }
                         cx.notify();
                         return;
@@ -366,8 +387,14 @@ impl RemoteFilesView {
                     return;
                 }
                 match res {
-                    Ok(()) => this.show_toast("已删除远程条目", cx),
-                    Err(e) => this.show_toast(format!("删除失败：{e}"), cx),
+                    Ok(()) => this.show_toast(tr("已删除远程条目", "Remote item deleted"), cx),
+                    Err(e) => this.show_toast(
+                        match current_locale() {
+                            Locale::ZhCn => format!("删除失败：{e}"),
+                            Locale::EnUs => format!("Delete failed: {e}"),
+                        },
+                        cx,
+                    ),
                 }
                 this.refresh_if_current(device_id, cx);
             });
@@ -382,7 +409,10 @@ impl RemoteFilesView {
         cx: &mut Context<Self>,
     ) {
         let client = self.client.clone();
-        self.show_toast("正在从手机拉取文件…", cx);
+        self.show_toast(
+            tr("正在从手机拉取文件…", "Downloading file from phone…"),
+            cx,
+        );
         let account_generation = self.runtime.read(cx).account_generation();
         cx.spawn(async move |this, cx| {
             let res = cx
@@ -400,10 +430,22 @@ impl RemoteFilesView {
                 }
                 match res {
                     Ok(saved) => {
-                        this.show_toast(format!("已下载至 {}", saved.display()), cx);
+                        this.show_toast(
+                            match current_locale() {
+                                Locale::ZhCn => format!("已下载至 {}", saved.display()),
+                                Locale::EnUs => format!("Downloaded to {}", saved.display()),
+                            },
+                            cx,
+                        );
                     }
                     Err(e) => {
-                        this.show_toast(format!("下载失败：{e}"), cx);
+                        this.show_toast(
+                            match current_locale() {
+                                Locale::ZhCn => format!("下载失败：{e}"),
+                                Locale::EnUs => format!("Download failed: {e}"),
+                            },
+                            cx,
+                        );
                     }
                 }
                 cx.notify();
@@ -412,9 +454,105 @@ impl RemoteFilesView {
         .detach();
     }
 
+    fn resolve_device_name(&self, device_id: &str, cx: &App) -> String {
+        self.snapshot(cx)
+            .devices
+            .iter()
+            .find(|d| d.id.eq_ignore_ascii_case(device_id))
+            .map(|d| d.name.clone())
+            .or_else(|| {
+                self.remote_file_states
+                    .iter()
+                    .find(|s| s.device_id.eq_ignore_ascii_case(device_id))
+                    .map(|s| s.device_name.clone())
+            })
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| device_id.to_string())
+    }
+
+    /// 汇总批量上传结果：全部成功时清理报告；部分或全部失败时保留结果条与失败项重试入口。
+    pub(super) fn apply_upload_batch_result(
+        &mut self,
+        device_id: String,
+        device_name: String,
+        remote_dir: String,
+        succeeded: usize,
+        failures: Vec<(PathBuf, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        if failures.is_empty() {
+            self.last_upload_report = None;
+            self.show_toast(
+                match current_locale() {
+                    Locale::ZhCn => format!("已上传 {succeeded} 个文件至 {remote_dir}"),
+                    Locale::EnUs => format!("Uploaded {succeeded} file(s) to {remote_dir}"),
+                },
+                cx,
+            );
+        } else {
+            let failed = failures.len();
+            let first_reason = failures
+                .first()
+                .map(|(_, reason)| reason.clone())
+                .unwrap_or_default();
+            self.last_upload_report = Some(UploadBatchReport {
+                device_id: device_id.clone(),
+                device_name,
+                remote_dir: remote_dir.clone(),
+                succeeded,
+                failures,
+            });
+            if succeeded == 0 {
+                self.show_toast(
+                    match current_locale() {
+                        Locale::ZhCn => format!("上传失败（共 {failed} 个文件）：{first_reason}"),
+                        Locale::EnUs => format!("Upload failed ({failed} file(s)): {first_reason}"),
+                    },
+                    cx,
+                );
+            } else {
+                self.show_toast(
+                    match current_locale() {
+                        Locale::ZhCn => {
+                            format!("已上传 {succeeded} 个文件，{failed} 个失败：{first_reason}")
+                        }
+                        Locale::EnUs => {
+                            format!("Uploaded {succeeded} file(s), {failed} failed: {first_reason}")
+                        }
+                    },
+                    cx,
+                );
+            }
+        }
+        if succeeded > 0 {
+            self.refresh_if_current(device_id, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn retry_failed_uploads(&mut self, cx: &mut Context<Self>) {
+        let Some(report) = self.last_upload_report.take() else {
+            return;
+        };
+        let paths: Vec<PathBuf> = report.failures.into_iter().map(|(path, _)| path).collect();
+        self.upload_remote_files_to_dir(report.device_id, report.remote_dir, paths, cx);
+    }
+
     pub(crate) fn upload_remote_files_paths(
         &mut self,
         device_id: String,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let remote_dir = self.remote_file_current_path.clone();
+        self.upload_remote_files_to_dir(device_id, remote_dir, paths, cx);
+    }
+
+    fn upload_remote_files_to_dir(
+        &mut self,
+        device_id: String,
+        remote_dir: String,
         paths: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) {
@@ -422,10 +560,13 @@ impl RemoteFilesView {
         if files.is_empty() || device_id.is_empty() {
             return;
         }
-        let remote_dir = self.remote_file_current_path.clone();
+        let device_name = self.resolve_device_name(&device_id, cx);
         let client = self.client.clone();
         self.set_busy_message(
-            Some(format!("正在上传 {} 个文件至手机目录…", files.len())),
+            Some(match current_locale() {
+                Locale::ZhCn => format!("正在上传 {} 个文件至手机目录…", files.len()),
+                Locale::EnUs => format!("Uploading {} file(s) to phone…", files.len()),
+            }),
             cx,
         );
         cx.notify();
@@ -433,21 +574,18 @@ impl RemoteFilesView {
         cx.spawn(async move |this, cx| {
             let dev_clone = device_id.clone();
             let dir_clone = remote_dir.clone();
-            let uploaded = cx
+            let (succeeded, failures) = cx
                 .background_executor()
                 .spawn(async move {
                     let mut ok_count = 0usize;
-                    for p in &files {
-                        if client
-                            .remote_file()
-                            .upload(&dev_clone, p, &dir_clone)
-                            .await
-                            .is_ok()
-                        {
-                            ok_count += 1;
+                    let mut failures = Vec::new();
+                    for p in files {
+                        match client.remote_file().upload(&dev_clone, &p, &dir_clone).await {
+                            Ok(_) => ok_count += 1,
+                            Err(err) => failures.push((p, err.to_string())),
                         }
                     }
-                    ok_count
+                    (ok_count, failures)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -455,8 +593,14 @@ impl RemoteFilesView {
                     return;
                 }
                 this.set_busy_message(None, cx);
-                this.show_toast(format!("已上传 {uploaded} 个文件至 {remote_dir}"), cx);
-                this.refresh_if_current(device_id, cx);
+                this.apply_upload_batch_result(
+                    device_id,
+                    device_name,
+                    remote_dir,
+                    succeeded,
+                    failures,
+                    cx,
+                );
             });
         })
         .detach();
@@ -471,7 +615,13 @@ impl RemoteFilesView {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("选择要上传到当前手机目录的文件".into()),
+            prompt: Some(
+                tr(
+                    "选择要上传到当前手机目录的文件",
+                    "Choose files to upload to this phone folder",
+                )
+                .into(),
+            ),
         });
         let account_generation = self.runtime.read(cx).account_generation();
         cx.spawn(async move |this, cx| {
@@ -495,12 +645,18 @@ impl RemoteFilesView {
         cx: &mut Context<Self>,
     ) {
         if device_id.trim().is_empty() {
-            self.show_toast("暂无支持远程文件的设备", cx);
+            self.show_toast(
+                tr("暂无支持远程文件的设备", "No devices support remote files"),
+                cx,
+            );
             return;
         }
         let client = self.client.clone();
         let account_generation = self.runtime.read(cx).account_generation();
-        self.set_busy_message(Some("正在连接并挂载手机存储…".to_string()), cx);
+        self.set_busy_message(
+            Some(tr("正在连接并挂载手机存储…", "Connecting and mounting phone storage…").to_string()),
+            cx,
+        );
         cx.notify();
         cx.spawn(async move |this, cx| {
             let (res, states_res) = cx
@@ -521,7 +677,13 @@ impl RemoteFilesView {
                 }
                 match res {
                     Ok(target) => {
-                        this.show_toast(format!("已在系统文件管理器中打开 ({target})"), cx);
+                        this.show_toast(
+                            match current_locale() {
+                                Locale::ZhCn => format!("已在系统文件管理器中打开 ({target})"),
+                                Locale::EnUs => format!("Opened in file manager ({target})"),
+                            },
+                            cx,
+                        );
                     }
                     Err(e) => {
                         this.show_toast(format!("{e}"), cx);
@@ -551,8 +713,17 @@ impl RemoteFilesView {
                     return;
                 }
                 match res {
-                    Ok(_) => this.show_toast("已将本地修改写回手机", cx),
-                    Err(e) => this.show_toast(format!("写回手机失败：{e}"), cx),
+                    Ok(_) => this.show_toast(
+                        tr("已将本地修改写回手机", "Saved local changes back to phone"),
+                        cx,
+                    ),
+                    Err(e) => this.show_toast(
+                        match current_locale() {
+                            Locale::ZhCn => format!("写回手机失败：{e}"),
+                            Locale::EnUs => format!("Writeback to phone failed: {e}"),
+                        },
+                        cx,
+                    ),
                 }
                 cx.notify();
             });

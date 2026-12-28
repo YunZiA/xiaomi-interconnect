@@ -50,10 +50,10 @@ GIT_REVISION="source"
 if git -C "$ROOT_DIR" rev-parse --short=12 HEAD >/dev/null 2>&1; then
     GIT_REVISION="$(git -C "$ROOT_DIR" rev-parse --short=12 HEAD)"
 fi
-BUILD_ID="${CLIPBOARD_SYNC_BUILD_ID:-${PACKAGE_VERSION}+${GIT_REVISION}.$(date -u +%Y%m%d%H%M%S)}"
+BUILD_ID="${INTERCONNECT_BUILD_ID:-${CLIPBOARD_SYNC_BUILD_ID:-${PACKAGE_VERSION}+${GIT_REVISION}.$(date -u +%Y%m%d%H%M%S)}}"
 
 echo "构建 Rust 原生二进制与 GPUI 客户端 (cargo-xwin, ${TARGET_TRIPLE})..."
-CLIPBOARD_SYNC_BUILD_ID="$BUILD_ID" \
+INTERCONNECT_BUILD_ID="$BUILD_ID" \
 GPUI_SHADERS_DIR="${GPUI_SHADERS_DIR:-$ROOT_DIR/assets/windows/gpui_d3d11_shaders}" \
     cargo xwin build --release --bin xiaomi_interconnect --target "$TARGET_TRIPLE" --manifest-path "$ROOT_DIR/Cargo.toml"
 

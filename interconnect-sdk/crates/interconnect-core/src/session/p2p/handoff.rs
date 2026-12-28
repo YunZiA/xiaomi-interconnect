@@ -206,9 +206,10 @@ impl P2pHandoff {
                 .as_ref()
                 .and_then(|value| value.server_query.as_ref());
             let mut response = accepted_response();
-            response.upgrade = self.client.policy.p2p_query_response(
-                (request.request_conn_type == P2P_MEDIUM_TYPE || query.is_some())
-                    && self.client.policy.service_upgrade_allowed(&request.service_name, false),
+            response.upgrade = self.client.policy.p2p_query_response_for_named_service(
+                &request.service_name,
+                false,
+                request.request_conn_type == P2P_MEDIUM_TYPE || query.is_some(),
                 query,
                 local.ip,
                 false,
@@ -246,8 +247,15 @@ impl P2pHandoff {
             );
             anyhow::ensure!(
                 self.client.services.accepts(&pending.request.service_name)
-                    && self.client.policy.service_upgrade_allowed(&pending.request.service_name, false),
-                "P2P 服务已停用"
+                    && self
+                        .client
+                        .policy
+                        .service_upgrade_allowed(&pending.request.service_name, false)
+                    && self
+                        .client
+                        .policy
+                        .allow_client_join_for_service(&pending.request.service_name, false),
+                "P2P 服务已停用或当前策略禁止客户端入组"
             );
             let config = available
                 .server_config
@@ -425,6 +433,145 @@ mod tests {
         assert!(handoff.negotiate(&offer(), &keys(), None, local()).is_err());
         begin(&mut handoff, 8);
         handoff.client.stop.request_stop();
+        assert!(handoff.negotiate(&offer(), &keys(), None, local()).is_err());
+    }
+
+    #[test]
+    fn go_only_concurrent_mode_never_declares_client_capability_on_phone_initiated_ble_handoff() {
+        use crate::driver_api::{
+            wifi_p2p::{
+                CapabilityState, P2pAssociation, P2pCapabilities, P2pJoinConfig,
+                WifiConcurrencyCapabilities, WifiConnectionState, WifiDirectMode,
+                WifiInterfaceInfo, WifiP2pDriver,
+            },
+            StopToken,
+        };
+        use crate::transport::p2p::{P2pPolicy, P2pPreference};
+        use crate::wire::{
+            netbus_frame::{decode_miconnect_frame, LogiConnServerQueryFrame},
+            trans_packet::decode_trans_packet,
+        };
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+
+        struct GoOnlyConcurrentDriver {
+            wifi_connected: AtomicBool,
+        }
+
+        impl WifiP2pDriver for GoOnlyConcurrentDriver {
+            fn capabilities(&self) -> P2pCapabilities {
+                P2pCapabilities {
+                    join_legacy_ap: true,
+                    discover_group: true,
+                    host_autonomous_go: true,
+                }
+            }
+            fn concurrency_capabilities(&self) -> WifiConcurrencyCapabilities {
+                WifiConcurrencyCapabilities {
+                    sta_go: CapabilityState::Advertised,
+                    sta_gc: CapabilityState::Unsupported,
+                    ..Default::default()
+                }
+            }
+            fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
+                Some(WifiInterfaceInfo {
+                    state: if self.wifi_connected.load(Ordering::Acquire) {
+                        WifiConnectionState::Connected
+                    } else {
+                        WifiConnectionState::Disconnected
+                    },
+                    ..Default::default()
+                })
+            }
+            fn join_group(
+                &self,
+                _: &P2pJoinConfig,
+                _: StopToken,
+            ) -> anyhow::Result<P2pAssociation> {
+                anyhow::bail!("unused")
+            }
+        }
+
+        struct ConcurrentOnlyHost;
+        impl crate::host_api::HostAdapter for ConcurrentOnlyHost {
+            fn snapshot(&self) -> crate::host_api::HostSnapshot {
+                unreachable!()
+            }
+            fn hardware_descriptor(&self) -> crate::domain::hardware::HardwareDescriptor {
+                unreachable!()
+            }
+            fn local_interfaces(&self) -> Vec<crate::host_api::LocalInterfaceInfo> {
+                Vec::new()
+            }
+            fn local_network_identity(&self) -> crate::host_api::LocalNetworkIdentity {
+                Default::default()
+            }
+            fn wifi_direct_mode(&self) -> WifiDirectMode {
+                WifiDirectMode::ConcurrentOnly
+            }
+            fn allow_p2p_upgrade(&self, service: &str, _: bool) -> bool {
+                service == "fixture.primary"
+            }
+        }
+
+        let driver = Arc::new(GoOnlyConcurrentDriver {
+            wifi_connected: AtomicBool::new(true),
+        });
+        let policy = Arc::new(
+            P2pPolicy::new(driver.clone(), P2pPreference::Auto)
+                .with_host(Arc::new(ConcurrentOnlyHost)),
+        );
+        assert!(policy.allow_host_autonomous_go("fixture.primary", false));
+        assert!(!policy.allow_client_join_for_service("fixture.primary", false));
+
+        let mut handoff = client().handoff(3);
+        handoff.client.policy = Arc::clone(&policy);
+        let mut req = request("fixture.primary", br#"{"fixture":true}"#.to_vec());
+        req.request_conn_type = P2P_MEDIUM_TYPE;
+        let mut inner = request_inner_frame(req);
+        inner.upgrade = Some(LogiConnUpgradeFrame {
+            frame_type: 1,
+            server_query: Some(LogiConnServerQueryFrame {
+                can_be_client: true,
+                can_be_server: Some(true),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        // 场景 1：仅允许本地 GO 建组时，手机主动发起 BLE 升级不得回发 can_be_client = true。
+        let negotiated = handoff
+            .negotiate(&frame(8, 0, 77, inner.clone()), &keys(), None, local())
+            .unwrap();
+        assert_eq!(negotiated.replies.len(), 1);
+        let trans = decode_trans_packet(&negotiated.replies[0]).unwrap();
+        let miconnect = decode_miconnect_frame(trans.payload).unwrap();
+        let logi = &miconnect.frame_v0.unwrap().logi_conn_frames[0];
+        let decoded_reply = decode_protocol_logical_frame(logi, Some(&keys())).unwrap();
+        assert!(
+            decoded_reply.upgrade.is_none(),
+            "仅允许 GO 建组时绝不能回发携带 can_be_client=true 的 upgrade 帧"
+        );
+        assert!(handoff.pending.is_empty());
+        assert!(handoff.negotiate(&offer(), &keys(), None, local()).is_err());
+
+        // 场景 2：初次查询时 Wi-Fi 空闲允许客户端入组，但在 ServerAvailable 到达前用户连上主 Wi-Fi，
+        // 必须拒绝后续 ServerAvailable 交接。
+        driver.wifi_connected.store(false, Ordering::Release);
+        let idle_negotiated = handoff
+            .negotiate(&frame(8, 0, 77, inner), &keys(), None, local())
+            .unwrap();
+        let idle_trans = decode_trans_packet(&idle_negotiated.replies[0]).unwrap();
+        let idle_miconnect = decode_miconnect_frame(idle_trans.payload).unwrap();
+        let idle_reply = decode_protocol_logical_frame(
+            &idle_miconnect.frame_v0.unwrap().logi_conn_frames[0],
+            Some(&keys()),
+        )
+        .unwrap();
+        assert!(idle_reply.upgrade.is_some());
+        driver.wifi_connected.store(true, Ordering::Release);
         assert!(handoff.negotiate(&offer(), &keys(), None, local()).is_err());
     }
 }

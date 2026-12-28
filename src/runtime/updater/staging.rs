@@ -2,11 +2,11 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
 
 use anyhow::{bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 
+use crate::host::lock_policy::CacheMutex;
 use crate::host::updater::installer::PlatformInstallMode;
 use crate::host::updater::{staging_dir, AvailableUpdate, StagedUpdateMeta, UpdaterPhase};
 
@@ -67,12 +67,8 @@ pub(super) fn invalidate(data_dir: &Path) {
 }
 
 /// 在状态锁外校验磁盘内容。校验期间若切换了通道或目标，旧结果不得安装或清除新包。
-pub(super) fn verified_path(inner: &Mutex<UpdaterInner>, data_dir: &Path) -> Result<PathBuf> {
-    let snapshot = inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .phase
-        .clone();
+pub(super) fn verified_path(inner: &CacheMutex<UpdaterInner>, data_dir: &Path) -> Result<PathBuf> {
+    let snapshot = inner.lock().phase.clone();
     let UpdaterPhase::ReadyToInstall {
         target,
         staged_path,
@@ -82,7 +78,7 @@ pub(super) fn verified_path(inner: &Mutex<UpdaterInner>, data_dir: &Path) -> Res
         bail!("尚未下载并校验就绪的更新包");
     };
     let result = verify_digest(staged_path, &target.asset_sha256);
-    let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = inner.lock();
     ensure!(guard.phase == snapshot, "更新目标已变更，请重新检查更新");
     if let Err(err) = result {
         invalidate(data_dir);

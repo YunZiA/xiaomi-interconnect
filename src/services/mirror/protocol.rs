@@ -1,7 +1,8 @@
 //! 小米妙享投屏控制协议及会话服务入口；线路模型、编解码和方向性分发分别组织。
+use crate::host::lock_policy::{CacheMutex, CriticalRwLock, LatchMutex};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use prost::Message;
@@ -38,72 +39,72 @@ pub(crate) enum ScreenControl {
 
 /// `com.xiaomi.mirror:cast` 业务通道服务处理器（对应 `p194y3/AbstractC1055j.java` 与 `CommonMessageHandler.java`）。
 pub struct MirrorCastChannelService {
-    local_device_id: RwLock<String>,
+    local_device_id: LatchMutex<String>,
     macbook_sink: AtomicBool,
-    local_device_name: RwLock<String>,
+    local_device_name: LatchMutex<String>,
     default_sink_width: u32,
     default_sink_height: u32,
     default_sink_density: u32,
     /// 新建投屏会话默认是否将手机声音流转到电脑端播放。
     default_audio_to_sink: AtomicBool,
-    sessions: RwLock<HashMap<String, MirrorCastPeerSession>>,
-    peer_ips: RwLock<HashMap<String, String>>,
+    sessions: CriticalRwLock<HashMap<String, MirrorCastPeerSession>>,
+    peer_ips: CacheMutex<HashMap<String, String>>,
     display_revision: (Mutex<u64>, std::sync::Condvar),
     recent_apps_revision: (Mutex<u64>, std::sync::Condvar),
     recent_apps_observer: std::sync::OnceLock<Arc<dyn Fn(&str, &[RecentAppEntry]) + Send + Sync>>,
-    recent_apps_peer_services: RwLock<HashMap<String, String>>,
-    recent_apps_aliases: RwLock<HashMap<String, String>>,
-    outbound: Mutex<VecDeque<Vec<u8>>>,
+    recent_apps_peer_services: CacheMutex<HashMap<String, String>>,
+    recent_apps_aliases: CacheMutex<HashMap<String, String>>,
+    outbound: LatchMutex<VecDeque<Vec<u8>>>,
     /// 按设备标识或对端 IP 隔离的反向控制与投屏信令出站队列，防止多设备并发投屏时控制包串流。
-    outbound_by_peer: Mutex<HashMap<String, VecDeque<Vec<u8>>>>,
-    on_screen_ready: Mutex<Option<MirrorScreenReadyCallback>>,
-    on_screen_resize: Mutex<Option<MirrorScreenResizeCallback>>,
-    on_screen_closed: Mutex<Option<MirrorScreenClosedCallback>>,
+    outbound_by_peer: LatchMutex<HashMap<String, VecDeque<Vec<u8>>>>,
+    on_screen_ready: LatchMutex<Option<MirrorScreenReadyCallback>>,
+    on_screen_resize: LatchMutex<Option<MirrorScreenResizeCallback>>,
+    on_screen_closed: LatchMutex<Option<MirrorScreenClosedCallback>>,
 }
 
 impl MirrorCastChannelService {
     pub fn new(local_device_id: impl Into<String>, local_device_name: impl Into<String>) -> Self {
         Self {
-            local_device_id: RwLock::new(local_device_id.into()),
+            local_device_id: LatchMutex::new(local_device_id.into()),
             macbook_sink: AtomicBool::new(false),
-            local_device_name: RwLock::new(local_device_name.into()),
+            local_device_name: LatchMutex::new(local_device_name.into()),
             default_sink_width: 1920,
             default_sink_height: 1080,
             default_sink_density: 160,
             default_audio_to_sink: AtomicBool::new(true),
-            sessions: RwLock::new(HashMap::new()),
-            peer_ips: RwLock::new(HashMap::new()),
+            sessions: CriticalRwLock::new(HashMap::new(), "投屏通道会话表"),
+            peer_ips: CacheMutex::new_default("投屏对端地址缓存"),
             display_revision: (Mutex::new(0), std::sync::Condvar::new()),
             recent_apps_revision: (Mutex::new(0), std::sync::Condvar::new()),
             recent_apps_observer: std::sync::OnceLock::new(),
-            recent_apps_peer_services: RwLock::new(HashMap::new()),
-            recent_apps_aliases: RwLock::new(HashMap::new()),
-            outbound: Mutex::new(VecDeque::new()),
-            outbound_by_peer: Mutex::new(HashMap::new()),
-            on_screen_ready: Mutex::new(None),
-            on_screen_resize: Mutex::new(None),
-            on_screen_closed: Mutex::new(None),
+            recent_apps_peer_services: CacheMutex::new_default("最近应用服务名缓存"),
+            recent_apps_aliases: CacheMutex::new_default("最近应用设备别名缓存"),
+            outbound: LatchMutex::new(VecDeque::new()),
+            outbound_by_peer: LatchMutex::new(HashMap::new()),
+            on_screen_ready: LatchMutex::new(None),
+            on_screen_resize: LatchMutex::new(None),
+            on_screen_closed: LatchMutex::new(None),
         }
     }
 
     /// 仅在旧代次结束后更换对外标识，投屏协议的接收端角色保持不变。
     pub(crate) fn replace_local_identity(&self, id: &str, macbook: bool) {
         self.clear_sessions();
-        self.peer_ips.write().unwrap().clear();
-        self.recent_apps_peer_services.write().unwrap().clear();
-        self.recent_apps_aliases.write().unwrap().clear();
-        self.outbound.lock().unwrap().clear();
-        self.outbound_by_peer.lock().unwrap().clear();
-        *self.local_device_id.write().unwrap() = id.to_owned();
+        self.peer_ips.lock().clear();
+        self.recent_apps_peer_services.lock().clear();
+        self.recent_apps_aliases.lock().clear();
+        self.outbound.with(|q| q.clear());
+        self.outbound_by_peer.with(|q| q.clear());
+        self.local_device_id.with(|local| *local = id.to_owned());
         self.macbook_sink.store(macbook, Ordering::Release);
     }
 
     /// 热更新本地设备名称（供设置页改名后同步到投屏握手）。
     pub fn set_local_device_name(&self, name: &str) {
-        if let Ok(mut guard) = self.local_device_name.write() {
+        self.local_device_name.with(|guard| {
             guard.clear();
             guard.push_str(name);
-        }
+        });
     }
 
     fn current_local_device_name(&self) -> String {
@@ -112,11 +113,7 @@ impl MirrorCastChannelService {
         } else {
             "Xiaomi PC"
         };
-        let name = self
-            .local_device_name
-            .read()
-            .map(|s| s.trim().to_owned())
-            .unwrap_or_default();
+        let name = self.local_device_name.with(|s| s.trim().to_owned());
         if name.is_empty() {
             fallback.to_owned()
         } else {
@@ -129,7 +126,7 @@ impl MirrorCastChannelService {
     /// 入站握手响应、应用流转冷启动以及 WLAN/P2P 主动出站建连均由此单一事实源生成，
     /// 避免出站漏发握手帧导致手机端记录远端设备名为 `null`。
     pub(crate) fn build_sink_bootstrap_frames(&self) -> Vec<Vec<u8>> {
-        let local_id = self.local_device_id.read().unwrap().clone();
+        let local_id = self.local_device_id.with(|id| id.clone());
         let local_name = self.current_local_device_name();
         vec![
             MirrorCastMessage::Trust(ProtoTrust::query_phone_auth_status()).encode(),
@@ -160,19 +157,20 @@ impl MirrorCastChannelService {
             return;
         }
         self.peer_ips
-            .write()
-            .unwrap()
+            .lock()
             .insert(peer_id.to_string(), ip_str.clone());
-        if let Some(sess) = self.sessions.write().unwrap().get_mut(peer_id) {
-            if sess.peer_ip.as_deref() != Some(ip_str.as_str()) {
-                sess.file_server = FileServerAdvertisement::default();
+        if let Ok(mut sessions) = self.sessions.write() {
+            if let Some(sess) = sessions.get_mut(peer_id) {
+                if sess.peer_ip.as_deref() != Some(ip_str.as_str()) {
+                    sess.file_server = FileServerAdvertisement::default();
+                }
+                sess.peer_ip = Some(ip_str);
             }
-            sess.peer_ip = Some(ip_str);
         }
     }
 
     pub fn peer_ip(&self, peer_id: &str) -> Option<String> {
-        let peer_ips = self.peer_ips.read().unwrap();
+        let peer_ips = self.peer_ips.lock();
         if let Some(ip) = peer_ips.get(peer_id) {
             return Some(ip.clone());
         }
@@ -189,7 +187,7 @@ impl MirrorCastChannelService {
             return Some(id.to_string());
         }
         let target = Self::strip_port(target);
-        let peers = self.peer_ips.read().unwrap();
+        let peers = self.peer_ips.lock();
         let mut matches = peers
             .iter()
             .filter(|(_, ip)| ip.as_str() == target)
@@ -222,7 +220,8 @@ impl MirrorCastChannelService {
             }
         };
         push_unique(&mut keys, &canonical);
-        if let Ok(peer_ips) = self.peer_ips.read() {
+        {
+            let peer_ips = self.peer_ips.lock();
             for (pid, ip) in peer_ips.iter() {
                 if pid == "xiaomi-peer" {
                     continue;
@@ -259,15 +258,15 @@ impl MirrorCastChannelService {
     }
 
     pub fn set_screen_ready_callback(&self, cb: MirrorScreenReadyCallback) {
-        *self.on_screen_ready.lock().unwrap() = Some(cb);
+        self.on_screen_ready.with(|slot| *slot = Some(cb));
     }
 
     pub fn set_screen_resize_callback(&self, cb: MirrorScreenResizeCallback) {
-        *self.on_screen_resize.lock().unwrap() = Some(cb);
+        self.on_screen_resize.with(|slot| *slot = Some(cb));
     }
 
     pub fn set_screen_closed_callback(&self, cb: MirrorScreenClosedCallback) {
-        *self.on_screen_closed.lock().unwrap() = Some(cb);
+        self.on_screen_closed.with(|slot| *slot = Some(cb));
     }
 
     /// 装配时注册一次，收到手机 `ProtoRecentApps` 响应并释放内部锁后回调（用于落盘图标与通知 UI）。
@@ -286,14 +285,13 @@ impl MirrorCastChannelService {
             return;
         }
         self.recent_apps_peer_services
-            .write()
-            .unwrap()
+            .lock()
             .insert(key, trimmed.to_owned());
     }
 
     /// 解析发往对端的 `RecentApps` 服务全名，默认 `com.xiaomi.mirror:RecentApps`。
     pub(crate) fn resolve_recent_apps_service(&self, peer_id: &str, fallback_id: &str) -> String {
-        let map = self.recent_apps_peer_services.read().unwrap();
+        let map = self.recent_apps_peer_services.lock();
         let peer_key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
         if let Some(found) = map.get(&peer_key) {
             return found.clone();
@@ -311,14 +309,13 @@ impl MirrorCastChannelService {
         let target_key = crate::continuity::netbus::peer::canonical_peer_key(target_device_id);
         if !peer_key.is_empty() && !target_key.is_empty() {
             self.recent_apps_aliases
-                .write()
-                .unwrap()
+                .lock()
                 .insert(peer_key, target_key);
         }
     }
 
     pub(crate) fn recent_apps_revision(&self) -> u64 {
-        *self.recent_apps_revision.0.lock().unwrap()
+        self.recent_apps_revision.0.lock().map(|g| *g).unwrap_or(0)
     }
 
     pub(crate) fn wait_recent_apps_updated(
@@ -328,7 +325,9 @@ impl MirrorCastChannelService {
         should_stop: impl Fn() -> bool,
     ) -> bool {
         let deadline = std::time::Instant::now() + timeout;
-        let mut rev = self.recent_apps_revision.0.lock().unwrap();
+        let Ok(mut rev) = self.recent_apps_revision.0.lock() else {
+            return false;
+        };
         while *rev == observed {
             if should_stop() {
                 return false;
@@ -337,11 +336,13 @@ impl MirrorCastChannelService {
             if remaining.is_zero() {
                 return false;
             }
-            let (guard, _) = self
+            let Ok((guard, _)) = self
                 .recent_apps_revision
                 .1
                 .wait_timeout(rev, remaining.min(std::time::Duration::from_millis(80)))
-                .unwrap();
+            else {
+                return false;
+            };
             rev = guard;
         }
         true
@@ -366,8 +367,7 @@ impl MirrorCastChannelService {
         let peer_key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
         let storage_key = self
             .recent_apps_aliases
-            .read()
-            .unwrap()
+            .lock()
             .get(&peer_key)
             .cloned()
             .unwrap_or_else(|| peer_id.to_string());
@@ -379,7 +379,7 @@ impl MirrorCastChannelService {
             "收到手机 ProtoRecentApps 最近应用响应"
         );
         {
-            let mut sessions = self.sessions.write().unwrap();
+            let mut sessions = self.sessions.write().ok()?;
             let entry = sessions
                 .entry(storage_key.clone())
                 .or_insert_with(|| MirrorCastPeerSession {
@@ -389,8 +389,7 @@ impl MirrorCastChannelService {
                 });
             entry.recent_apps = parsed.clone();
         }
-        {
-            let mut rev = self.recent_apps_revision.0.lock().unwrap();
+        if let Ok(mut rev) = self.recent_apps_revision.0.lock() {
             *rev = rev.wrapping_add(1).max(1);
             self.recent_apps_revision.1.notify_all();
         }
@@ -401,9 +400,10 @@ impl MirrorCastChannelService {
     }
 
     pub fn sessions_snapshot(&self) -> Vec<MirrorCastPeerSession> {
-        self.sessions
-            .read()
-            .unwrap()
+        let Ok(sessions) = self.sessions.read() else {
+            return Vec::new();
+        };
+        sessions
             .values()
             .cloned()
             .map(|mut session| {
@@ -419,7 +419,9 @@ impl MirrorCastChannelService {
     /// 查询指定设备当前是否已开启电脑端播放镜像声音。
     pub fn is_audio_to_sink_for(&self, target: &str) -> bool {
         let keys = self.candidate_keys_for(target);
-        let sessions = self.sessions.read().unwrap();
+        let Ok(sessions) = self.sessions.read() else {
+            return self.default_audio_to_sink.load(Ordering::Relaxed);
+        };
         if keys.is_empty() {
             if sessions.len() == 1 {
                 if let Some(sess) = sessions.values().next() {
@@ -447,8 +449,7 @@ impl MirrorCastChannelService {
     pub fn set_audio_to_sink_for(&self, target: &str, route_to_sink: bool) -> bool {
         let keys = self.candidate_keys_for(target);
         let mut session_id = 0u64;
-        {
-            let mut sessions = self.sessions.write().unwrap();
+        if let Ok(mut sessions) = self.sessions.write() {
             if keys.is_empty() {
                 self.default_audio_to_sink
                     .store(route_to_sink, Ordering::Relaxed);
@@ -492,10 +493,12 @@ impl MirrorCastChannelService {
     /// 判断指定设备（按 `device_id` 或对端 IP 匹配）是否已建立 `mirror:cast` 会话。
     pub fn has_session_for(&self, target: &str) -> bool {
         let keys = self.candidate_keys_for(target);
+        let Ok(sessions) = self.sessions.read() else {
+            return false;
+        };
         if keys.is_empty() {
-            return !self.sessions.read().unwrap().is_empty();
+            return !sessions.is_empty();
         }
-        let sessions = self.sessions.read().unwrap();
         sessions.values().any(|sess| {
             keys.iter().any(|k| {
                 sess.peer_id.eq_ignore_ascii_case(k)
@@ -513,7 +516,9 @@ impl MirrorCastChannelService {
         if keys.is_empty() {
             return false;
         }
-        let sessions = self.sessions.read().unwrap();
+        let Ok(sessions) = self.sessions.read() else {
+            return false;
+        };
         sessions.iter().any(|(pid, sess)| {
             sess.signaling_sender()
                 .is_some_and(|sender| sender.is_open())
@@ -527,20 +532,21 @@ impl MirrorCastChannelService {
         })
     }
     fn notify_display_change(&self) {
-        let mut revision = self.display_revision.0.lock().unwrap();
-        *revision = revision.wrapping_add(1);
-        self.display_revision.1.notify_all();
+        if let Ok(mut revision) = self.display_revision.0.lock() {
+            *revision = revision.wrapping_add(1);
+            self.display_revision.1.notify_all();
+        }
     }
 
     /// 等待同一屏幕实例的真实鉴权材料；超时或撤销不返回不完整的配置。
     pub(crate) fn wait_authenticated_display(&self, peer: &str, initial: &MirrorScreenDisplayConfig,
         timeout: std::time::Duration, cancelled: impl Fn() -> bool) -> Option<MirrorScreenDisplayConfig> {
         let deadline = std::time::Instant::now() + timeout;
-        let mut revision = self.display_revision.0.lock().unwrap();
+        let mut revision = self.display_revision.0.lock().ok()?;
         loop {
             if cancelled() { return None; }
             let config = {
-                let sessions = self.sessions.read().unwrap();
+                let sessions = self.sessions.read().ok()?;
                 let session = sessions.get(peer)?;
                 if !session.signaling_lease_is_live() || session.signaling_lease_key() != initial.signaling_lease { return None; }
                 let mut config = session.screens.get(&initial.screen_id)?.clone();
@@ -552,7 +558,14 @@ impl MirrorCastChannelService {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() { return None; }
             let observed = *revision;
-            revision = self.display_revision.1.wait_timeout_while(revision, remaining.min(std::time::Duration::from_millis(100)), |value| *value == observed).unwrap().0;
+            let Ok((next_revision, _)) = self.display_revision.1.wait_timeout_while(
+                revision,
+                remaining.min(std::time::Duration::from_millis(100)),
+                |value| *value == observed,
+            ) else {
+                return None;
+            };
+            revision = next_revision;
         }
     }
 
@@ -577,7 +590,7 @@ impl MirrorCastChannelService {
         if !self.allows_pc_endpoint_rtsp_auth(initial) {
             return None;
         }
-        let sessions = self.sessions.read().unwrap();
+        let sessions = self.sessions.read().ok()?;
         let session = sessions.get(peer)?;
         if !session.signaling_lease_is_live()
             || session.signaling_lease_key() != initial.signaling_lease
@@ -607,27 +620,39 @@ impl MirrorCastChannelService {
     }
 
     pub fn clear_sessions(&self) {
-        let mut sessions = self.sessions.write().unwrap();
-        for session in sessions.values() { session.cancel_queued_auth_replies(); }
-        sessions.clear();
-        drop(sessions);
+        self.sessions.teardown(|sessions| {
+            for session in sessions.values() {
+                session.cancel_queued_auth_replies();
+            }
+            sessions.clear();
+        });
         self.notify_display_change();
     }
 
     /// 旧 RPC 关闭只能撤销它实际拥有的信令材料，不能清除替换租约的新配置。
     pub(crate) fn close_signaling_lease(&self, peer: &str, lease: interconnect_core::sdk::ChannelLeaseKey) {
-        let mut sessions = self.sessions.write().unwrap();
-        if let Some(entry) = sessions.get_mut(peer).filter(|entry| entry.signaling_lease_key() == Some(lease)) {
-            entry.reset_signaling_lease(None);
-            drop(sessions);
+        let mut closed = false;
+        if let Ok(mut sessions) = self.sessions.write() {
+            if let Some(entry) = sessions.get_mut(peer).filter(|entry| entry.signaling_lease_key() == Some(lease)) {
+                entry.reset_signaling_lease(None);
+                closed = true;
+            }
+        }
+        if closed {
             self.notify_display_change();
         }
     }
 
     pub(crate) fn owns_signaling_lease(&self, peer: &str, lease: interconnect_core::sdk::ChannelLeaseKey) -> bool {
-        self.sessions.read().unwrap().get(peer).is_some_and(|entry| {
-            entry.signaling_lease_key() == Some(lease) && entry.signaling_lease_is_live()
-        })
+        self.sessions
+            .read()
+            .ok()
+            .and_then(|sessions| {
+                sessions.get(peer).map(|entry| {
+                    entry.signaling_lease_key() == Some(lease) && entry.signaling_lease_is_live()
+                })
+            })
+            .unwrap_or(false)
     }
 
     /// 绑定当前已开启的认证信令租约；不抢占其他仍处于开启状态的租约。
@@ -639,7 +664,9 @@ impl MirrorCastChannelService {
         if !sender.is_open() {
             return false;
         }
-        let mut sessions = self.sessions.write().unwrap();
+        let Ok(mut sessions) = self.sessions.write() else {
+            return false;
+        };
         let entry = sessions
             .entry(peer.to_string())
             .or_insert_with(|| MirrorCastPeerSession {
@@ -657,7 +684,9 @@ impl MirrorCastChannelService {
         if keys.is_empty() {
             return;
         }
-        let mut sessions = self.sessions.write().unwrap();
+        let Ok(mut sessions) = self.sessions.write() else {
+            return;
+        };
         if let Some(key) = sessions.keys().find(|peer| peer.eq_ignore_ascii_case(target)).cloned() {
             if let Some(session) = sessions.remove(&key) { session.cancel_queued_auth_replies(); }
             drop(sessions);
@@ -687,7 +716,9 @@ impl MirrorCastChannelService {
         if keys.is_empty() {
             return;
         }
-        let mut sessions = self.sessions.write().unwrap();
+        let Ok(mut sessions) = self.sessions.write() else {
+            return;
+        };
         let mut removed_any = false;
         sessions.retain(|pid, sess| {
             let matched = keys.iter().any(|k| {
@@ -719,7 +750,7 @@ impl MirrorCastChannelService {
     ) -> Option<MirrorScreenDisplayConfig> {
         self.sessions
             .read()
-            .unwrap()
+            .ok()?
             .get(peer_id)
             .and_then(|s| {
                 let mut config = s.screens.get(&screen_id)?.clone();
@@ -731,7 +762,7 @@ impl MirrorCastChannelService {
     /// 查询指定设备（`peer_id` 或对端 IP）的投屏画面几何参数；当仅有一台活跃设备时可回退至该设备配置。
     pub fn screen_config_for_target(&self, target: &str) -> Option<MirrorScreenDisplayConfig> {
         let keys = self.candidate_keys_for(target);
-        let sessions = self.sessions.read().unwrap();
+        let sessions = self.sessions.read().ok()?;
         for sess in sessions.values() {
             let matched = keys.iter().any(|k| {
                 sess.peer_id.eq_ignore_ascii_case(k)

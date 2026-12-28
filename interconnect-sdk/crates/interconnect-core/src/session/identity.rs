@@ -22,9 +22,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use sha2::Digest;
 use sha2::Sha256;
-use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::MutexGuard;
+use crate::util::lock_policy::CriticalMutex;
+use std::sync::{Arc, MutexGuard};
 
 /// 首次 DeviceAuth 与快速连接共用的账号级信任/密钥存储，禁止通过 Debug 暴露。
 pub struct IdentityStores {
@@ -156,7 +155,7 @@ impl IdentityStores {
     }
 }
 
-pub type SharedIdentityStores = Arc<Mutex<IdentityStores>>;
+pub type SharedIdentityStores = Arc<CriticalMutex<IdentityStores>>;
 
 #[cfg(test)]
 mod store_tests {
@@ -236,9 +235,7 @@ mod store_tests {
 pub fn lock_identity_stores(
     stores: &SharedIdentityStores,
 ) -> anyhow::Result<MutexGuard<'_, IdentityStores>> {
-    stores
-        .lock()
-        .map_err(|_| anyhow::anyhow!("Xiaomi identity store lock is poisoned"))
+    stores.lock()
 }
 
 /// 从物理发现及可信设备信息交换获得的显示属性，不替代认证证书中的身份。

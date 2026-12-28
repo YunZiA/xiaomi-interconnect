@@ -29,6 +29,138 @@ fn sample_view(backend: &TestBackend, cx: &mut Context<CloudNotesView>) -> Cloud
 }
 
 #[gpui::test]
+fn revoked_authorization_removes_the_document_and_invalidates_outstanding_loads(
+    cx: &mut TestAppContext,
+) {
+    let backend = TestBackend::new();
+    let (page, cx) = cx.add_window_view(|_, cx| sample_view(&backend, cx));
+    cx.run_until_parked();
+    let old_generation = page.update(cx, |page, cx| {
+        let old = page.note_load_generation;
+        page.active = true;
+        page.update_cloud(cx, false, |snapshot| snapshot.lock_content());
+        assert!(!page.editor_available(cx));
+        old
+    });
+    cx.run_until_parked();
+    page.read_with(cx, |page, cx| {
+        assert_ne!(page.note_load_generation, old_generation);
+        assert!(page.selected_note_id.is_none());
+        assert!(page.note_editor_base.is_none());
+        assert!(page.note_title_input.read(cx).text().is_empty());
+        assert!(page.note_body_input.read(cx).note_content().is_empty());
+        assert!(!page.auto_save_pending && !page.note_saving);
+    });
+    assert!(cx.debug_bounds("note-body").is_none());
+    assert!(cx.debug_bounds("note-create-circle-btn").is_none());
+}
+
+#[gpui::test]
+fn draft_and_local_image_only_return_after_same_account_authorization(cx: &mut TestAppContext) {
+    let backend = TestBackend::new();
+    let (page, cx) = cx.add_window_view(|_, cx| sample_view(&backend, cx));
+    page.update(cx, |page, cx| {
+        page.update_cloud(cx, false, |snapshot| {
+            snapshot.e2ee_enabled = true;
+            snapshot.authorization_id = Some(1);
+        });
+    });
+    cx.run_until_parked();
+    page.update_in(cx, |page, window, cx| {
+        page.select_cloud_note(Some("__new__".into()), cx);
+        page.note_title_input
+            .update(cx, |input, cx| input.set_text("本地草稿", cx));
+        page.note_body_input.update(cx, |input, cx| {
+            let image =
+                gpui::RenderImage::new(vec![image::Frame::new(image::RgbaImage::new(2, 2))]);
+            input.insert_image([1u8, 2, 3].into(), std::sync::Arc::new(image), window, cx);
+        });
+        assert!(page.is_dirty(cx));
+        page.note_saving = true;
+        page.auto_save_pending = true;
+        page.update_cloud(cx, false, |snapshot| snapshot.lock_content());
+    });
+    cx.run_until_parked();
+    page.update(cx, |page, cx| {
+        assert!(!page.note_saving && !page.auto_save_pending);
+        assert!(page.note_body_input.read(cx).pending_images().is_empty());
+        assert!(page.note_title_input.read(cx).text().is_empty());
+        page.update_cloud(cx, false, |snapshot| *snapshot = Default::default());
+    });
+    cx.run_until_parked();
+    page.update(cx, |page, cx| {
+        assert!(page.selected_note_id.is_none());
+        page.update_cloud(cx, false, |snapshot| {
+            snapshot.e2ee_enabled = true;
+            snapshot.authorization_id = Some(2);
+        });
+    });
+    cx.run_until_parked();
+    page.read_with(cx, |page, cx| {
+        assert_eq!(page.selected_note_id.as_deref(), Some("__new__"));
+        assert_eq!(page.note_title_input.read(cx).text(), "本地草稿");
+        assert_eq!(page.note_body_input.read(cx).pending_images().len(), 1);
+        assert!(page.is_dirty(cx));
+        assert!(!page.note_saving && !page.auto_save_pending);
+    });
+}
+
+#[gpui::test]
+fn changed_remote_version_restores_a_private_copy_and_logout_drops_it(cx: &mut TestAppContext) {
+    use crate::application_api::events::Domain;
+    let backend = TestBackend::new();
+    let (page, cx) = cx.add_window_view(|_, cx| sample_view(&backend, cx));
+    let mut note = page.update(cx, |page, cx| {
+        let base = page.note_editor_base.as_mut().unwrap();
+        base.sync_tag = "first".into();
+        let note = base.clone();
+        page.note_body_input
+            .update(cx, |input, cx| input.set_text("本地修改", cx));
+        page.update_cloud(cx, false, |snapshot| snapshot.lock_content());
+        note
+    });
+    cx.run_until_parked();
+    note.sync_tag = "second".into();
+    page.update(cx, |page, cx| {
+        page.update_cloud(cx, false, |snapshot| {
+            snapshot.sync_errors = Default::default();
+            snapshot.authorization_id = Some(2);
+            snapshot.notes.push(note);
+        });
+    });
+    cx.run_until_parked();
+    page.update(cx, |page, cx| {
+        assert!(page.recovered_copy);
+        assert_eq!(page.selected_note_id.as_deref(), Some("__new__"));
+        assert!(page.note_editor_base.is_none());
+        assert_eq!(page.note_body_input.read(cx).text(), "本地修改");
+        assert_ne!(page.cloud_snapshot(cx).notes[0].content, "本地修改");
+        page.on_deactivate(cx);
+        assert!(!page.auto_save_pending && !page.note_saving);
+        page.update_cloud(cx, false, |snapshot| snapshot.lock_content());
+    });
+    cx.run_until_parked();
+    page.update(cx, |page, cx| {
+        page.update_snapshot(Domain::Account, cx, |snapshot| {
+            snapshot.logged_in = true;
+            snapshot.account_user_id = "fixture-other".into();
+        });
+    });
+    cx.run_until_parked();
+    page.update(cx, |page, cx| {
+        page.update_cloud(cx, false, |snapshot| {
+            snapshot.e2ee_enabled = true;
+            snapshot.authorization_id = Some(3);
+        });
+    });
+    cx.run_until_parked();
+    page.read_with(cx, |page, cx| {
+        assert!(page.selected_note_id.is_none());
+        assert!(page.note_body_input.read(cx).text().is_empty());
+    });
+}
+
+#[gpui::test]
 fn controls_leave_space_for_text_and_window_buttons(cx: &mut TestAppContext) {
     let backend = TestBackend::new();
     let (page, cx) = cx.add_window_view(|_, cx| sample_view(&backend, cx));
@@ -136,13 +268,15 @@ fn toolbar_formats_the_next_input_and_task_box_is_interactive(cx: &mut TestAppCo
     let (page, cx) = cx.add_window_view(|_, cx| sample_view(&backend, cx));
     cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
     cx.run_until_parked();
-    for id in [
-        "note-highlight",
-        "note-bold",
-        "note-italic",
-        "note-underline",
-        "note-strike",
-    ] {
+    for id in ["note-bold", "note-italic", "note-underline"] {
+        let b = cx.debug_bounds(id).unwrap();
+        cx.simulate_click(b.center(), Default::default());
+        cx.run_until_parked();
+    }
+    for id in ["note-highlight", "note-strike"] {
+        let more = cx.debug_bounds("note-more-formats").unwrap();
+        cx.simulate_click(more.center(), Default::default());
+        cx.run_until_parked();
         let b = cx.debug_bounds(id).unwrap();
         cx.simulate_click(b.center(), Default::default());
         cx.run_until_parked();
@@ -195,6 +329,9 @@ fn rule_and_image_insertion_are_undoable_and_local_until_save(cx: &mut TestAppCo
     let backend = TestBackend::new();
     let (page, cx) = cx.add_window_view(|_, cx| sample_view(&backend, cx));
     cx.simulate_resize(size(px(1280.), px(740.)));
+    cx.run_until_parked();
+    let more = cx.debug_bounds("note-more-formats").unwrap();
+    cx.simulate_click(more.center(), Default::default());
     cx.run_until_parked();
     let rule = cx.debug_bounds("note-rule").unwrap();
     cx.simulate_click(rule.center(), Default::default());
@@ -264,4 +401,82 @@ fn ime_selection_is_relative_to_new_composition_and_preserves_marks(cx: &mut Tes
         "ctrl-z"
     });
     page.read_with(cx, |page, cx| assert!(!page.is_dirty(cx)));
+}
+
+#[gpui::test]
+fn converged_toolbar_menus_and_save_status_work_cleanly(cx: &mut TestAppContext) {
+    use crate::note_document::Format;
+    cx.update(bind_text_input_keys);
+    let backend = TestBackend::new();
+    let (page, cx) = cx.add_window_view(|_, cx| sample_view(&backend, cx));
+    cx.simulate_resize(size(px(1180.0), px(740.0)));
+    cx.run_until_parked();
+
+    // 单行主工具栏保留收敛入口与固定保存状态，未展开菜单前不渲染次级格式项。
+    for id in [
+        "note-formats",
+        "note-heading-btn",
+        "note-bold",
+        "note-italic",
+        "note-underline",
+        "note-image",
+        "note-task",
+        "note-list-btn",
+        "note-more-formats",
+        "note-save-status",
+    ] {
+        assert!(cx.debug_bounds(id).is_some(), "缺少工具栏元素 {id}");
+    }
+    assert!(cx.debug_bounds("note-h1").is_none());
+    assert!(cx.debug_bounds("note-highlight").is_none());
+
+    // 标题样式下拉：展开 -> 选择一级标题 -> 菜单关闭并生效 -> 再切回正文。
+    let heading_btn = cx.debug_bounds("note-heading-btn").unwrap();
+    cx.simulate_click(heading_btn.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("note-heading-popover").is_some());
+    assert!(cx.debug_bounds("note-heading-body").is_some());
+    let h1 = cx.debug_bounds("note-h1").unwrap();
+    cx.simulate_click(h1.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("note-heading-popover").is_none());
+    page.read_with(cx, |page, cx| {
+        assert!(page.note_body_input.read(cx).format_active(Format::Heading(1)));
+        assert!(page.is_dirty(cx));
+    });
+
+    let heading_btn = cx.debug_bounds("note-heading-btn").unwrap();
+    cx.simulate_click(heading_btn.center(), Default::default());
+    cx.run_until_parked();
+    let body_opt = cx.debug_bounds("note-heading-body").unwrap();
+    cx.simulate_click(body_opt.center(), Default::default());
+    cx.run_until_parked();
+    page.read_with(cx, |page, cx| {
+        assert!(!page.note_body_input.read(cx).format_active(Format::Heading(1)));
+    });
+
+    // 更多格式下拉纳入 has_open_popover 与 Esc LIFO 退栈，并与文件夹范围菜单互斥。
+    let more_btn = cx.debug_bounds("note-more-formats").unwrap();
+    cx.simulate_click(more_btn.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("note-more-popover").is_some());
+    for id in [
+        "note-highlight",
+        "note-strike",
+        "note-quote",
+        "note-rule",
+        "note-center",
+        "note-right",
+        "note-indent",
+        "note-outdent",
+    ] {
+        assert!(cx.debug_bounds(id).is_some(), "更多格式菜单缺少 {id}");
+    }
+    page.update_in(cx, |page, window, cx| {
+        assert!(page.has_open_popover());
+        assert!(page.handle_escape(window, cx));
+        assert!(!page.has_open_popover());
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("note-more-popover").is_none());
 }

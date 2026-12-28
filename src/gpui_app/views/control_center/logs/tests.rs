@@ -15,6 +15,23 @@ fn click(id: &'static str, cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
+#[tokio::test]
+async fn english_kcp_log_labels_keep_searchable_metric_keys() {
+    let backend = TestBackend::new();
+    backend.seed_diagnostic_logs();
+    let report = backend.client.diagnostics().logs(None).await.unwrap().unwrap();
+    let row = report
+        .rows
+        .into_iter()
+        .find(|row| row.metrics.kcp.as_deref().is_some_and(|kcp| kcp.quota_pct.is_some()))
+        .unwrap();
+    let line = crate::i18n::with_test_locale(Locale::EnUs, || Line::new(row));
+    assert!(line.detail.contains("File 1234567"));
+    assert!(line.title.contains("Quota 30%"));
+    assert!(line.title.contains("Retransmissions: 3"));
+    assert!(line.full.contains("kcp_file_id=1234567"));
+}
+
 #[gpui::test]
 async fn diagnostic_actions_are_scoped_to_the_panel(cx: &mut TestAppContext) {
     cx.background_executor.allow_parking();
@@ -47,6 +64,31 @@ async fn diagnostic_actions_are_scoped_to_the_panel(cx: &mut TestAppContext) {
     assert!(logs_title.right() <= logs_export.left() && logs_export.right() <= close.left());
     click("logs-pause", cx);
     assert!(view.read_with(cx, |v, _| v.logs.paused && v.logs.subscription.is_none()));
+    view.update(cx, |v, cx| {
+        v.logs.search.update(cx, |input, cx| input.set_text("srtt_ms", cx));
+    });
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        let matches = v.logs.matching("srtt_ms");
+        assert_eq!(matches.len(), 1);
+        assert!(matches[0].title.contains("12.50 MiB/s"));
+        assert!(matches[0].title.contains("重传 3 段"));
+        assert!(matches[0].title.contains("配额 30%"));
+        let file = v.logs.matching("kcp_file_id=1234567");
+        assert_eq!(file.len(), 2);
+        assert!(file.iter().any(|row| row.title.contains("+1.0 s  0.00 MiB/s")));
+        assert!(v.logs.stats(&file).contains("平均 1200 ms"));
+    });
+    click("log-row-0", cx);
+    view.read_with(cx, |v, _| {
+        let detail = v.logs.expanded.as_deref().unwrap();
+        assert!(detail.contains("srtt_ms=2.750"));
+        assert!(detail.contains("rmt_wnd=1024"));
+        assert!(detail.contains("token_wait_ms=13.250"));
+        assert!(detail.contains("slot_wait_ms=29.500"));
+        assert!(detail.contains("burst_loss_shrinks=2"));
+    });
+    click("page-search-clear", cx);
     click("logs-business", cx);
     click("log-option-7", cx);
     assert_eq!(view.read_with(cx, |v, _| v.logs.business), Some("互传"));

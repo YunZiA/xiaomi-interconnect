@@ -112,6 +112,7 @@ async fn serve_connection(
     let Ok(peer) = stream.peer_cred() else {
         return;
     };
+    // SAFETY: `libc::geteuid()` 为 POSIX 无参只读系统调用，无指针解引用、无数据竞争且永不失败。
     if peer.uid() != unsafe { libc::geteuid() } {
         return;
     }
@@ -251,33 +252,76 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn same_user_socket_command_updates_only_settings() {
+    async fn same_user_socket_rejects_write_commands_and_allows_readonly_diagnostics_and_activate()
+    {
         use super::super::{events::Domain, test_support::TestBackend};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
         let backend = TestBackend::new();
         let settings = backend.client.subscribe(Domain::Settings);
         let history = backend.client.subscribe(Domain::Clipboard);
+        let runtime = backend.client.test_runtime();
+        let initial_notifications = backend.client.settings().snapshot().notifications_enabled;
+
+        let send_json = |payload: &'static [u8]| {
+            let owner = Arc::downgrade(runtime);
+            async move {
+                let (server, mut peer) = tokio::net::UnixStream::pair().unwrap();
+                let task = tokio::spawn(serve_connection(server, owner, Arc::new(|| {})));
+                peer.write_all(payload).await.unwrap();
+                let mut reply = Vec::new();
+                peer.read_to_end(&mut reply).await.unwrap();
+                task.await.unwrap();
+                serde_json::from_slice::<serde_json::Value>(&reply).unwrap()
+            }
+        };
+
+        // 写命令必须统一返回 unsupported_method 且不改变运行态。
+        for payload in [
+            br#"{"version":1,"method":"config.notifications.set","params":{"enabled":false}}"#
+                .as_slice(),
+            br#"{"version":1,"method":"service.start","params":{}}"#.as_slice(),
+            br#"{"version":1,"method":"mishare.send","params":{"path":"/tmp/fixture.txt"}}"#
+                .as_slice(),
+        ] {
+            let response = send_json(payload).await;
+            assert_eq!(response["ok"], false, "{response}");
+            assert_eq!(
+                response["error"]["code"], "unsupported_method",
+                "{response}"
+            );
+        }
+        assert_eq!(
+            backend.client.settings().snapshot().notifications_enabled,
+            initial_notifications
+        );
+        assert!(!settings.pending());
+        assert!(!history.pending());
+
+        // 四个只读诊断方法保持放行。
+        for payload in [
+            br#"{"version":1,"method":"service.snapshot","params":{}}"#.as_slice(),
+            br#"{"version":1,"method":"service.capabilities","params":{}}"#.as_slice(),
+            br#"{"version":1,"method":"plugin.capabilities","params":{}}"#.as_slice(),
+            br#"{"version":1,"method":"ui.full_snapshot","params":{}}"#.as_slice(),
+        ] {
+            let response = send_json(payload).await;
+            assert_eq!(response["version"], 1, "{response}");
+            assert_eq!(response["ok"], true, "{response}");
+        }
+
+        // 单实例唤醒 "activate" 保持放行。
+        let activated = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&activated);
         let (server, mut peer) = tokio::net::UnixStream::pair().unwrap();
-        let owner = Arc::downgrade(backend.client.test_runtime());
         let task = tokio::spawn(serve_connection(
             server,
-            owner,
-            Arc::new(|| {}),
+            Arc::downgrade(runtime),
+            Arc::new(move || flag.store(true, Ordering::SeqCst)),
         ));
-        peer.write_all(
-            br#"{"version":1,"method":"config.notifications.set","params":{"enabled":false}}"#,
-        )
-        .await
-        .unwrap();
-        let mut reply = Vec::new();
-        peer.read_to_end(&mut reply).await.unwrap();
+        peer.write_all(b"activate\n").await.unwrap();
         task.await.unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&reply).unwrap()["ok"],
-            true
-        );
-        assert!(!backend.client.settings().snapshot().notifications_enabled);
-        assert!(settings.pending());
-        assert!(!history.pending());
+        assert!(activated.load(Ordering::SeqCst));
     }
 
     #[test]

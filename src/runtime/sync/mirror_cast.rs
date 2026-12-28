@@ -79,6 +79,7 @@ fn should_dial_native_wlan_before_ble(
 impl Runtime {
     fn persist_mirror_d2d_key(
         &self,
+        generation: &Arc<super::ServiceGeneration>,
         stop: &StopToken,
         data_dir: &Path,
         dev_id_upper: &str,
@@ -87,10 +88,10 @@ impl Runtime {
     ) -> anyhow::Result<()> {
         stop.with_running(|| {
             self.check_native_mirror_run(stop)?;
-            self.transport
+            generation
+                .peers
+                .write()?
                 .ble_learned_d2d
-                .lock()
-                .unwrap()
                 .insert(dev_id_upper.to_string(), learned);
             if let Some(did) = peer_did {
                 save_peer_d2d_key(data_dir, did, learned.0, learned.1, None);
@@ -101,6 +102,9 @@ impl Runtime {
 
     /// 返回值表示投屏操作是否已提交。建链和播放失败由所属操作异步报告。
     pub(crate) fn send_xiaomi_mirror_cast(self: &Arc<Self>, target_device_id: &str) -> bool {
+        let Some(generation) = self.transport.current_generation() else {
+            return false;
+        };
         let Some(stop) = self.engine.stop_token() else {
             return false;
         };
@@ -160,9 +164,11 @@ impl Runtime {
             .name("xiaomi-mirror-initiator".into())
             .spawn(move || trace.run(|| {
                 let timer = Timer::start(Stage::Connect);
-                if let Err(err) =
-                    runtime.start_mirror_via_continuity_kcp(matched_device, &worker_operation)
-                {
+                if let Err(err) = runtime.start_mirror_via_continuity_kcp(
+                    &generation,
+                    matched_device,
+                    &worker_operation,
+                ) {
                     timer.finish(Some(if worker_operation.is_stopped() { Reason::Cancelled } else { Reason::Unavailable }));
                     tracing::warn!(%target, ?err, "投屏线路开通失败");
                     if !worker_operation.is_stopped() {
@@ -182,6 +188,7 @@ impl Runtime {
 
     fn start_mirror_via_continuity_kcp(
         self: &Arc<Self>,
+        generation: &Arc<super::ServiceGeneration>,
         matched_device: crate::continuity::discovery::mdns::DiscoveredXiaomiDevice,
         stop: &Arc<StopToken>,
     ) -> anyhow::Result<()> {
@@ -294,10 +301,12 @@ impl Runtime {
             self.check_native_mirror_run(stop)?;
             let learned = match &negotiated {
                 MirrorBleNegotiatedEndpoint::Lan { learned_d2d, .. }
-                | MirrorBleNegotiatedEndpoint::P2p { learned_d2d, .. } => *learned_d2d,
+                | MirrorBleNegotiatedEndpoint::P2p { learned_d2d, .. }
+                | MirrorBleNegotiatedEndpoint::LocalGo { learned_d2d, .. } => *learned_d2d,
             };
             if let Some(learned) = learned {
                 self.persist_mirror_d2d_key(
+                    generation,
                     stop,
                     &data_dir,
                     &dev_id_upper,
@@ -360,6 +369,7 @@ impl Runtime {
                         || self.check_native_mirror_run(stop),
                         |key| {
                             self.persist_mirror_d2d_key(
+                                generation,
                                 stop,
                                 &data_dir,
                                 &dev_id_upper,
@@ -380,6 +390,69 @@ impl Runtime {
                     self.plugin_host.cast.finish_operation(stop);
                     Ok(())
                 }
+                MirrorBleNegotiatedEndpoint::LocalGo {
+                    hosted,
+                    cast_local_id,
+                    peer_logical_id,
+                    logi_conn_id_cast,
+                    channel_client,
+                    ..
+                } => {
+                    let local = self.sdk_host.snapshot().local_device;
+                    let go_addr = std::net::SocketAddr::new(
+                        std::net::IpAddr::V4(hosted.local_addr()),
+                        0,
+                    );
+                    let dial = P2pDial {
+                        opening: P2pOpening::Resume {
+                            local: cast_local_id,
+                            remote: peer_logical_id,
+                            id: logi_conn_id_cast,
+                        },
+                        request: business_request(
+                            true,
+                            MIRROR_CAST_FULL_SERVICE_NAME.into(),
+                            channel_client.connection_private_data_for_app(MIRROR_CAST_PACKAGE),
+                            MIRROR_CAST_TRUST_LEVEL,
+                            15_000,
+                            32,
+                        ),
+                        channel: &channel_client,
+                        identity: identity.as_ref(),
+                        credential: local_cred.as_ref(),
+                        keys: d2d_keys.as_ref(),
+                        peer_key_index,
+                        fallback_short_id: self.local_ble_short_id(),
+                        device_name: &local.device_name,
+                        device_type: identity.as_ref().map_or(local.device_type, |id| id.device_type),
+                    };
+                    let channel = dial.accept_hosted(
+                        &self.p2p_policy,
+                        hosted,
+                        stop,
+                        || self.check_native_mirror_run(stop),
+                        |key| {
+                            self.persist_mirror_d2d_key(
+                                generation,
+                                stop,
+                                &data_dir,
+                                &dev_id_upper,
+                                peer_did.as_deref(),
+                                key,
+                            )
+                        },
+                    )?;
+                    drop(ble_handoff);
+                    self.run_mirror_data_loop(
+                        &matched_device.device_id,
+                        peer_did.as_deref(),
+                        go_addr,
+                        channel,
+                        stop,
+                    )?;
+                    self.plugin_host.cast.finish_operation(stop);
+                    Ok(())
+                }
             }
         }
     }
@@ -393,7 +466,7 @@ impl Runtime {
         stop: &StopToken,
     ) -> anyhow::Result<()> {
         self.check_native_mirror_run(stop)?;
-        *self.last_error.lock().unwrap() = None;
+        *self.last_error.lock() = None;
         let ip = endpoint.ip().to_string();
         self.plugin_host.mirror_cast.set_peer_ip(dev_id, &ip);
         if let Some(did) = peer_did {
@@ -408,6 +481,7 @@ impl Runtime {
             runtime: self,
             peer: dev_id,
             lease,
+            _heavy: crate::host::memory::begin_heavy_work("mirror_session_ended"),
         };
         let submit = |channel: &mut P2pDataChannel, bytes: &[u8]| {
             use crate::services::mirror::protocol::trace;
@@ -509,6 +583,7 @@ struct MirrorDataLease<'a> {
     runtime: &'a Runtime,
     peer: &'a str,
     lease: interconnect_core::sdk::ChannelLeaseKey,
+    _heavy: crate::host::memory::HeavyWorkGuard,
 }
 
 impl Drop for MirrorDataLease<'_> {

@@ -17,6 +17,7 @@ pub(super) fn style() -> WINDOW_STYLE {
 }
 
 fn screen_size() -> (u32, u32) {
+    // SAFETY: `GetSystemMetrics` 为无前置条件的 Win32 只读屏幕尺寸查询。
     unsafe {
         (
             GetSystemMetrics(SM_CXSCREEN).max(0) as u32,
@@ -31,6 +32,7 @@ fn outer_size(width: u32, height: u32) -> (i32, i32) {
         bottom: height as i32,
         ..Default::default()
     };
+    // SAFETY: `&mut rect` 为有效栈上 `RECT`，`AdjustWindowRectEx` 仅按窗口样式调整其边界字段。
     unsafe {
         let _ = AdjustWindowRectEx(&mut rect, style(), false, WINDOW_EX_STYLE::default());
     }
@@ -46,6 +48,8 @@ pub(super) fn initial_bounds(aspect: f32) -> (i32, i32, i32, i32) {
 
 /// 旋转时由 WM_SIZE 同步实际客户区和交换链，避免仅改纹理后命中坐标错位。
 pub(super) fn resize_for_aspect(hwnd: HWND, aspect: f32) {
+    // SAFETY: `hwnd` 为当前 Win32 窗口线程持有的有效窗口句柄，`monitor` 已填写 `cbSize` 字段，
+    // 所有 Win32 布局查询与 `SetWindowPos` 均在窗口所属 UI 线程执行。
     unsafe {
         if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
             return;
@@ -83,6 +87,7 @@ pub(super) fn resize_for_aspect(hwnd: HWND, aspect: f32) {
 
 /// WM_NCLBUTTONDOWN 需要屏幕坐标，副屏位于主屏左上时两个分量都可能为负。
 pub(super) fn start_drag(hwnd: HWND, mut point: POINT) {
+    // SAFETY: `hwnd` 为当前线程有效窗口句柄，`&mut point` 为栈上坐标，转换为屏幕坐标后向同一窗口投递 `WM_NCLBUTTONDOWN`。
     unsafe {
         if ClientToScreen(hwnd, &mut point).as_bool() {
             let packed = (point.x as u16 as u32) | ((point.y as u16 as u32) << 16);

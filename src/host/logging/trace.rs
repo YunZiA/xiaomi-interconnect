@@ -168,6 +168,7 @@ pub(crate) enum FallbackRoute {
     WlanToExpress,
     ExpressToBle,
     P2pToBle,
+    P2pToWlan,
 }
 
 impl FallbackRoute {
@@ -177,6 +178,7 @@ impl FallbackRoute {
             Self::WlanToExpress => "WLAN → Express",
             Self::ExpressToBle => "Express → BLE",
             Self::P2pToBle => "P2P → BLE",
+            Self::P2pToWlan => "P2P → WLAN",
         }
     }
 }

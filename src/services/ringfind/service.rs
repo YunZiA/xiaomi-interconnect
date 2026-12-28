@@ -7,8 +7,9 @@
 //! - `RingFindService`：对外实现 `InterconnectService` 与 `SharedChannelHandler`，
 //!   既可由运行时直接挂载，也可注册进 `SharedChannelService` 路由器。
 
+use crate::host::lock_policy::{CacheMutex, CriticalMutex};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use tracing::{debug, info};
 
@@ -27,15 +28,15 @@ pub struct RingFindShareChannelImpl {
     observer: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     /// 当前是否处于响铃状态。
     ringing: AtomicBool,
-    remote: Mutex<RemoteRingBook>,
+    remote: CriticalMutex<RemoteRingBook>,
     /// 宿主响铃触发回调（默认仅输出 `info!` 占位日志）。
     ring_hook: RingHook,
     /// 自构造以来记录的状态通知码列表（对应 `n.a(status)` 调用）。
-    notify_log: Mutex<Vec<i32>>,
+    notify_log: CacheMutex<Vec<i32>>,
     /// 最近一次远端终态/错误响应及其 UI 事件序号。
-    last_peer_status: Mutex<Option<(u64, i32)>>,
+    last_peer_status: CacheMutex<Option<(u64, i32)>>,
     /// 最近一次本端失败（例如缺少蓝牙路由或 GATT 建链失败）及其 UI 事件序号。
-    last_local_status: Mutex<Option<(u64, String)>>,
+    last_local_status: CacheMutex<Option<(u64, String)>>,
     /// 串行递增的响铃状态事件序号；远端响应与本端失败共享同一序号源以保证单调递增。
     peer_status_sequence: AtomicU64,
 }
@@ -53,11 +54,11 @@ impl RingFindShareChannelImpl {
         Self {
             observer: Default::default(),
             ringing: AtomicBool::new(false),
-            remote: Mutex::new(RemoteRingBook::default()),
+            remote: CriticalMutex::new(RemoteRingBook::default(), "响铃远端操作账本"),
             ring_hook,
-            notify_log: Mutex::new(Vec::new()),
-            last_peer_status: Mutex::new(None),
-            last_local_status: Mutex::new(None),
+            notify_log: CacheMutex::new_default("响铃通知诊断"),
+            last_peer_status: CacheMutex::new_default("远端响铃通知"),
+            last_local_status: CacheMutex::new_default("本地响铃状态通知"),
             peer_status_sequence: AtomicU64::new(0),
         }
     }
@@ -96,12 +97,25 @@ impl RingFindShareChannelImpl {
     }
 
     pub(crate) fn begin_remote(&self, target: &str, peer: &str, start: bool) -> RingToken {
-        let token = self.remote.lock().unwrap().begin(target, peer, start, std::time::Instant::now());
+        let Ok(mut book) = self.remote.lock() else {
+            return RingToken {
+                trace: crate::host::logging::Trace::background(crate::host::logging::Operation::Ring),
+                peer: crate::continuity::netbus::peer::canonical_peer_key(peer),
+                id: 0,
+            };
+        };
+        let token = book.begin(target, peer, start, std::time::Instant::now());
+        drop(book);
         self.changed();
         token
     }
 
-    pub(crate) fn remote_is_current(&self, token: &RingToken) -> bool { self.remote.lock().unwrap().is_current(token) }
+    pub(crate) fn remote_is_current(&self, token: &RingToken) -> bool {
+        self.remote
+            .lock()
+            .map(|book| book.is_current(token))
+            .unwrap_or(false)
+    }
 
     /// 入队与凭据绑定在同一业务锁下完成，极快的手机响应也不能抢在操作登记之前。
     pub(crate) fn queue_remote_delivery(
@@ -109,7 +123,7 @@ impl RingFindShareChannelImpl {
         token: &RingToken,
         submit: impl FnOnce() -> anyhow::Result<(interconnect_core::sdk::ChannelSender, interconnect_core::sdk::DeliveryReceipt)>,
     ) -> anyhow::Result<bool> {
-        let mut book = self.remote.lock().unwrap();
+        let mut book = self.remote.lock()?;
         if !book.is_current(token) { return Ok(false); }
         let (sender, receipt) = submit()?;
         let bound = book.bind(token, sender.lease_id(), receipt);
@@ -119,19 +133,32 @@ impl RingFindShareChannelImpl {
     }
 
     pub(crate) fn remote_phase(&self, token: &RingToken, phase: RemoteRingPhase) -> bool {
-        let changed = self.remote.lock().unwrap().set_phase(token, phase);
+        let Ok(mut book) = self.remote.lock() else {
+            return false;
+        };
+        let changed = book.set_phase(token, phase);
+        drop(book);
         if changed { self.changed(); }
         changed
     }
 
     pub(crate) fn remote_response(&self, token: &RingToken, lease: Option<&interconnect_core::sdk::ChannelLeaseId>, method: u8, status: i32) {
-        if self.remote.lock().unwrap().response(token, lease, method, status, std::time::Instant::now()) {
+        let Ok(mut book) = self.remote.lock() else {
+            return;
+        };
+        let matched = book.response(token, lease, method, status, std::time::Instant::now());
+        drop(book);
+        if matched {
             self.record_peer_response(method, status);
         }
     }
 
     pub(crate) fn remote_response_for_peer(&self, peer: &str, lease: &interconnect_core::sdk::ChannelLeaseId, method: u8, status: i32) {
-        let token = self.remote.lock().unwrap().token_for_peer(peer);
+        let Ok(book) = self.remote.lock() else {
+            return;
+        };
+        let token = book.token_for_peer(peer);
+        drop(book);
         if let Some(token) = token { self.remote_response(&token, Some(lease), method, status); }
     }
 
@@ -140,15 +167,23 @@ impl RingFindShareChannelImpl {
     }
 
     pub(crate) fn reconcile_remote(&self) -> (Vec<(RingToken, String, bool)>, bool) {
-        self.remote.lock().unwrap().reconcile(std::time::Instant::now())
+        self.remote
+            .lock()
+            .map(|mut book| book.reconcile(std::time::Instant::now()))
+            .unwrap_or_else(|_| (Vec::new(), false))
     }
 
-    pub(crate) fn remote_snapshots(&self) -> Vec<RemoteRingSnapshot> { self.remote.lock().unwrap().snapshots() }
+    pub(crate) fn remote_snapshots(&self) -> Vec<RemoteRingSnapshot> {
+        self.remote
+            .lock()
+            .map(|book| book.snapshots())
+            .unwrap_or_default()
+    }
 
     pub(crate) fn has_remote_activity(&self) -> bool { self.remote_snapshots().iter().any(RemoteRingSnapshot::wants_ringing) }
 
     pub(crate) fn clear_remote(&self) {
-        self.remote.lock().unwrap().clear();
+        self.remote.teardown(|book| book.clear());
         self.changed();
     }
 
@@ -176,14 +211,14 @@ impl RingFindShareChannelImpl {
 
     /// 记录状态通知码（对应 Java `A.a(status)`）。
     pub fn push_notify(&self, status: i32) {
-        crate::host::lock_policy::reset_cache(&self.notify_log, "响铃通知诊断").push(status);
+        self.notify_log.lock().push(status);
         self.changed();
     }
     /// 只记录已关联的远端响应诊断，不修改本机音频状态。
     pub fn record_peer_response(&self, method: u8, status: i32) {
 
         if let Some(message) = ring_state::user_message(status) {
-            let mut last = crate::host::lock_policy::reset_cache(&self.last_peer_status, "远端响铃通知");
+            let mut last = self.last_peer_status.lock();
             let sequence = self
                 .peer_status_sequence
                 .fetch_add(1, Ordering::SeqCst)
@@ -201,7 +236,7 @@ impl RingFindShareChannelImpl {
             self.ringing.store(false, Ordering::SeqCst);
         }
         let message = message.into();
-        let mut last = crate::host::lock_policy::reset_cache(&self.last_local_status, "本地响铃状态通知");
+        let mut last = self.last_local_status.lock();
         let sequence = self
             .peer_status_sequence
             .fetch_add(1, Ordering::SeqCst)
@@ -214,16 +249,16 @@ impl RingFindShareChannelImpl {
 
     /// 返回最近一次终态/错误状态及其事件序号，供快照驱动的 UI 通知消费。
     pub fn latest_peer_status(&self) -> Option<(u64, i32)> {
-        *crate::host::lock_policy::reset_cache(&self.last_peer_status, "远端响铃通知")
+        *self.last_peer_status.lock()
     }
 
     /// 返回最近一次向 UI 展示的状态事件（远端错误与本地失败按序号取最新者）。
     pub fn latest_status_event(&self) -> Option<(u64, String)> {
-        let peer = (*crate::host::lock_policy::reset_cache(&self.last_peer_status, "远端响铃通知"))
+        let peer = (*self.last_peer_status.lock())
             .and_then(|(sequence, status)| {
                 ring_state::user_message(status).map(|msg| (sequence, msg.to_string()))
             });
-        let local = crate::host::lock_policy::reset_cache(&self.last_local_status, "本地响铃状态通知").clone();
+        let local = self.last_local_status.lock().clone();
         match (peer, local) {
             (Some(p), Some(l)) => Some(if l.0 > p.0 { l } else { p }),
             (Some(p), None) => Some(p),
@@ -235,7 +270,7 @@ impl RingFindShareChannelImpl {
     /// 获取已记录的状态通知码快照（用于测试与诊断）。
 #[cfg(target_os = "linux")]
     pub fn notifications(&self) -> Vec<i32> {
-        crate::host::lock_policy::reset_cache(&self.notify_log, "响铃通知诊断").clone()
+        self.notify_log.lock().clone()
     }
 
     /// 根据已解码的请求报文生成线缆响应（对应 `RequestHandlerService.c`）。
@@ -376,7 +411,7 @@ mod tests {
         service.record_peer_response(method::START_RING, ring_state::NOT_SUPPORT);
         assert_eq!(service.latest_peer_status(), Some((1, ring_state::NOT_SUPPORT)));
         assert!(catch_unwind(AssertUnwindSafe(|| {
-            let _guard = service.last_peer_status.lock().unwrap();
+            let _guard = service.last_peer_status.lock();
             panic!("模拟提示状态更新中断");
         })).is_err());
         assert_eq!(service.latest_peer_status(), None);

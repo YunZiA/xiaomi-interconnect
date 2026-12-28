@@ -3,6 +3,46 @@
 use super::*;
 
 impl MiCloudAccountClient {
+    /// 展示层使用解密后的字段。保留原始密文，单独切换完成状态时原样回传复合待办。
+    pub(super) fn todo_view(&self, record: &Value) -> anyhow::Result<Option<CloudTodoView>> {
+        let mut view = parse_todo_record(&self.open_todo(record)?);
+        if let Some(todo) = &mut view {
+            todo.raw_record = Some(record.clone());
+        }
+        Ok(view)
+    }
+
+    pub(super) async fn todo_for_update(
+        &self,
+        item: &CloudTodoView,
+        title: &str,
+        done: bool,
+        now: i64,
+    ) -> anyhow::Result<Value> {
+        let protected = self.content_keys().await?.is_some();
+        let raw = item.raw_record.as_ref().context("待办缺少原始记录")?;
+        let cj = &raw["contentJson"];
+        let entity = cj.get("entity").unwrap_or(cj);
+        let mut source = item.clone();
+        if !entity["encryptInfo"].is_null() {
+            let original = self.open_todo(raw)?;
+            let view = parse_todo_record(&original).context("待办记录无法解析")?;
+            anyhow::ensure!(
+                view.title == item.title && view.content == item.content,
+                "待办版本已变化"
+            );
+            if title == item.title {
+                return build_todo_update(item, title, done, now);
+            }
+            source.raw_record = Some(original);
+        }
+        let mut record = build_todo_update(&source, title, done, now)?;
+        if protected {
+            self.seal_entry(&mut record["contentJson"], true).await?;
+        }
+        Ok(record)
+    }
+
     pub async fn list_todos(&self) -> anyhow::Result<Vec<CloudTodoView>> {
         self.list_todos_from_host(HOST_NOTE).await
     }
@@ -36,7 +76,7 @@ impl MiCloudAccountClient {
                         todos_by_id.remove(&id);
                         continue;
                     }
-                    if let Some(todo) = parse_todo_record(rec) {
+                    if let Some(todo) = self.todo_view(rec)? {
                         todos_by_id.insert(id, todo);
                     }
                 }
@@ -64,8 +104,9 @@ impl MiCloudAccountClient {
         let now = now_ms();
         let entity_id = (now % 1_000_000_000).max(1);
         let sort_order = 2_097_152i64;
-        let record =
+        let mut record =
             build_todo_record_json(title, title, false, 0, 0, sort_order, now, now, entity_id);
+        self.seal_entry(&mut record["contentJson"], true).await?;
         let mut params = BTreeMap::new();
         params.insert("record".to_string(), record.to_string());
         let data = self
@@ -73,7 +114,8 @@ impl MiCloudAccountClient {
             .await?;
         let srv_rec = checked_write_response(&data, "record", "conflictRecord", "eTag")?;
         let merged = record_with_server_metadata(record, srv_rec);
-        parse_todo_record(&merged).context("云待办创建响应缺少有效记录")
+        self.todo_view(&merged)?
+            .context("云待办创建响应缺少有效记录")
     }
 
     pub async fn update_todo(
@@ -83,7 +125,9 @@ impl MiCloudAccountClient {
         is_finish: bool,
     ) -> anyhow::Result<CloudTodoView> {
         let now = now_ms();
-        let record = build_todo_update(item, new_title, is_finish, now)?;
+        let record = self
+            .todo_for_update(item, new_title, is_finish, now)
+            .await?;
         let mut params = BTreeMap::new();
         params.insert("eTag".to_string(), item.e_tag.clone());
         params.insert("record".to_string(), record.to_string());
@@ -93,7 +137,9 @@ impl MiCloudAccountClient {
             .await?;
         let srv_rec = checked_write_response(&data, "record", "conflictRecord", "eTag")?;
         let merged = record_with_server_metadata(record, srv_rec);
-        let updated = parse_todo_record(&merged).context("云待办更新响应缺少有效记录")?;
+        let updated = self
+            .todo_view(&merged)?
+            .context("云待办更新响应缺少有效记录")?;
         anyhow::ensure!(updated.sync_id == item.sync_id, "云待办更新响应 ID 不匹配");
         Ok(updated)
     }

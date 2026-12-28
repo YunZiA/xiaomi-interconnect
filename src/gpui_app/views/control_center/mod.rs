@@ -10,6 +10,7 @@ pub mod general;
 pub mod interconnect;
 mod layout;
 mod logs;
+mod wifi_self_test;
 #[cfg(all(test, debug_assertions))]
 mod layout_tests;
 
@@ -20,7 +21,9 @@ use gpui::{
 use std::collections::VecDeque;
 
 use crate::application_api::{events::Domain, AppClient, AppResult, AppSnapshot};
-use crate::gpui_app::components::{reset_scroll, FocusScopeExt};
+use crate::gpui_app::components::{
+    reset_scroll, ui_a11y_inert, ui_confirm_dialog, ConfirmDialogProps, FocusScopeExt,
+};
 use crate::gpui_app::components::{
     ui_popover_backdrop, ui_window_controls, WindowDragExt, HEADER_HEIGHT_PX,
 };
@@ -39,11 +42,20 @@ pub(crate) struct ControlCenterModal {
     /// 仅为本次在「关于」中主动发起的检查打开结果弹窗，切页或关闭设置即失效。
     pending_update_check: Option<crate::application_api::UpdateChannel>,
     ttl_dropdown_open: bool,
+    /// 关闭「保存剪贴板历史」时的独立高危确认弹窗开关与焦点句柄。
+    disable_history_confirm_open: bool,
+    disable_history_focus: FocusHandle,
+    disable_history_cancel_focus: FocusHandle,
+    disable_history_confirm_focus: FocusHandle,
+    /// 诊断页底部「技术详情」折叠开关，默认收起并在切页或关闭设置时复位。
+    diag_tech_details_open: bool,
     last_synced_device_name: String,
     device_name_input: Entity<TextInput>,
     device_name_saving: bool,
     pending_settings: VecDeque<SettingCommand>,
     setting_in_progress: bool,
+    /// 无线网卡兼容性自检弹窗与在途任务瞬态。
+    wifi_self_test: wifi_self_test::WifiSelfTestPanel,
     join_code: join_code::JoinPanel,
     logs: logs::LogPanel,
 }
@@ -149,7 +161,13 @@ impl ControlCenterModal {
                             this.show_toast(message, cx);
                         }
                     }
-                    Err(error) => this.show_toast(format!("{failure}：{error}"), cx),
+                    Err(error) => {
+                        let msg = match crate::i18n::current_locale() {
+                            crate::i18n::Locale::ZhCn => format!("{failure}：{error}"),
+                            crate::i18n::Locale::EnUs => format!("{failure}: {error}"),
+                        };
+                        this.show_toast(msg, cx);
+                    }
                 }
                 this.setting_in_progress = false;
                 this.run_next_setting(cx);
@@ -163,9 +181,13 @@ impl ControlCenterModal {
         let initial_device_name = services.snapshot(cx).device_name.clone();
         let last_synced_device_name = initial_device_name.clone();
         let device_name_input = cx.new(|cx| {
-            let mut input = TextInput::new(cx, "请输入本机名称", false)
-                .with_tab_index(4)
-                .with_horizontal_scroll();
+            let mut input = TextInput::new_localized(
+                cx,
+                || crate::i18n::tr("请输入本机名称", "Enter device name"),
+                false,
+            )
+            .with_tab_index(4)
+            .with_horizontal_scroll();
             input.set_text(initial_device_name, cx);
             input
         });
@@ -207,27 +229,57 @@ impl ControlCenterModal {
             control_tab: ControlTab::Account,
             pending_update_check: None,
             ttl_dropdown_open: false,
+            disable_history_confirm_open: false,
+            disable_history_focus: cx.focus_handle(),
+            disable_history_cancel_focus: cx.focus_handle(),
+            disable_history_confirm_focus: cx.focus_handle(),
+            diag_tech_details_open: false,
             last_synced_device_name,
             device_name_input,
             device_name_saving: false,
             pending_settings: VecDeque::new(),
             setting_in_progress: false,
-            join_code: Default::default(),
+            wifi_self_test: wifi_self_test::WifiSelfTestPanel::new(cx),
+            join_code: join_code::JoinPanel::new(cx),
             logs: logs::LogPanel::new(cx),
         }
     }
+    pub(crate) fn has_submodal_open(&self) -> bool {
+        self.wifi_self_test.open || self.join_code.open || self.disable_history_confirm_open
+    }
+
     pub(crate) fn tab(&self) -> ControlTab {
         self.control_tab
     }
     pub(crate) fn select_tab(&mut self, tab: ControlTab, cx: &mut Context<Self>) {
         self.join_code.hide();
         self.logs.close();
+        self.wifi_self_test.open = false;
+        self.disable_history_confirm_open = false;
+        self.diag_tech_details_open = false;
         self.control_tab = tab;
         self.pending_update_check = None;
         self.close_popovers(cx);
         self.clear_confirmation(cx);
         reset_scroll("control-center-scroll");
         cx.notify();
+    }
+    fn close_disable_history_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.disable_history_confirm_open = false;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+    fn confirm_disable_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.disable_history_confirm_open = false;
+        self.ttl_dropdown_open = false;
+        self.update_setting(
+            |snapshot| snapshot.history_persistence_enabled = false,
+            move |client| async move { client.settings().set_history_persistence(false).await },
+            None,
+            crate::i18n::tr("保存历史记录开关失败", "Failed to save history setting"),
+            cx,
+        );
+        window.focus(&self.focus_handle, cx);
     }
     fn close_control_modal(&mut self, cx: &mut Context<Self>) {
         self.join_code.hide();
@@ -241,7 +293,13 @@ impl ControlCenterModal {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("选择小米互传接收文件保存位置".into()),
+            prompt: Some(
+                crate::i18n::tr(
+                    "选择小米互传接收文件保存位置",
+                    "Choose MiShare download folder",
+                )
+                .into(),
+            ),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -253,8 +311,11 @@ impl ControlCenterModal {
                             move |client| async move {
                                 client.settings().set_mishare_save_dir(dir).await
                             },
-                            Some("已更新小米互传保存位置"),
-                            "设置保存目录失败",
+                            Some(crate::i18n::tr(
+                                "已更新小米互传保存位置",
+                                "MiShare download folder updated",
+                            )),
+                            crate::i18n::tr("设置保存目录失败", "Failed to update download folder"),
                             cx,
                         );
                     });
@@ -268,6 +329,10 @@ impl WorkspacePage for ControlCenterModal {
     fn on_deactivate(&mut self, cx: &mut Context<Self>) {
         self.pending_update_check = None;
         self.logs.close();
+        self.join_code.hide();
+        self.wifi_self_test.open = false;
+        self.disable_history_confirm_open = false;
+        self.diag_tech_details_open = false;
         self.close_popovers(cx);
         self.clear_confirmation(cx);
     }
@@ -281,6 +346,18 @@ impl WorkspacePage for ControlCenterModal {
         }
     }
     fn handle_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.disable_history_confirm_open {
+            self.close_disable_history_confirm(window, cx);
+            return true;
+        }
+        if self.wifi_self_test.open {
+            self.close_wifi_self_test_modal(window, cx);
+            return true;
+        }
+        if self.join_code.open {
+            self.close_join_code_modal(window, cx);
+            return true;
+        }
         if self.logs.open {
             self.close_log_layer(window, cx);
             return true;
@@ -310,11 +387,61 @@ impl Render for ControlCenterModal {
             window.appearance(),
         );
         let panel = self.render_panel(palette, window, cx);
+        let submodal_open = self.has_submodal_open();
+        let top_strip = {
+            let strip = div()
+                .id("control-center-top-header-strip")
+                .w_full()
+                .h(px(HEADER_HEIGHT_PX))
+                .flex_shrink_0()
+                .pr(px(10.0))
+                .flex()
+                .items_center()
+                .justify_end()
+                .on_mouse_down(MouseButton::Right, |e, window, cx| {
+                    cx.stop_propagation();
+                    window.show_window_menu(e.position);
+                });
+            #[cfg(target_os = "macos")]
+            // macOS 左上角为原生红绿灯留出点击安全区，避免拖拽热区遮挡。
+            let strip = strip.pl(px(88.0));
+            strip
+                .child(div().flex_1().h_full().window_drag_area())
+                .child(ui_window_controls("modal-win", palette))
+        };
+        let base_layer = ui_a11y_inert(
+            "control-center-base-inert",
+            submodal_open,
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(top_strip)
+                .child(
+                    div()
+                        .id("control-center-backdrop-body")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .px_4()
+                        .pt_2()
+                        .pb_8()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.close_control_modal(cx);
+                            }),
+                        )
+                        .child(panel),
+                ),
+        );
 
         div()
             .id("control-center-backdrop")
-            .track_focus(&self.focus_handle)
-            .focus_scope(20, cx)
+            .focus_trap_scope(20, &self.focus_handle, cx)
             .occlude()
             .absolute()
             .inset_0()
@@ -324,47 +451,7 @@ impl Render for ControlCenterModal {
             .on_scroll(|_, _, cx| {
                 cx.stop_propagation();
             })
-            .child({
-                let strip = div()
-                    .id("control-center-top-header-strip")
-                    .w_full()
-                    .h(px(HEADER_HEIGHT_PX))
-                    .flex_shrink_0()
-                    .pr(px(10.0))
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .on_mouse_down(MouseButton::Right, |e, window, cx| {
-                        cx.stop_propagation();
-                        window.show_window_menu(e.position);
-                    });
-                #[cfg(target_os = "macos")]
-                // macOS 左上角为原生红绿灯留出点击安全区，避免拖拽热区遮挡。
-                let strip = strip.pl(px(88.0));
-                strip
-                    .child(div().flex_1().h_full().window_drag_area())
-                    .child(ui_window_controls("modal-win", palette))
-            })
-            .child(
-                div()
-                    .id("control-center-backdrop-body")
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .px_4()
-                    .pt_2()
-                    .pb_8()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            this.close_control_modal(cx);
-                        }),
-                    )
-                    .child(panel),
-            )
+            .child(base_layer)
             .when(
                 self.control_tab == ControlTab::General
                     && self.snapshot(cx).history_persistence_enabled
@@ -379,5 +466,52 @@ impl Render for ControlCenterModal {
                     )))
                 },
             )
+            .when(self.wifi_self_test.open, |root| {
+                root.child(self.render_wifi_self_test_modal(palette, cx))
+            })
+            .when(self.join_code.open, |root| {
+                root.child(self.render_join_code_modal(palette, cx))
+            })
+            .when(self.disable_history_confirm_open, |root| {
+                let weak_cancel = cx.weak_entity();
+                let weak_confirm = cx.weak_entity();
+                root.child(ui_confirm_dialog(
+                    ConfirmDialogProps {
+                        backdrop_id: "ctrl-disable-history-backdrop".into(),
+                        dialog_id: "ctrl-disable-history-modal-a11y".into(),
+                        dialog_selector: "ctrl-disable-history-dialog",
+                        cancel_selector: "ctrl-disable-history-cancel",
+                        confirm_selector: "ctrl-disable-history-confirm",
+                        group_index: 30,
+                        trap_focus: self.disable_history_focus.clone(),
+                        cancel_focus: self.disable_history_cancel_focus.clone(),
+                        confirm_focus: self.disable_history_confirm_focus.clone(),
+                        title: crate::i18n::tr("关闭剪贴板历史？", "Turn Off Clipboard History?")
+                            .into(),
+                        preview: None,
+                        body: crate::i18n::tr(
+                            "将删除本机保存的所有剪贴板记录，包含收藏内容。此操作无法撤销。",
+                            "This will delete all clipboard items saved on this device, including favorites. This action cannot be undone.",
+                        )
+                        .into(),
+                        cancel_label: crate::i18n::tr("取消", "Cancel").into(),
+                        confirm_label: crate::i18n::tr("关闭并删除", "Turn Off and Delete").into(),
+                        destructive: true,
+                        palette,
+                    },
+                    window,
+                    cx,
+                    move |window, cx| {
+                        let _ = weak_cancel.update(cx, |this, cx| {
+                            this.close_disable_history_confirm(window, cx);
+                        });
+                    },
+                    move |window, cx| {
+                        let _ = weak_confirm.update(cx, |this, cx| {
+                            this.confirm_disable_history(window, cx);
+                        });
+                    },
+                ))
+            })
     }
 }

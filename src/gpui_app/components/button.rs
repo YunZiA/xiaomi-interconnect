@@ -87,6 +87,21 @@ impl ButtonSize {
     }
 }
 
+/// 为纯图标按钮统一补齐无障碍角色、名称与悬停提示。
+pub trait IconButtonExt: Sized {
+    fn with_hint(self, label: impl Into<SharedString>, palette: ThemePalette) -> Self;
+}
+
+impl IconButtonExt for Stateful<Div> {
+    fn with_hint(self, label: impl Into<SharedString>, palette: ThemePalette) -> Self {
+        let label: SharedString = label.into();
+        let tooltip_label = label.clone();
+        self.role(gpui::Role::Button)
+            .aria_label(label)
+            .tooltip(move |_, cx| cx.new(|_| ToolHint(tooltip_label.clone(), palette)).into())
+    }
+}
+
 /// 单行交互按钮（`Stateful<Div>`），固定 `.flex_shrink_0()` 与 `.whitespace_nowrap()` 防止中文折行。
 pub fn ui_button(
     id: impl Into<ElementId>,
@@ -96,9 +111,10 @@ pub fn ui_button(
     palette: ThemePalette,
 ) -> Stateful<Div> {
     let (h_px, px_val, radius_px, font_px, weight) = size.dimensions();
+    let label: SharedString = label.into();
 
     let (bg_col, fg_col): (gpui::Hsla, gpui::Hsla) = match variant {
-        ButtonVariant::Primary => (palette.accent_solid, gpui::white().into()),
+        ButtonVariant::Primary => (palette.accent_solid, gpui::white()),
         ButtonVariant::AccentTint => (accent_tint_bg(palette), palette.accent),
         ButtonVariant::Subtle => (subtle_button_bg(palette), palette.text_secondary),
         ButtonVariant::Ghost => (gpui::transparent_black(), palette.text_secondary),
@@ -109,6 +125,8 @@ pub fn ui_button(
 
     div()
         .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label.clone())
         .flex_shrink_0()
         .whitespace_nowrap()
         .h(px(h_px))
@@ -128,20 +146,21 @@ pub fn ui_button(
         .text_size(px(font_px))
         .font_weight(weight)
         .text_color(fg_col)
-        .child(label.into())
+        .child(label)
 }
 
-/// 历史清空入口仅负责展示两种状态。每个页面仍通过自己的确认器决定是否执行清空。
-pub(crate) fn ui_clear_history_button(
+/// 带范围/条数确认文案的历史清空入口：非确认态展示带悬停提示的图标按钮，确认态展示写明影响范围的胶囊。
+pub(crate) fn ui_clear_history_button_with_scope(
     id: impl Into<ElementId>,
-    label: &'static str,
+    label: impl Into<SharedString>,
+    confirm_label: impl Into<SharedString>,
     confirming: bool,
     palette: ThemePalette,
 ) -> Stateful<Div> {
-    let button = if confirming {
+    if confirming {
         ui_button(
             id,
-            "确认清空",
+            confirm_label,
             ButtonVariant::DangerTint,
             ButtonSize::Sm,
             palette,
@@ -149,10 +168,8 @@ pub(crate) fn ui_clear_history_button(
         .rounded_full()
     } else {
         ui_icon_button(id, "icons/trash.svg", palette.text_secondary, palette)
-    };
-    button
-        .role(gpui::Role::Button)
-        .aria_label(if confirming { "确认清空" } else { label })
+            .with_hint(label, palette)
+    }
 }
 
 /// 28×28 的圆形图标按钮，16px 图标两侧各留 6px，与顶栏端点的对齐补偿一致。
@@ -166,6 +183,7 @@ pub fn ui_icon_button(
 ) -> Stateful<Div> {
     div()
         .id(id)
+        .role(gpui::Role::Button)
         .flex_shrink_0()
         .size(px(28.0))
         .rounded_full()
@@ -188,7 +206,7 @@ pub fn ui_button_label(
     let (h_px, px_val, radius_px, font_px, weight) = size.dimensions();
 
     let (bg_col, fg_col): (gpui::Hsla, gpui::Hsla) = match variant {
-        ButtonVariant::Primary => (palette.accent_solid, gpui::white().into()),
+        ButtonVariant::Primary => (palette.accent_solid, gpui::white()),
         ButtonVariant::AccentTint => (accent_tint_bg(palette), palette.accent),
         ButtonVariant::Subtle => (subtle_button_bg(palette), palette.text_secondary),
         ButtonVariant::Ghost => (gpui::transparent_black(), palette.text_secondary),

@@ -10,6 +10,10 @@ pub(super) enum CloudSyncReason {
     Timeout,
     Transport,
     Unavailable,
+    /// 云端明确拒绝访问端到端加密的内容（11008），与可重试的状态不匹配（80005）分开处理。
+    E2eeRequired,
+    /// 当前记录无法无损改写，保留授权并向用户说明具体限制。
+    EditUnsupported,
     Unsupported,
     InvalidState,
     Internal,
@@ -22,7 +26,7 @@ impl CloudSyncReason {
             Self::Timeout => "timeout",
             Self::Transport => "transport",
             Self::Unavailable => "service_unavailable",
-            Self::Unsupported => "not_supported",
+            Self::E2eeRequired | Self::EditUnsupported | Self::Unsupported => "not_supported",
             Self::InvalidState => "invalid_state",
             Self::Internal => "internal",
         }
@@ -55,7 +59,32 @@ impl std::error::Error for CloudTaggedError {
     }
 }
 
-pub(super) fn tagged_cloud_error(reason: CloudSyncReason, message: impl Into<String>) -> anyhow::Error {
+/// 只向应用层提供本地生成的端到端加密提示，丢弃请求上下文和其他接口的原始错误。
+pub(crate) fn cloud_e2ee_notice(error: &anyhow::Error) -> Option<&str> {
+    let tagged = error.downcast_ref::<CloudTaggedError>()?;
+    (tagged.reason == CloudSyncReason::E2eeRequired).then_some(&tagged.message)
+}
+
+/// 只透传客户端为复合记录生成的编辑提示，其他错误继续由应用层脱敏。
+pub(crate) fn cloud_edit_notice(error: &anyhow::Error) -> Option<&str> {
+    let tagged = error.downcast_ref::<CloudTaggedError>()?;
+    (tagged.reason == CloudSyncReason::EditUnsupported).then_some(&tagged.message)
+}
+
+fn e2ee_rejection(content: Option<&content_access::ContentWrites>) -> anyhow::Error {
+    if let Some(access) = content {
+        access.deny();
+    }
+    tagged_cloud_error(
+        CloudSyncReason::E2eeRequired,
+        "小米云已开启端到端加密，请通过可信设备验证（11008）",
+    )
+}
+
+pub(super) fn tagged_cloud_error(
+    reason: CloudSyncReason,
+    message: impl Into<String>,
+) -> anyhow::Error {
     anyhow::Error::new(CloudTaggedError {
         reason,
         message: message.into(),
@@ -139,7 +168,7 @@ fn strip_signed_query_for_post(
 
 impl MiCloudAccountClient {
     pub(super) fn build_http_client(timeout_secs: u64) -> anyhow::Result<reqwest::Client> {
-        crate::tls::client_builder()
+        crate::host::tls::client_builder()
             .timeout(Duration::from_secs(timeout_secs))
             .build()
             .context("构建小米云 HTTP 客户端失败")
@@ -148,11 +177,10 @@ impl MiCloudAccountClient {
     /// 发送 `sid=micloud` AES-CBC 加密签名请求，自动处理：
     /// - 401 Token 过期重刷
     /// - HTTP (`301/302/307/308`) 与 JSON `308` 跨数据中心重定向 (`redirectUrl` / `redirectHost`)
-    /// - `code == 80005` (`E2EE_STATE_MISMATCH`) 按需启用 `X-E2EE-STATUS: true` 重试
+    /// - `code == 80005` 仅普通读取按需切换 `X-E2EE-STATUS`，内容写入不得切换后重放
+    /// - `code == 11008` 表示端到端加密限制，直接返回错误，不切换请求头（见仓库问题 #11）
     ///
-    /// 按 HyperConnect PC (`v2.0.2.524`) 实测契约，PC 端接口绝不发送 Android 专用的
-    /// `X-E2EE: 1.0.0.0` 请求头；未开通 E2EE 的账号携带该头会被网关路由至未配置分支并
-    /// 返回 `{"code":-1,"reason":"服务维护中,请等待"}`。
+    /// 普通账号沿用 PC 2.0.2.524 的兼容行为，授权后才按 4.0.5 携带两个加密头。
     pub async fn micloud_request(
         &self,
         method: &str,
@@ -161,7 +189,7 @@ impl MiCloudAccountClient {
         params: &BTreeMap<String, String>,
     ) -> anyhow::Result<Value> {
         // 跨机房重定向需由本客户端重新签名，不能由 HTTP 客户端自动跟随。
-        let client = crate::tls::client_builder()
+        let client = crate::host::tls::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(20))
             .build()?;
@@ -172,9 +200,18 @@ impl MiCloudAccountClient {
                 format!("{default_host}{path_or_url}")
             };
 
+        let content = self.content_access.for_request(path_or_url);
+        let write = content.filter(|_| !method.eq_ignore_ascii_case("GET"));
+        let protected = content.is_some() && self.content_keys().await?.is_some();
+        if protected && write.is_some() {
+            self.validate_content_write(path_or_url, params)?;
+        }
         let mut force_refresh = false;
         let mut last_retry_reason = CloudSyncReason::Unavailable;
         for _attempt in 0..4 {
+            if let Some(access) = write.filter(|_| !protected) {
+                access.check()?;
+            }
             let sid_tok = exchange_pass_token_for_sid_async(
                 &self.data_dir,
                 &self.user_id,
@@ -220,11 +257,21 @@ impl MiCloudAccountClient {
             .header(COOKIE, cookie)
             .header("X-XIAOMI-SUPPORT-REDIRECT", "true");
 
-            // 仅在服务端通过 code=80005 明确要求时才附带 X-E2EE-STATUS，绝不发送 X-E2EE。
-            if sent_e2ee {
+            if protected {
+                req_builder = req_builder
+                    .header("X-E2EE", "1.0.0.0")
+                    .header("X-E2EE-STATUS", "true");
+            } else if sent_e2ee {
                 req_builder = req_builder.header("X-E2EE-STATUS", "true");
             }
 
+            // 获取凭据期间，另一个同步请求可能刚刚收到 11008。
+            if content.is_some() {
+                self.checked_keys()?;
+            }
+            if let Some(access) = write.filter(|_| !protected) {
+                access.check()?;
+            }
             let resp = req_builder
                 .send()
                 .await
@@ -294,6 +341,21 @@ impl MiCloudAccountClient {
                 }
             }
 
+            if content.is_some()
+                && (code == 11009
+                    || (code == 80005 && (protected || write.is_some()))
+                    || (protected && code == 11008))
+            {
+                self.lock_content();
+                return Err(tagged_cloud_error(
+                    CloudSyncReason::E2eeRequired,
+                    "云服务加密状态已变化，请重新同步并验证可信设备",
+                ));
+            }
+            if code == 11008 {
+                return Err(e2ee_rejection(content));
+            }
+
             // 云端 E2EE 状态不匹配（80005）。
             if code == 80005 {
                 // 多个并发请求可能同时收到同一状态的拒绝，只允许第一个纠正该状态。
@@ -324,6 +386,9 @@ impl MiCloudAccountClient {
                 ));
             }
 
+            if content.is_some() {
+                self.checked_keys()?;
+            }
             return Ok(json_val.get("data").cloned().unwrap_or(Value::Null));
         }
 
@@ -333,7 +398,7 @@ impl MiCloudAccountClient {
         ))
     }
 
-    /// 发送 `sid=i.mi.com` 请求（用于查找设备与 E2EE 密钥服务）
+    /// 发送 `sid=i.mi.com` 请求，用于查找设备和笔记附件。附件上传与笔记正文共用写入限制。
     pub async fn imicom_request(
         &self,
         method: &str,
@@ -341,17 +406,35 @@ impl MiCloudAccountClient {
         query: &BTreeMap<String, String>,
         post_form: Option<&BTreeMap<String, String>>,
     ) -> anyhow::Result<Value> {
-        let client = Self::build_http_client(20)?;
+        let client = crate::host::tls::client_builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(20))
+            .build()?;
         let mut current_url =
             if path_or_url.starts_with("http://") || path_or_url.starts_with("https://") {
                 path_or_url.to_string()
             } else {
                 format!("{HOST_IMICOM}{path_or_url}")
             };
+        #[cfg(test)]
+        if let Some(addr) = self
+            .keybag_loopback
+            .filter(|_| path_or_url.starts_with("/mic/keybag/"))
+        {
+            assert!(addr.ip().is_loopback());
+            current_url = format!("http://{addr}{path_or_url}");
+        }
 
+        let write = self
+            .content_access
+            .for_request(path_or_url)
+            .filter(|_| method.eq_ignore_ascii_case("POST"));
         let mut force_refresh = false;
         let mut last_retry_reason = CloudSyncReason::Unavailable;
         for _attempt in 0..4 {
+            if let Some(access) = write {
+                access.check()?;
+            }
             let sid_tok = exchange_pass_token_for_sid_async(
                 &self.data_dir,
                 &self.user_id,
@@ -381,6 +464,7 @@ impl MiCloudAccountClient {
                 sid_tok.user_id, sid_tok.service_token
             );
 
+            let base = parsed_url.clone();
             let req_builder = if method.eq_ignore_ascii_case("POST") {
                 let mut form_map = post_form.cloned().unwrap_or_default();
                 form_map.insert("serviceToken".to_string(), sid_tok.service_token.clone());
@@ -395,6 +479,11 @@ impl MiCloudAccountClient {
                 client.get(parsed_url)
             };
 
+            if let Some(access) = write {
+                anyhow::ensure!(self.checked_keys()?.is_none(), "加密附件不能走普通上传接口");
+                access.check()?;
+            }
+            self.check_account()?;
             let resp = req_builder
                 .header(USER_AGENT, PASSPORT_UA)
                 .header(COOKIE, cookie)
@@ -430,7 +519,11 @@ impl MiCloudAccountClient {
                 {
                     if let Ok(target) = reqwest::Url::parse(redirect_url) {
                         if let Some(host) = target.host_str() {
-                            current_url = format!("https://{host}{pathname}");
+                            current_url = checked_cloud_redirect(
+                                &base,
+                                &format!("https://{host}{pathname}"),
+                            )?
+                            .to_string();
                             last_retry_reason = CloudSyncReason::Unavailable;
                             continue;
                         }
@@ -442,12 +535,29 @@ impl MiCloudAccountClient {
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    current_url = format!("https://{redirect_host}{pathname}");
+                    current_url = checked_cloud_redirect(
+                        &base,
+                        &format!("https://{redirect_host}{pathname}"),
+                    )?
+                    .to_string();
                     last_retry_reason = CloudSyncReason::Unavailable;
                     continue;
                 }
             }
 
+            if matches!(code, 11009 | 80005) && write.is_some() {
+                self.lock_content();
+                return Err(tagged_cloud_error(
+                    CloudSyncReason::E2eeRequired,
+                    "附件加密状态已变化，请重新同步",
+                ));
+            }
+            if code == 11008 && write.is_some() {
+                return Err(e2ee_rejection(write));
+            }
+            if pathname.starts_with("/mic/keybag/") && (!status.is_success() || code != 0) {
+                bail!("可信设备授权请求失败（{code}）");
+            }
             if !status.is_success() || code != 0 {
                 let desc = json_val
                     .get("description")

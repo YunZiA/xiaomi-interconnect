@@ -3,12 +3,12 @@ use crate::gpui_app::components::tokens::{
 };
 use gpui::{
     div, img, prelude::*, px, svg, transparent_black, Context, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, StatefulInteractiveElement, Styled,
+    MouseButton, ParentElement, Role, StatefulInteractiveElement, Styled,
 };
 
 use crate::gpui_app::assets::{avatar_image_sized, embedded_image_source};
 use crate::gpui_app::components::{
-    ui_icon_button, WindowDragExt, PAGE_HEADER_HEIGHT_PX, SIDEBAR_ITEM_HEIGHT_PX,
+    ui_icon_button, IconButtonExt, WindowDragExt, PAGE_HEADER_HEIGHT_PX, SIDEBAR_ITEM_HEIGHT_PX,
     SIDEBAR_PADDING_X_PX, SIDEBAR_WIDTH_PX,
 };
 use crate::gpui_app::theme::ThemePalette;
@@ -108,7 +108,7 @@ impl InterconnectWorkspace {
                                     .text_size(px(FONT_CAPTION_COMPACT))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(palette.text_muted)
-                                    .child("云服务"),
+                                    .child(crate::i18n::tr("云服务", "Cloud")),
                             )
                             .child(self.render_sidebar_item_row(
                                 "sb-cloud-gallery",
@@ -119,6 +119,12 @@ impl InterconnectWorkspace {
                             .child(self.render_sidebar_item_row(
                                 "sb-cloud-notes",
                                 SidebarNavItem::CloudNotes,
+                                palette,
+                                cx,
+                            ))
+                            .child(self.render_sidebar_item_row(
+                                "sb-cloud-todos",
+                                SidebarNavItem::CloudTodos,
                                 palette,
                                 cx,
                             ))
@@ -171,10 +177,7 @@ impl InterconnectWorkspace {
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let selected = (self.sidebar_nav() == item
-            || (item == SidebarNavItem::CloudNotes
-                && self.sidebar_nav() == SidebarNavItem::CloudTodos))
-            && !self.has_subpage();
+        let selected = self.sidebar_nav() == item && !self.has_subpage();
         let active_bg = palette.selection_overlay;
         let hover_bg = palette.sidebar_item_hover_bg;
         let text_col = if selected {
@@ -203,6 +206,8 @@ impl InterconnectWorkspace {
         div()
             .id(id)
             .debug_selector(move || id.into())
+            .role(Role::Button)
+            .aria_label(item.label())
             .w_full()
             .h(px(SIDEBAR_ITEM_HEIGHT_PX))
             .px(px(SIDEBAR_PADDING_X_PX))
@@ -238,6 +243,9 @@ impl InterconnectWorkspace {
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
                             .text_size(px(FONT_BODY_COMPACT))
                             .font_weight(if selected {
                                 gpui::FontWeight::SEMIBOLD
@@ -273,13 +281,13 @@ impl InterconnectWorkspace {
     ) -> impl IntoElement {
         let snapshot = self.snapshot(cx);
         let display_name = if !snapshot.logged_in {
-            "未登录账号".to_owned()
+            crate::i18n::tr("未登录账号", "Sign In").to_owned()
         } else if !snapshot.account_nickname.is_empty() {
             snapshot.account_nickname.clone()
         } else if !snapshot.account_user_id.is_empty() {
             snapshot.account_user_id.clone()
         } else {
-            "小米账号".to_owned()
+            crate::i18n::tr("小米账号", "Xiaomi Account").to_owned()
         };
 
         let hover_bg: gpui::Hsla = palette.surface_hover;
@@ -287,6 +295,8 @@ impl InterconnectWorkspace {
         div()
             .id("sidebar-account-footer")
             .debug_selector(|| "sidebar-account-footer".into())
+            .role(Role::Button)
+            .aria_label(display_name.clone())
             .w_full()
             .flex_shrink_0()
             .px(px(SIDEBAR_PADDING_X_PX))
@@ -383,6 +393,7 @@ impl InterconnectWorkspace {
                     palette.text_primary,
                     palette,
                 )
+                .with_hint(crate::i18n::tr("返回", "Back"), palette)
                 .debug_selector(|| "detail-back".into())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| this.close_inline_detail(cx))),

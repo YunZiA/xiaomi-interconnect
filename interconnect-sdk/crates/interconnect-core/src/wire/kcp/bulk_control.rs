@@ -6,8 +6,12 @@
 //! 2. HyperOS KCP / Wi-Fi AMPDU 每 10–15 ms 批量回发 ACK 时，旧版固定小令牌桶丢弃批量 ACK 导致吞吐锁死；
 //! 3. 无线空口偶发 0.5%–1% 随机单包丢失误触发窗口腰斩。
 
+use crate::transport::p2p::TransferRateCoordinator;
 use kcp::KCP_OVERHEAD;
-use std::collections::VecDeque;
+use std::sync::Arc;
+
+mod feedback;
+mod pacing;
 
 /// 流式大块传输的初始安全水位与单次突发门控基线（分段数）。
 ///
@@ -27,6 +31,10 @@ const INITIAL_BULK_SEND_BUDGET: usize = 72;
 pub(super) const BULK_STREAM_FAST_RESEND: i32 = 5;
 /// 大块文件流模式下的本地最小重传超时（毫秒），平衡 Wi-Fi 抖动容忍度与尾包恢复速度。
 pub(super) const BULK_STREAM_MIN_RTO_MS: u32 = 60;
+/// 在途达到四个业务块时为链路短暂停顿留出余量。仅调整后续 RTO 计算的下限，不推迟快速重传。
+const PIPELINED_MIN_RTO_MS: u32 = 100;
+/// 同一短窗达到此重传段数时才结合占比判定突发。
+const BURST_RETRANSMIT_SEGMENTS: u64 = 5;
 /// 相邻分块之间的最小微突发间隔（微秒）：既防止大批量 ACK 到达时 0 us 背靠背倾泻双块冲爆手机接收缓冲，
 /// 仍允许峰值速率超过 180 MB/s。
 const MIN_CHUNK_PACING_US: u64 = 250;
@@ -34,10 +42,8 @@ const MIN_CHUNK_PACING_US: u64 = 250;
 const MAX_CHUNK_PACING_US: u64 = 10_000;
 /// `min_rtt` 双桶滑动窗口的单桶时长（5 秒，总观测跨度 10 秒），避免早期极低异常值永久锁死排队判定。
 const MIN_RTT_BUCKET_US: u64 = 5_000_000;
-/// 滑动最大带宽滤波器保留的近期交付速率样本数。
-const BW_SAMPLE_WINDOW_COUNT: usize = 8;
 
-/// 大块文件流传输结束后的脱敏调度统计，不含端点地址、设备标识或业务载荷。
+/// 当前大块文件流的脱敏调度统计，不含端点地址、设备标识或业务载荷。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct XiaomiKcpBulkStats {
     pub sent_push_segments: u64,
@@ -48,9 +54,27 @@ pub struct XiaomiKcpBulkStats {
     pub watermark: usize,
     pub peak_watermark: usize,
     pub remote_window: u16,
+    /// 应用对端窗口和跨业务配额上限后，允许继续入队的在途段数阈值。
+    pub effective_watermark: usize,
+    /// 本次流内由单 RTT 突发重传、采样窗拥塞丢包、排队延迟分别引起的实际降窗次数。
+    pub burst_loss_shrinks: u64,
+    pub loss_shrinks: u64,
+    pub queue_shrinks: u64,
 }
 
-#[derive(Debug, Clone)]
+impl XiaomiKcpBulkStats {
+    /// 只统计本地水位实际降低的次数，不重复计算外部限额和对端窗口的临时裁剪。
+    pub fn window_shrinks(&self) -> u64 {
+        self.burst_loss_shrinks + self.loss_shrinks + self.queue_shrinks
+    }
+}
+
+enum LossWindow {
+    Burst,
+    Delivery,
+}
+
+#[derive(Clone)]
 pub(super) struct BulkStreamController {
     pub(super) watermark: usize,
     send_budget: usize,
@@ -58,6 +82,8 @@ pub(super) struct BulkStreamController {
     total_queued_segments: u64,
     last_acked_segments: u64,
     last_retransmitted_segments: u64,
+    /// 最近一次小批量重传的本地时刻（微秒）。尚未发生时为空。
+    last_sparse_retransmit_us: Option<u64>,
     /// 双桶滑动 `min_rtt`（微秒），每 5 秒轮转一次以淘汰过期极小值。
     min_rtt_prev_us: u64,
     min_rtt_curr_us: u64,
@@ -71,8 +97,7 @@ pub(super) struct BulkStreamController {
     win_start_us: Option<u64>,
     win_start_acked: u64,
     win_start_rtx: u64,
-    /// 近期交付速率样本（段/秒），取滑动最大值吸收 ACK 批处理抖动。
-    bw_samples: VecDeque<u64>,
+    delivery_rate: pacing::DeliveryRate,
     /// 单 RTT 短窗突发丢包检测锚点，用于快速识别接收缓冲溢出。
     burst_start_us: u64,
     burst_start_rtx: u64,
@@ -81,10 +106,17 @@ pub(super) struct BulkStreamController {
     next_send_us: u64,
     in_slow_start: bool,
     last_loss_backoff_us: Option<u64>,
+    /// 上一次因排队下调水位的时间（微秒），独立于丢包冷却，避免延迟信号阻挡快速退让。
+    last_queue_shrink_us: Option<u64>,
     peak_watermark: usize,
+    burst_loss_shrinks: u64,
+    loss_shrinks: u64,
+    queue_shrinks: u64,
     /// 单次 `poll` 内观测到的最小/最大 ACK RTT（微秒），在 `on_poll` 中统一结算。
     poll_min_rtt_us: Option<u64>,
     poll_max_rtt_us: Option<u64>,
+    /// 可选跨业务传输速率协调器：接收 RTT/重传闭环统计并约束最大在途水位上限。
+    rate_coordinator: Option<Arc<TransferRateCoordinator>>,
 }
 
 impl BulkStreamController {
@@ -96,6 +128,7 @@ impl BulkStreamController {
             total_queued_segments: initial_pending as u64,
             last_acked_segments: 0,
             last_retransmitted_segments: 0,
+            last_sparse_retransmit_us: None,
             min_rtt_prev_us: u64::MAX,
             min_rtt_curr_us: u64::MAX,
             min_rtt_bucket_start_us: 0,
@@ -105,17 +138,29 @@ impl BulkStreamController {
             win_start_us: None,
             win_start_acked: 0,
             win_start_rtx: 0,
-            bw_samples: VecDeque::with_capacity(BW_SAMPLE_WINDOW_COUNT),
+            delivery_rate: pacing::DeliveryRate::default(),
             burst_start_us: 0,
             burst_start_rtx: 0,
             burst_start_acked: 0,
             next_send_us: 0,
             in_slow_start: true,
             last_loss_backoff_us: None,
+            last_queue_shrink_us: None,
             peak_watermark: XIAOMI_KCP_STREAM_HIGH_WATERMARK,
+            burst_loss_shrinks: 0,
+            loss_shrinks: 0,
+            queue_shrinks: 0,
             poll_min_rtt_us: None,
             poll_max_rtt_us: None,
+            rate_coordinator: None,
         }
+    }
+
+    pub(super) fn set_rate_coordinator(
+        &mut self,
+        coordinator: Option<Arc<TransferRateCoordinator>>,
+    ) {
+        self.rate_coordinator = coordinator;
     }
 
     pub(super) fn stats(&self, current_sent_push: u64, remote_window: u16) -> XiaomiKcpBulkStats {
@@ -128,6 +173,10 @@ impl BulkStreamController {
             watermark: self.watermark,
             peak_watermark: self.peak_watermark,
             remote_window,
+            effective_watermark: self.effective_watermark(remote_window),
+            burst_loss_shrinks: self.burst_loss_shrinks,
+            loss_shrinks: self.loss_shrinks,
+            queue_shrinks: self.queue_shrinks,
         }
     }
 
@@ -184,8 +233,17 @@ impl BulkStreamController {
         }
     }
 
-    fn max_bw_segs_per_sec(&self) -> u64 {
-        self.bw_samples.iter().copied().max().unwrap_or(0)
+    /// `kcp` 0.6.0 的 `set_rx_minrto` 在下一次 ACK 更新时参与计算，不重写已发段的截止时间。
+    /// 零星丢包后一个基础超时周期内优先快速恢复，深流水线才启用较长的等待下限。
+    pub(super) fn min_rto_ms(&self, now_us: u64, pending: usize) -> u32 {
+        let recent_loss = self.last_sparse_retransmit_us.is_some_and(|last| {
+            now_us.saturating_sub(last) < u64::from(BULK_STREAM_MIN_RTO_MS) * 1_000
+        });
+        if pending >= 4 * BULK_CHUNK_SEGMENTS && !recent_loss {
+            PIPELINED_MIN_RTO_MS
+        } else {
+            BULK_STREAM_MIN_RTO_MS
+        }
     }
 
     fn retransmitted_segments(&self, current_sent_push: u64) -> u64 {
@@ -198,7 +256,14 @@ impl BulkStreamController {
         let peer_cap = usize::from(rmt_wnd)
             .saturating_sub(BULK_CHUNK_SEGMENTS)
             .clamp(XIAOMI_KCP_STREAM_HIGH_WATERMARK, MAX_BULK_STREAM_WATERMARK);
-        self.watermark.min(peer_cap)
+        let mut effective = self.watermark.min(peer_cap);
+        if let Some(coordinator) = &self.rate_coordinator {
+            let coord_cap = coordinator
+                .recommended_kcp_watermark_cap()
+                .clamp(1, MAX_BULK_STREAM_WATERMARK);
+            effective = effective.min(coord_cap);
+        }
+        effective
     }
 
     pub(super) fn can_send(&self, now_us: u64, current_pending: usize, rmt_wnd: u16) -> bool {
@@ -252,18 +317,7 @@ impl BulkStreamController {
             .saturating_add(added_segments as u64);
         self.send_budget = self.send_budget.saturating_sub(added_segments);
 
-        let bw = self.max_bw_segs_per_sec();
-        let interval_us =
-            if bw > 0 && (!self.in_slow_start || (self.bw_samples.len() >= 2 && self.ack_gap_us >= 2_000)) {
-                // 慢启动批处理场景采用类 BBR 2.85x 探测增益，稳态采用 1.25x 平滑分散大批量 ACK 额度。
-                let gain_pct: u128 = if self.in_slow_start { 285 } else { 125 };
-                let target_rate = (u128::from(bw) * gain_pct) / 100;
-                let raw = (added_segments as u128 * 1_000_000) / target_rate.max(1);
-                (raw as u64).clamp(MIN_CHUNK_PACING_US, MAX_CHUNK_PACING_US)
-            } else {
-                MIN_CHUNK_PACING_US
-            };
-        self.next_send_us = now_us.saturating_add(interval_us);
+        self.next_send_us = now_us.saturating_add(self.chunk_interval_us(now_us, added_segments));
     }
 
     fn commit_poll_rtt(&mut self, now_us: u64, acked_delta: u64) {
@@ -314,25 +368,25 @@ impl BulkStreamController {
         }
     }
 
-    fn apply_congestion_backoff(&mut self, now_us: u64, severe: bool) {
-        let cooldown = self.srtt_us.max(15_000);
-        if self
-            .last_loss_backoff_us
-            .is_some_and(|last| now_us.saturating_sub(last) < cooldown)
-        {
+    fn apply_congestion_backoff(&mut self, now_us: u64, severe: bool, window: LossWindow) {
+        if self.recovering_from_loss(now_us) {
             return;
         }
         self.last_loss_backoff_us = Some(now_us);
         self.in_slow_start = false;
         let num = if severe { 6 } else { 7 };
+        let before = self.watermark;
         self.watermark = (self.watermark * num / 10)
             .clamp(XIAOMI_KCP_STREAM_HIGH_WATERMARK, MAX_BULK_STREAM_WATERMARK);
-        self.send_budget = self.send_budget.min(BULK_CHUNK_SEGMENTS);
-        if severe && self.bw_samples.len() > 1 {
-            if let Some(latest) = self.bw_samples.back().copied() {
-                self.bw_samples.clear();
-                self.bw_samples.push_back(latest);
+        if self.watermark < before {
+            match window {
+                LossWindow::Burst => self.burst_loss_shrinks += 1,
+                LossWindow::Delivery => self.loss_shrinks += 1,
             }
+        }
+        self.send_budget = self.send_budget.min(BULK_CHUNK_SEGMENTS);
+        if severe {
+            self.delivery_rate.back_off();
         }
     }
 
@@ -356,6 +410,14 @@ impl BulkStreamController {
         self.commit_poll_rtt(now_us, acked_delta);
 
         let min_rtt = self.min_rtt_us();
+        if rtx_delta > 0 {
+            if rtx_delta < BURST_RETRANSMIT_SEGMENTS {
+                self.last_sparse_retransmit_us = Some(now_us);
+            }
+            if let Some(coordinator) = &self.rate_coordinator {
+                coordinator.observe_kcp_stats(min_rtt, self.srtt_us, rtx_delta, acked_delta);
+            }
+        }
         let srtt = if self.srtt_us > 0 {
             self.srtt_us
         } else if min_rtt > 0 {
@@ -363,15 +425,19 @@ impl BulkStreamController {
         } else {
             10_000
         };
-        let queue_inflated = min_rtt > 0 && self.srtt_us > (min_rtt * 7 / 4) + 1_500;
+        let raw_queue = TransferRateCoordinator::kcp_queue_inflated(min_rtt, self.srtt_us);
+        let queue_rtt = if total_rtx > self.win_start_rtx {
+            self.srtt_us
+        } else {
+            self.queue_rtt_us(min_rtt)
+        };
+        let queue_inflated = TransferRateCoordinator::kcp_queue_inflated(min_rtt, queue_rtt);
 
-        if self.win_start_us.is_none() && acked_delta > 0 {
+        let first_ack = self.win_start_us.is_none() && acked_delta > 0;
+        if first_ack {
             self.win_start_us = Some(now_us);
             self.win_start_acked = total_acked;
             self.win_start_rtx = total_rtx;
-            self.burst_start_us = now_us;
-            self.burst_start_rtx = total_rtx;
-            self.burst_start_acked = total_acked;
         }
 
         // 1. 按对端 ACK 数量补充发送令牌，上限跟随有效窗口而非旧版硬编码 84，避免丢弃批量 ACK。
@@ -380,7 +446,7 @@ impl BulkStreamController {
             let budget_cap = eff_wm
                 .saturating_add(BULK_CHUNK_SEGMENTS)
                 .max(INITIAL_BULK_SEND_BUDGET);
-            let credit = if self.in_slow_start && !queue_inflated {
+            let credit = if self.in_slow_start && !raw_queue {
                 (acked_delta as usize).saturating_mul(2)
             } else if queue_inflated {
                 acked_delta as usize
@@ -395,16 +461,19 @@ impl BulkStreamController {
 
         // 2. 单 RTT 短窗突发丢包检测：快速捕捉接收缓冲溢出，而不对孤立单包无线丢失过度反应。
         let burst_horizon = srtt.max(10_000);
-        if now_us.saturating_sub(self.burst_start_us) >= burst_horizon {
+        if first_ack || now_us.saturating_sub(self.burst_start_us) >= burst_horizon {
             self.burst_start_us = now_us;
-            self.burst_start_rtx = total_rtx;
-            self.burst_start_acked = total_acked;
+            // 刚跨过短窗边界的这批重传属于新窗口，不能把它当成已经处理过的基数。
+            self.burst_start_rtx = total_rtx - rtx_delta;
+            self.burst_start_acked = total_acked - acked_delta;
         }
         if rtx_delta > 0 {
             let b_rtx = total_rtx.saturating_sub(self.burst_start_rtx);
             let b_ack = total_acked.saturating_sub(self.burst_start_acked).max(1);
-            if b_rtx >= 10 || (b_rtx >= 5 && b_rtx.saturating_mul(100) >= (b_ack + b_rtx) * 5) {
-                self.apply_congestion_backoff(now_us, b_rtx >= 10);
+            if b_rtx >= 10
+                || (b_rtx >= BURST_RETRANSMIT_SEGMENTS && b_rtx * 100 >= (b_ack + b_rtx) * 5)
+            {
+                self.apply_congestion_backoff(now_us, b_rtx >= 10, LossWindow::Burst);
                 self.burst_start_us = now_us;
                 self.burst_start_rtx = total_rtx;
                 self.burst_start_acked = total_acked;
@@ -421,17 +490,14 @@ impl BulkStreamController {
                 && (delivered >= BULK_CHUNK_SEGMENTS as u64
                     || (elapsed >= win_target.saturating_mul(3) && (delivered > 0 || win_rtx > 0)));
             if ready {
-                if delivered > 0 && elapsed > 0 {
-                    let bw = ((u128::from(delivered) * 1_000_000) / u128::from(elapsed)) as u64;
-                    if self.bw_samples.len() == BW_SAMPLE_WINDOW_COUNT {
-                        self.bw_samples.pop_front();
-                    }
-                    self.bw_samples.push_back(bw);
+                if delivered > 0 {
+                    let probing = self.probing_bandwidth(min_rtt);
+                    self.delivery_rate.observe(delivered, elapsed, probing);
                 }
 
                 let total_events = delivered.saturating_add(win_rtx).max(1);
                 let congestion_loss = (win_rtx >= 4 && win_rtx.saturating_mul(100) >= total_events * 4)
-                    || (win_rtx >= 2 && queue_inflated);
+                    || (win_rtx >= 2 && raw_queue);
 
                 self.win_start_us = Some(now_us);
                 self.win_start_acked = total_acked;
@@ -439,38 +505,21 @@ impl BulkStreamController {
 
                 if congestion_loss {
                     let severe = win_rtx.saturating_mul(100) >= total_events * 8;
-                    self.apply_congestion_backoff(now_us, severe);
+                    self.apply_congestion_backoff(now_us, severe, LossWindow::Delivery);
                 } else if min_rtt > 0 {
-                    let max_bw = self.max_bw_segs_per_sec();
-                    let pipe_time_us = min_rtt.saturating_add(self.ack_gap_us);
-                    let bdp = ((u128::from(max_bw) * u128::from(pipe_time_us)) / 1_000_000) as usize;
-                    // `can_send` 已允许在 `watermark` 之上再入队 48 段，因此目标值不额外叠加 `BULK_CHUNK_SEGMENTS`，
-                    // 防止慢速受限链路（如 `bdp = 12`）冲破 85 包接收上限。
-                    let target = if queue_inflated {
-                        self.in_slow_start = false;
-                        (bdp * 5 / 4)
-                            .clamp(XIAOMI_KCP_STREAM_HIGH_WATERMARK, MAX_BULK_STREAM_WATERMARK)
-                    } else if self.in_slow_start {
-                        (bdp * 2)
-                            .clamp(XIAOMI_KCP_STREAM_HIGH_WATERMARK, MAX_BULK_STREAM_WATERMARK)
-                    } else {
-                        (bdp * 7 / 4)
-                            .clamp(XIAOMI_KCP_STREAM_HIGH_WATERMARK, MAX_BULK_STREAM_WATERMARK)
-                    };
-
-                    if target > self.watermark {
-                        let step = if self.in_slow_start { 192 } else { 96 };
-                        self.watermark = (self.watermark + step).min(target);
-                    } else if queue_inflated && target < self.watermark {
-                        self.watermark = ((self.watermark * 3 + target) / 4)
-                            .max(XIAOMI_KCP_STREAM_HIGH_WATERMARK);
-                    } else if !queue_inflated
-                        && bdp >= BULK_CHUNK_SEGMENTS
-                        && current_pending >= (self.watermark * 3) / 4
-                    {
-                        let probe = if self.in_slow_start { 64 } else { 32 };
-                        self.watermark = (self.watermark + probe).min(MAX_BULK_STREAM_WATERMARK);
+                    // 同一批 ACK 即使分多次读到，也只给一次恢复机会。丢包窗口不补偿 RTT。
+                    if win_rtx == 0 && !self.recovering_from_loss(now_us) {
+                        if let Some(coordinator) = &self.rate_coordinator {
+                            coordinator.observe_kcp_stats(min_rtt, queue_rtt, 0, delivered);
+                        }
                     }
+                    self.update_watermark(
+                        now_us,
+                        min_rtt,
+                        current_pending,
+                        raw_queue,
+                        queue_inflated,
+                    );
                 }
             }
         }
@@ -478,16 +527,14 @@ impl BulkStreamController {
         // 4. 慢启动阶段收到大批量无排队 ACK 时即时拉升水位，避免高速链路受首轮采样窗口拖慢。
         if self.in_slow_start
             && acked_delta >= 24
-            && !queue_inflated
+            && !raw_queue
             && min_rtt > 0
             && self.srtt_us <= (min_rtt * 3 / 2) + 1_000
         {
             let grow = (acked_delta as usize).saturating_mul(2).min(160);
-            let bw = self.max_bw_segs_per_sec();
-            if bw > 0 {
-                let pipe_time_us = min_rtt.saturating_add(self.ack_gap_us);
-                let bdp = ((u128::from(bw) * u128::from(pipe_time_us)) / 1_000_000) as usize;
-                let cap = (bdp * 2)
+            if self.delivery_rate.segments_per_sec > 0 {
+                let cap = self
+                    .growth_target(min_rtt, self.pipe_segments(min_rtt))
                     .clamp(XIAOMI_KCP_STREAM_HIGH_WATERMARK, MAX_BULK_STREAM_WATERMARK);
                 if self.watermark < cap {
                     self.watermark = (self.watermark + grow).min(cap);
@@ -514,8 +561,43 @@ mod tests {
         configure_kcp, XiaomiKcpConfig, XIAOMI_KCP_CONV, XIAOMI_STOCK_KCP_UPDATE_INTERVAL_MS,
     };
     use kcp::Kcp;
+    use std::collections::VecDeque;
     use std::io::{self, Write};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn shrink_counts_exclude_cooldown_floor_and_external_caps() {
+        let mut ctrl = BulkStreamController::new(0, 100);
+        ctrl.watermark = 400;
+        ctrl.on_poll(1_000, 99, 100, 4096);
+        ctrl.on_poll(2_000, 98, 110, 4096);
+        ctrl.on_poll(3_000, 97, 120, 4096);
+        assert_eq!(ctrl.watermark, 240);
+        let stats = ctrl.stats(120, 100);
+        assert_eq!(stats.burst_loss_shrinks, 1);
+        assert_eq!(stats.effective_watermark, 52);
+        assert_eq!(stats.window_shrinks(), 1);
+        ctrl.on_poll(20_000, 40, 124, 4096);
+        assert_eq!(ctrl.stats(124, 4096).loss_shrinks, 1);
+        ctrl.watermark = XIAOMI_KCP_STREAM_HIGH_WATERMARK;
+        ctrl.on_poll(40_000, 39, 124, 4096);
+        ctrl.on_poll(41_000, 38, 134, 4096);
+        assert_eq!(ctrl.stats(134, 4096).window_shrinks(), 2);
+    }
+
+    #[test]
+    fn inflated_queue_shrinks_without_counting_a_loss() {
+        let mut ctrl = BulkStreamController::new(0, 100);
+        ctrl.watermark = 512;
+        ctrl.record_ack_rtt_sample(1_000);
+        ctrl.on_poll(1_000, 99, 100, 4096);
+        ctrl.record_ack_rtt_sample(20_000);
+        ctrl.on_poll(6_000, 49, 100, 4096);
+        let stats = ctrl.stats(100, 4096);
+        assert!(stats.watermark < 512);
+        assert_eq!(stats.queue_shrinks, 1);
+        assert_eq!(stats.window_shrinks(), 1);
+    }
 
     #[derive(Clone, Default)]
     struct CaptureOutput(Arc<Mutex<Vec<Vec<u8>>>>);
@@ -590,6 +672,7 @@ mod tests {
                 in_flight_s2r.push_back((now_ms + 1, pkt));
             }
             ctrl.on_poll(now_us, sender.wait_snd(), s2r_emitted_push, sender.rmt_wnd());
+            sender.set_rx_minrto(ctrl.min_rto_ms(now_us, sender.wait_snd()));
 
             while next_chunk_idx < CHUNK_COUNT
                 && ctrl.can_send(now_us, sender.wait_snd(), sender.rmt_wnd())
@@ -729,6 +812,7 @@ mod tests {
                 tx_air_queue.push_back(pkt);
             }
             ctrl.on_poll(now_us, sender.wait_snd(), s2r_emitted_push, sender.rmt_wnd());
+            sender.set_rx_minrto(ctrl.min_rto_ms(now_us, sender.wait_snd()));
             peak_watermark = peak_watermark.max(ctrl.watermark);
 
             while next_chunk_idx < CHUNK_COUNT
@@ -818,13 +902,14 @@ mod tests {
         end_watermark: usize,
         ack_gap_us: u64,
         received_chunks: usize,
+        retransmitted_segments: u64,
     }
 
     fn run_batched_wifi_simulation(
         chunk_count: usize,
         initial_pkts_per_250us: usize,
         drop_at_tick: Option<(u32, usize)>,
-        ack_flush_ticks: u32,
+        flush_acks: impl Fn(u32) -> bool,
         drop_every_nth_push: Option<u64>,
     ) -> SimulatedLinkResult {
         const MAX_RECEIVER_QUEUE_DATAGRAMS: usize = 85;
@@ -889,6 +974,7 @@ mod tests {
                 tx_air_queue.push_back(pkt);
             }
             ctrl.on_poll(now_us, sender.wait_snd(), s2r_emitted_push, sender.rmt_wnd());
+            sender.set_rx_minrto(ctrl.min_rto_ms(now_us, sender.wait_snd()));
             peak_watermark = peak_watermark.max(ctrl.watermark);
 
             while next_chunk_idx < chunk_count
@@ -933,7 +1019,7 @@ mod tests {
                 }
             }
 
-            // 接收线程持续每 0.5 ms 读取套接字（不阻塞 sk_rcvbuf），但按 `ack_flush_ticks` 批量回发 ACK。
+            // 每 0.5 毫秒读取套接字，ACK 的批处理与停顿由场景独立控制。
             if tick % 2 == 0 {
                 while let Some(pkt) = rx_socket_queue.pop_front() {
                     receiver.input(&pkt).unwrap();
@@ -944,7 +1030,7 @@ mod tests {
                     received_chunks += 1;
                 }
             }
-            if tick % ack_flush_ticks == 0 {
+            if flush_acks(tick) {
                 receiver.update(now_ms).unwrap();
                 receiver.flush().unwrap();
                 for pkt in r2s_buf.lock().unwrap().drain(..) {
@@ -965,14 +1051,30 @@ mod tests {
             end_watermark: ctrl.watermark,
             ack_gap_us: ctrl.ack_gap_us,
             received_chunks,
+            retransmitted_segments: ctrl.retransmitted_segments(s2r_emitted_push),
         }
+    }
+
+    #[test]
+    fn delayed_ack_batch_does_not_retransmit_an_intact_pipeline() {
+        // 链路进入稳态后暂停六轮确认。数据仍在接收，两个 ACK 批次相隔 70 毫秒。
+        let res = run_batched_wifi_simulation(
+            256,
+            11,
+            None,
+            |tick| tick % 40 == 0 && !(480..720).contains(&tick),
+            None,
+        );
+        assert_eq!(res.received_chunks, 256);
+        assert_eq!(res.overflow_drops, 0);
+        assert_eq!(res.retransmitted_segments, 0);
     }
 
     #[test]
     fn bulk_stream_sustains_high_throughput_under_batched_acks() {
         // 模拟 60 MB/s（11 包/250us ≈ 59 MB/s）、7.5 ms RTT、接收端每 10 ms（40 ticks）批量回发 ACK：
         // 旧版 `MAX_BULK_SEND_BUDGET = 84` 会在此场景把速度锁死在 ~6 MB/s；新版应突破 35 MB/s 且零溢出。
-        let res = run_batched_wifi_simulation(256, 11, None, 40, None);
+        let res = run_batched_wifi_simulation(256, 11, None, |tick| tick % 40 == 0, None);
         assert_eq!(res.received_chunks, 256);
         assert_eq!(res.overflow_drops, 0);
         assert!(
@@ -992,7 +1094,7 @@ mod tests {
     fn bulk_stream_resists_isolated_random_wireless_loss() {
         // 60 MB/s、7.5 ms RTT、10 ms 批量 ACK 叠加约 1% 随机丢包（每 100 个 PUSH 丢 1 个）：
         // 验证偶发空口丢包不会触发窗口持续腰斩至 24 段。
-        let res = run_batched_wifi_simulation(256, 11, None, 40, Some(100));
+        let res = run_batched_wifi_simulation(256, 11, None, |tick| tick % 40 == 0, Some(100));
         assert_eq!(res.received_chunks, 256);
         assert_eq!(res.overflow_drops, 0);
         assert!(
@@ -1007,7 +1109,7 @@ mod tests {
     fn bulk_stream_backs_off_on_sudden_bottleneck_drop() {
         // 先以 60 MB/s（11 包/250us）拉升窗口，在 150 ms（tick 600）骤降至 ~10 MB/s（2 包/250us）：
         // 验证控制器在真实瓶颈下降引发排队/拥塞时主动回退水位并完整交付全部数据块。
-        let res = run_batched_wifi_simulation(200, 11, Some((600, 2)), 8, None);
+        let res = run_batched_wifi_simulation(200, 11, Some((600, 2)), |tick| tick % 8 == 0, None);
         assert_eq!(res.received_chunks, 200);
         assert!(
             res.peak_watermark >= 200,

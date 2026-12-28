@@ -14,9 +14,9 @@ use crate::application_api::{
     events::Domain, ClipboardItemView, HistoryFilter, HistoryQuery, SystemApi,
 };
 use crate::gpui_app::components::{
-    render_clipboard_row, reset_scroll, ui_button, ui_clear_history_button, ui_icon_button,
-    ui_segmented_control, ButtonSize, ButtonVariant, ClipboardRowScope, SegmentedOption,
-    SegmentedSize,
+    render_clipboard_row, reset_scroll, ui_button, ui_clear_history_button_with_scope,
+    ui_icon_button, ui_segmented_control, ButtonSize, ButtonVariant, ClipboardRowScope,
+    IconButtonExt, SegmentedOption, SegmentedSize,
 };
 use crate::gpui_app::components::{scroll_view, virtual_scroll_list_parts};
 use crate::gpui_app::store::Confirmable;
@@ -28,6 +28,7 @@ use crate::gpui_app::text_input::{TextInput, TextInputEvent};
 use crate::gpui_app::views::page::{impl_page_services, PageEvent, WorkspacePage};
 use crate::gpui_app::views::page_layout::PageLayout;
 use crate::gpui_app::workspace::SidebarNavItem;
+use crate::i18n::{current_locale, tr, Locale};
 use gpui::{App, Entity, Focusable, Render, Window};
 
 mod actions;
@@ -46,7 +47,10 @@ pub(crate) struct ClipboardView {
 impl_page_services!(ClipboardView);
 impl ClipboardView {
     pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
-        let search_input = cx.new(|cx| TextInput::new(cx, "搜索剪贴板…", false).with_tab_index(10));
+        let search_input = cx.new(|cx| {
+            TextInput::new_localized(cx, || tr("搜索剪贴板…", "Search clipboard…"), false)
+                .with_tab_index(10)
+        });
         let item_detail_text_input = cx.new(|cx| {
             TextInput::new(cx, "", false)
                 .with_multiline(true)
@@ -55,6 +59,7 @@ impl ClipboardView {
         cx.subscribe(&search_input, |this, _, event: &TextInputEvent, cx| {
             let (TextInputEvent::Changed(text) | TextInputEvent::Submitted(text)) = event;
             this.search_query = text.clone();
+            this.confirm.clear();
             this.update_query(cx);
             reset_scroll("clipboard-virtual-list");
             cx.notify();
@@ -140,6 +145,7 @@ impl ClipboardView {
 impl WorkspacePage for ClipboardView {
     fn on_activate(&mut self, cx: &mut Context<Self>) {
         self.filter = HistoryFilter::All;
+        self.confirm.clear();
         self.update_query(cx);
         reset_scroll("clipboard-virtual-list");
         cx.notify();
@@ -155,6 +161,7 @@ impl WorkspacePage for ClipboardView {
         if !self.search_query.is_empty() || self.search_open {
             self.search_query.clear();
             self.search_open = false;
+            self.confirm.clear();
             self.search_input.update(cx, |input, cx| input.clear(cx));
             cx.notify();
             return true;
@@ -169,7 +176,7 @@ impl WorkspacePage for ClipboardView {
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh_now(Domain::Clipboard, cx);
-        self.show_toast("正在刷新状态", cx);
+        self.show_toast(tr("正在刷新状态", "Refreshing…"), cx);
     }
 }
 impl Render for ClipboardView {
@@ -198,7 +205,17 @@ impl ClipboardView {
     ) -> impl IntoElement {
         let snapshot = self.snapshot(cx);
         let filtered_len = snapshot.history.len();
-        let has_history = !snapshot.history.is_empty();
+        let loaded_clearable = snapshot.history.iter().filter(|i| !i.is_favorite).count();
+        let clearable_count = if snapshot.history_more {
+            snapshot.history_clearable_count.max(loaded_clearable)
+        } else {
+            loaded_clearable
+        };
+        let has_favorites =
+            snapshot.history_has_favorites || snapshot.history.iter().any(|i| i.is_favorite);
+        let show_clear = self.filter == HistoryFilter::All
+            && self.search_query.trim().is_empty()
+            && clearable_count > 0;
         let sort_asc = self.clipboard_sort_asc;
         let clear_confirming = self.confirm.as_deref() == Some("clear_clipboard");
         let layout = PageLayout::for_records(window_width);
@@ -214,6 +231,7 @@ impl ClipboardView {
                     selected: self.filter == filter,
                     on_click: Box::new(cx.listener(move |this, _, _, cx| {
                         this.filter = filter;
+                        this.confirm.clear();
                         this.update_query(cx);
                         reset_scroll("clipboard-virtual-list");
                         cx.notify();
@@ -231,6 +249,11 @@ impl ClipboardView {
                     .child(
                         PageLayout::actions()
                             .child({
+                                let sort_hint = if sort_asc {
+                                    tr("切换为最新记录优先", "Sort newest first")
+                                } else {
+                                    tr("切换为最早记录优先", "Sort oldest first")
+                                };
                                 let sort = ui_icon_button(
                                     "clipboard-sort-header",
                                     "icons/sort.svg",
@@ -241,6 +264,7 @@ impl ClipboardView {
                                     },
                                     palette,
                                 )
+                                .with_hint(sort_hint, palette)
                                 .debug_selector(|| "clipboard-sort".into())
                                 .when(sort_asc, |b| b.bg(palette.accent_bg))
                                 .on_click(cx.listener(
@@ -250,32 +274,40 @@ impl ClipboardView {
                                         reset_scroll("clipboard-virtual-list");
                                         this.show_toast(
                                             if this.clipboard_sort_asc {
-                                                "已切换为最早记录优先"
+                                                tr("已切换为最早记录优先", "Sorted oldest first")
                                             } else {
-                                                "已切换为最新记录优先"
+                                                tr("已切换为最新记录优先", "Sorted newest first")
                                             },
                                             cx,
                                         );
                                         cx.notify();
                                     },
                                 ));
-                                if has_history {
+                                if show_clear {
                                     sort
                                 } else {
                                     PageLayout::trailing_icon(sort)
                                 }
                             })
-                            .when(has_history, |row| {
+                            .when(show_clear, |row| {
+                                let confirm_label = clipboard_clear_confirm_label(
+                                    clearable_count,
+                                    has_favorites,
+                                );
                                 row.child(
-                                    ui_clear_history_button(
+                                    ui_clear_history_button_with_scope(
                                         "bottom-clear-rose-btn",
-                                        "清空剪贴板历史",
+                                        tr("清空剪贴板历史", "Clear clipboard history"),
+                                        confirm_label,
                                         clear_confirming,
                                         palette,
                                     )
                                     .when(!clear_confirming, |button| {
                                         PageLayout::trailing_icon(button)
                                             .debug_selector(|| "clipboard-clear".into())
+                                    })
+                                    .when(clear_confirming, |button| {
+                                        button.debug_selector(|| "clipboard-clear-confirm".into())
                                     })
                                     .on_click(cx.listener(
                                         |this, _, _, cx| {
@@ -297,9 +329,9 @@ impl ClipboardView {
                     .child(PageLayout::empty_state(
                         SidebarNavItem::Clipboard,
                         if !self.search_query.is_empty() {
-                            "没有匹配的剪贴板记录"
+                            tr("没有匹配的剪贴板记录", "No matching clipboard items")
                         } else {
-                            "暂无剪贴板记录"
+                            tr("暂无剪贴板记录", "No clipboard history")
                         },
                         "",
                         palette,
@@ -410,7 +442,11 @@ impl ClipboardView {
                                 .child(
                                     ui_button(
                                         "detail-fav-btn",
-                                        if is_fav { "已收藏" } else { "收藏" },
+                                        if is_fav {
+                                            tr("已收藏", "Favorited")
+                                        } else {
+                                            tr("收藏", "Favorite")
+                                        },
                                         if is_fav {
                                             ButtonVariant::AccentTint
                                         } else {
@@ -429,7 +465,7 @@ impl ClipboardView {
                                     row.child(
                                         ui_button(
                                             "detail-open-dir-btn",
-                                            "所在目录",
+                                            tr("所在目录", "Show in Folder"),
                                             ButtonVariant::Subtle,
                                             ButtonSize::Sm,
                                             palette,
@@ -440,7 +476,16 @@ impl ClipboardView {
                                                     SystemApi::open_local_path(&dir_path)
                                                 {
                                                     this.show_toast(
-                                                        format!("打开目录失败：{err}"),
+                                                        match current_locale() {
+                                                            Locale::ZhCn => {
+                                                                format!("打开目录失败：{err}")
+                                                            }
+                                                            Locale::EnUs => {
+                                                                format!(
+                                                                    "Failed to open folder: {err}"
+                                                                )
+                                                            }
+                                                        },
                                                         cx,
                                                     );
                                                 }
@@ -451,7 +496,7 @@ impl ClipboardView {
                                 .child(
                                     ui_button(
                                         "detail-copy-btn",
-                                        "复制",
+                                        tr("复制", "Copy"),
                                         ButtonVariant::Primary,
                                         ButtonSize::Sm,
                                         palette,
@@ -466,9 +511,9 @@ impl ClipboardView {
                                     ui_button(
                                         "detail-del-btn",
                                         if del_confirming {
-                                            "确认删除"
+                                            tr("确认删除", "Confirm Delete")
                                         } else {
-                                            "删除"
+                                            tr("删除", "Delete")
                                         },
                                         ButtonVariant::DangerTint,
                                         ButtonSize::Sm,
@@ -494,7 +539,10 @@ impl ClipboardView {
                             .bg(palette.warning_bg)
                             .text_size(px(FONT_BODY_SM))
                             .text_color(palette.warning)
-                            .child("本地缓存文件已被系统清理或移动，当前仅保留原始路径记录。"),
+                            .child(tr(
+                                "本地缓存文件已被系统清理或移动，当前仅保留原始路径记录。",
+                                "The cached local file was moved or removed; only the original path remains.",
+                            )),
                     )
                 })
                 .child(if item.is_image() && exists {
@@ -532,5 +580,31 @@ impl ClipboardView {
                         .into_any_element()
                 }),
         )
+    }
+}
+
+/// 按是否存在收藏项生成明确标注清空范围与条数的确认文案。
+fn clipboard_clear_confirm_label(clearable_count: usize, has_favorites: bool) -> String {
+    match (current_locale(), has_favorites) {
+        (Locale::ZhCn, true) => format!("确认清空 {clearable_count} 条非收藏"),
+        (Locale::EnUs, true) => format!("Clear {clearable_count} (Keep Favorites)"),
+        (Locale::ZhCn, false) => format!("确认清空全部 {clearable_count} 条"),
+        (Locale::EnUs, false) => format!("Clear All {clearable_count} Items"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clipboard_clear_confirm_label;
+
+    #[test]
+    fn clear_confirm_label_reports_scope_and_count() {
+        let with_fav = clipboard_clear_confirm_label(5, true);
+        assert!(with_fav.contains('5'));
+        assert!(with_fav.contains("非收藏") || with_fav.contains("Keep Favorites"));
+
+        let without_fav = clipboard_clear_confirm_label(3, false);
+        assert!(without_fav.contains('3'));
+        assert!(without_fav.contains("全部") || without_fav.contains("All"));
     }
 }

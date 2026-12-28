@@ -51,7 +51,7 @@ impl Runtime {
             (primary, ble)
         });
         if primary_ok || ble_dispatched {
-            *self.last_error.lock().unwrap() = None;
+            *self.last_error.lock() = None;
             self.changes.notify(crate::application_events::Domain::Device);
             return Ok(());
         }
@@ -72,6 +72,15 @@ impl Runtime {
         self: &Arc<Self>,
         path: &str,
         requested_mime: Option<&str>,
+    ) -> Result<(), i32> {
+        self.send_xiaomi_file_with_thumbnail(path, requested_mime, None)
+    }
+
+    pub(crate) fn send_xiaomi_file_with_thumbnail(
+        self: &Arc<Self>,
+        path: &str,
+        requested_mime: Option<&str>,
+        precomputed_thumbnail: Option<Vec<u8>>,
     ) -> Result<(), i32> {
         if !self.cross_device_flow_enabled()
             || !self.clipboard_sync_enabled()
@@ -123,11 +132,14 @@ impl Runtime {
         }
         let mime_type = mime_code.to_mime_str();
         let accepted = self.publish_clipboard_files(vec![ClipboardFilePublication {
-            path: canonical.clone(), file_name: file_name.to_string(), mime_type: mime_type.to_string(),
+            path: canonical.clone(),
+            file_name: file_name.to_string(),
+            mime_type: mime_type.to_string(),
+            precomputed_thumbnail,
         }], Some((file_name, mime_code)));
 
         if accepted {
-            *self.last_error.lock().unwrap() = None;
+            *self.last_error.lock() = None;
             self.changes.notify(crate::application_events::Domain::Device);
             return Ok(());
         }
@@ -207,11 +219,12 @@ impl Runtime {
                 path: canonical.clone(),
                 file_name: file_name.to_string(),
                 mime_type: mime_code.to_mime_str().to_string(),
+                precomputed_thumbnail: None,
             });
         }
 
         if self.publish_clipboard_files(items, None) {
-            *self.last_error.lock().unwrap() = None;
+            *self.last_error.lock() = None;
             self.changes.notify(crate::application_events::Domain::Device);
             return Ok(());
         }

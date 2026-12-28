@@ -27,6 +27,7 @@ use crate::{
         session_registry::{PluginRouteGuard, RoutePolicy, SessionHandle, SessionRegistration},
     },
     transport::p2p::P2pPolicy,
+    util::lock_policy::CriticalMutex,
 };
 use anyhow::{ensure, Result};
 use std::net::SocketAddr;
@@ -104,7 +105,7 @@ struct EngineInner {
     p2p: Arc<P2pPolicy>,
     ble: Arc<BleRoles>,
     ble_extensions: Arc<ble_extensions::BleExtensions>,
-    host_snapshot: Mutex<HostSnapshot>,
+    host_snapshot: CriticalMutex<HostSnapshot>,
     lifecycle: Mutex<Lifecycle>,
     stopped: Condvar,
     events: EventBus,
@@ -231,7 +232,7 @@ impl InterconnectEngine {
                 topics: Arc::new(crate::message_center::TopicRegistry::default()),
                 ble: Arc::new(BleRoles::default()),
                 ble_extensions: Arc::new(ble_extensions::BleExtensions::default()),
-                host_snapshot: Mutex::new(host_snapshot),
+                host_snapshot: CriticalMutex::new(host_snapshot, "宿主身份快照"),
                 lifecycle: Mutex::new(Lifecycle {
                     state: EngineState::Created,
                     generation: 0,
@@ -280,7 +281,7 @@ impl InterconnectEngine {
         spec: ServiceSpec,
         handler: Arc<dyn RpcChannelHandler>,
     ) -> SdkResult<()> {
-        let lifecycle = self.inner.lifecycle.lock().unwrap();
+        let lifecycle = self.inner.lock_lifecycle()?;
         sdk_require!(
             matches!(lifecycle.state, EngineState::Created | EngineState::Stopped),
             InvalidState,
@@ -295,7 +296,7 @@ impl InterconnectEngine {
         spec: ServiceSpec,
         handler: Arc<dyn StreamChannelHandler>,
     ) -> SdkResult<()> {
-        let lifecycle = self.inner.lifecycle.lock().unwrap();
+        let lifecycle = self.inner.lock_lifecycle()?;
         sdk_require!(
             matches!(lifecycle.state, EngineState::Created | EngineState::Stopped),
             InvalidState,
@@ -310,7 +311,7 @@ impl InterconnectEngine {
         key: crate::message_center::TopicKey,
         handler: Arc<dyn crate::message_center::TopicHandler>,
     ) -> SdkResult<()> {
-        let lifecycle = self.inner.lifecycle.lock().unwrap();
+        let lifecycle = self.inner.lock_lifecycle()?;
         sdk_require!(
             matches!(lifecycle.state, EngineState::Created | EngineState::Stopped),
             InvalidState,
@@ -354,7 +355,7 @@ impl InterconnectEngine {
     ) -> SdkResult<super::DeliveryReceipt> {
         sdk_require!(self.inner.topics.is_enabled(&key), ServiceUnavailable, "Topic 未注册或已禁用");
         let (sessions, sequence) = {
-            let lifecycle = self.inner.lifecycle.lock().unwrap();
+            let lifecycle = self.inner.lock_lifecycle()?;
             let run = lifecycle
                 .run
                 .as_ref()
@@ -372,8 +373,7 @@ impl InterconnectEngine {
         let local_id = self
             .inner
             .host_snapshot
-            .lock()
-            .unwrap()
+            .lock()?
             .local_device
             .local_ble_short_id
             .to_string();
@@ -409,12 +409,12 @@ impl InterconnectEngine {
         &self, generation: Option<u64>, key: crate::message_center::TopicKey,
         base_data: Vec<u8>, extend_data: Vec<u8>, audience: super::TopicAudience,
     ) -> SdkResult<Vec<(ShortDeviceId, super::DeliveryReceipt)>> {
-        let lifecycle = self.inner.lifecycle.lock().unwrap();
+        let lifecycle = self.inner.lock_lifecycle()?;
         let run = lifecycle.run.as_ref()
             .ok_or_else(|| SdkError::new(SdkErrorCode::InvalidState, "引擎未运行"))?;
         sdk_require!(!run.stop.is_stopped(), Disconnected, "Topic 所属代次已经撤销");
         sdk_require!(self.inner.topics.is_enabled(&key), ServiceUnavailable, "Topic 未注册或已禁用");
-        let host = self.inner.host_snapshot.lock().unwrap();
+        let host = self.inner.host_snapshot.lock()?;
         if let Some(generation) = generation {
             sdk_require!(lifecycle.generation == generation && run.identity_revision == host.identity_revision, Disconnected, "Topic 所属身份代次已经撤销");
             sdk_require!(run.authenticated.as_ref().is_some_and(|auth| auth.is_usable()), AuthenticationFailed, "本机认证身份未就绪");
@@ -460,8 +460,7 @@ impl InterconnectEngine {
         let local_id = self
             .inner
             .host_snapshot
-            .lock()
-            .unwrap()
+            .lock()?
             .local_device
             .local_ble_short_id
             .to_string();
@@ -515,7 +514,7 @@ impl InterconnectEngine {
     /// 若引擎已处于 `Running` 状态则幂等返回 `Ok(())`；若正处于 `Starting` 或 `Stopping` 则返回错误。
     /// 没有原生驱动时仍可运行纯网络能力。
     pub fn start(&self) -> SdkResult<()> {
-        let mut lifecycle = self.inner.lifecycle.lock().unwrap();
+        let mut lifecycle = self.inner.lock_lifecycle()?;
         if lifecycle.state == EngineState::Running {
             return Ok(());
         }
@@ -540,7 +539,7 @@ impl InterconnectEngine {
         let supplied = self.inner.host.snapshot();
         stop.check()?;
         let snapshot = {
-            let mut current = self.inner.host_snapshot.lock().unwrap();
+            let mut current = self.inner.host_snapshot.lock()?;
             if supplied.revision >= current.revision { *current = supplied; }
             current.clone()
         };
@@ -610,7 +609,7 @@ impl InterconnectEngine {
         let mut prepared_revision = snapshot.revision;
         loop {
             stop.check()?;
-            let latest = self.inner.host_snapshot.lock().unwrap().clone();
+            let latest = self.inner.host_snapshot.lock()?.clone();
             if latest.identity_revision != snapshot.identity_revision {
                 return Err(SdkError::new(SdkErrorCode::Cancelled, "启动期间身份已变更"));
             }
@@ -622,8 +621,8 @@ impl InterconnectEngine {
                 }
                 prepared_revision = latest.revision;
             }
-            let mut lifecycle = self.inner.lifecycle.lock().unwrap();
-            let host = self.inner.host_snapshot.lock().unwrap();
+            let mut lifecycle = self.inner.lock_lifecycle()?;
+            let host = self.inner.host_snapshot.lock()?;
             if lifecycle.state != EngineState::Starting || stop.is_stopped() {
                 return Err(SdkError::new(SdkErrorCode::Cancelled, "引擎启动已取消"));
             }
@@ -658,7 +657,11 @@ impl InterconnectEngine {
             if let Some(roles) = self.inner.ble.abort_start(generation) { crate::util::async_rt::block_on(roles.stop()); }
         });
         if let Some(run) = run { for worker in run.workers { let _ = worker.join(); } }
-        let mut lifecycle = self.inner.lifecycle.lock().unwrap_or_else(|error| error.into_inner());
+        let Ok(mut lifecycle) = self.inner.lifecycle.lock() else {
+            tracing::error!(generation, "引擎生命周期锁已毒化，无法归位启动失败状态");
+            self.inner.stopped.notify_all();
+            return;
+        };
         if lifecycle.generation != generation { return; }
         lifecycle.starting_stop = None;
         lifecycle.worker_ids.clear();
@@ -672,7 +675,7 @@ impl InterconnectEngine {
         self.inner
             .lifecycle
             .lock()
-            .unwrap()
+            .ok()?
             .run
             .as_ref()?
             .discovery
@@ -689,7 +692,7 @@ impl InterconnectEngine {
             self.inner
                 .lifecycle
                 .lock()
-                .unwrap()
+                .ok()?
                 .run
                 .as_ref()?
                 .sessions
@@ -714,7 +717,7 @@ impl InterconnectEngine {
             NotSupported,
             "原生引擎不允许外部替换认证会话"
         );
-        let mut lifecycle = self.inner.lifecycle.lock().unwrap();
+        let mut lifecycle = self.inner.lock_lifecycle()?;
         sdk_require!(lifecycle.state == EngineState::Running, InvalidState, "引擎未运行");
         let run = lifecycle.run.as_mut().expect("运行中存在代次");
         run.sessions.invalidate();
@@ -728,7 +731,7 @@ impl InterconnectEngine {
             self.inner
                 .lifecycle
                 .lock()
-                .unwrap()
+                .ok()?
                 .run
                 .as_ref()?
                 .stop
@@ -787,7 +790,7 @@ impl InterconnectEngine {
     /// 宿主可为已认证过的发现别名提供证书短 ID 约束；发现标识本身不构成该约束。
     pub fn connect_discovered_peer_with_pin(&self, advertised_id: &str, expected: Option<ShortDeviceId>) -> SdkResult<ConnectionTask> {
         let discovery = self.discovery().ok_or_else(|| SdkError::new(SdkErrorCode::InvalidState, "发现服务未运行"))?;
-        let account = self.inner.host_snapshot.lock().unwrap().account.clone().ok_or_else(|| SdkError::new(SdkErrorCode::InvalidState, "本机账号未就绪"))?;
+        let account = self.inner.host_snapshot.lock()?.account.clone().ok_or_else(|| SdkError::new(SdkErrorCode::InvalidState, "本机账号未就绪"))?;
         let interfaces = self.inner.host.local_interfaces();
         let endpoints = discovery
             .get_discovered()
@@ -812,13 +815,13 @@ impl InterconnectEngine {
         &self,
         peer: ShortDeviceId,
     ) -> Option<crate::driver_api::BleEndpoint> {
-        let lifecycle = self.inner.lifecycle.lock().unwrap();
+        let lifecycle = self.inner.lifecycle.lock().ok()?;
         let run = lifecycle.run.as_ref()?;
         let account_hash = self
             .inner
             .host_snapshot
             .lock()
-            .unwrap()
+            .ok()?
             .account
             .as_ref()?
             .account_hash;
@@ -840,7 +843,7 @@ impl InterconnectEngine {
         expected: Option<ShortDeviceId>,
     ) -> SdkResult<ConnectionTask> {
         let (generation, stop, sessions, authenticated, manager) = {
-            let lifecycle = self.inner.lifecycle.lock().unwrap();
+            let lifecycle = self.inner.lock_lifecycle()?;
             let run = lifecycle
                 .run
                 .as_ref()
@@ -906,12 +909,12 @@ impl InterconnectEngine {
         expected: Option<ShortDeviceId>,
     ) -> SdkResult<ConnectionTask> {
         let (generation, wlan, stop) = {
-            let lifecycle = self.inner.lifecycle.lock().unwrap();
+            let lifecycle = self.inner.lock_lifecycle()?;
             let run = lifecycle
                 .run
                 .as_ref()
                 .ok_or_else(|| SdkError::new(SdkErrorCode::InvalidState, "引擎未运行"))?;
-            sdk_require!(run.identity_revision == self.inner.host_snapshot.lock().unwrap().identity_revision,
+            sdk_require!(run.identity_revision == self.inner.host_snapshot.lock()?.identity_revision,
                 Disconnected, "WLAN 主动认证所属代次已撤销");
             let wlan = run
                 .wlan
@@ -1079,7 +1082,10 @@ impl InterconnectEngine {
     /// 若在 `Created` 状态调用则直接迁移为 `Stopped`；启动期间请求停止，由启动线程负责回收准备资源。
     pub fn request_stop(&self) {
         let (run, generation, roles) = {
-            let mut lifecycle = self.inner.lifecycle.lock().unwrap();
+            let Ok(mut lifecycle) = self.inner.lifecycle.lock() else {
+                tracing::error!("引擎生命周期锁已毒化，无法执行停止状态迁移");
+                return;
+            };
             if lifecycle.state == EngineState::Created {
                 lifecycle.state = EngineState::Stopped;
                 self.publish_state(EngineState::Stopped, lifecycle.generation);
@@ -1118,7 +1124,11 @@ impl InterconnectEngine {
                     tracing::warn!("SDK 通道工作线程异常退出");
                 }
             }
-            let mut lifecycle = inner.lifecycle.lock().unwrap();
+            let Ok(mut lifecycle) = inner.lifecycle.lock() else {
+                tracing::error!(generation, "引擎生命周期锁已毒化，无法标记停止完成");
+                inner.stopped.notify_all();
+                return;
+            };
             if lifecycle.generation == generation && lifecycle.state == EngineState::Stopping {
                 lifecycle.state = EngineState::Stopped;
                 lifecycle.worker_ids.clear();
@@ -1142,7 +1152,7 @@ impl InterconnectEngine {
         crate::util::async_rt::run_blocking(|| {
             self.request_stop();
             let deadline = Instant::now() + self.inner.config.shutdown_timeout;
-            let mut lifecycle = self.inner.lifecycle.lock().unwrap();
+            let mut lifecycle = self.inner.lock_lifecycle()?;
             sdk_require!(
                 !lifecycle.worker_ids.contains(&std::thread::current().id()),
                 InvalidState,
@@ -1156,7 +1166,7 @@ impl InterconnectEngine {
                     .inner
                     .stopped
                     .wait_timeout(lifecycle, remaining)
-                    .unwrap();
+                    .map_err(|_| SdkError::new(SdkErrorCode::Internal, "引擎生命周期条件变量等待期间锁已毒化"))?;
                 lifecycle = next;
                 if timed.timed_out() && lifecycle.state == EngineState::Stopping {
                     return Err(SdkError::new(SdkErrorCode::Timeout, "引擎关闭超时，资源仍在释放"));
@@ -1174,7 +1184,7 @@ impl InterconnectEngine {
     pub fn notify_host_changed(&self) -> SdkResult<()> {
         let next = self.inner.host.snapshot();
         let transition = {
-            let mut current = self.inner.host_snapshot.lock().unwrap();
+            let mut current = self.inner.host_snapshot.lock()?;
             let device = &current.local_device;
             let identity_fields_changed = current.account != next.account
                 || device.device_id != next.local_device.device_id
@@ -1221,7 +1231,7 @@ impl InterconnectEngine {
 
     fn refresh_authenticated_generation(&self, snapshot: &HostSnapshot) -> SdkResult<()> {
         let refresh = {
-            let lifecycle = self.inner.lifecycle.lock().unwrap();
+            let lifecycle = self.inner.lock_lifecycle()?;
             lifecycle.run.as_ref().map(|run| (run.authenticated.clone(), run.wlan.clone(), run.stop.clone()))
         };
         if let Some((authenticated, wlan, stop)) = refresh {
@@ -1237,12 +1247,31 @@ impl InterconnectEngine {
 
     /// 采集当前引擎状态、运行代次、发现对端、已认证会话及驱动状态的一致快照。
     pub fn snapshot(&self) -> EngineSnapshot {
-        let lifecycle = self.inner.lifecycle.lock().unwrap();
-        let host = self.inner.host_snapshot.lock().unwrap();
         let enabled_services = self.inner.registry.specifications();
         let capability_mask = enabled_services
             .iter()
             .fold(0, |mask, spec| mask | spec.capability_mask);
+        let (Ok(lifecycle), Ok(host)) = (self.inner.lifecycle.lock(), self.inner.host_snapshot.lock()) else {
+            tracing::error!("引擎生命周期或宿主快照锁已毒化，返回降级停止快照");
+            return EngineSnapshot {
+                state: EngineState::Stopped,
+                generation: 0,
+                host_revision: 0,
+                identity_revision: 0,
+                local_identity_ready: false,
+                peers: Vec::new(),
+                authenticated_peers: Vec::new(),
+                message_center_peers: Vec::new(),
+                peer_metadata: Vec::new(),
+                wlan_endpoint: None,
+                wlan_connect_ready: false,
+                wlan_listener_error: Some("引擎内部状态锁已毒化".into()),
+                ble: self.inner.ble.snapshot().0,
+                enabled_services,
+                capability_mask,
+                route_mailboxes: Vec::new(),
+            };
+        };
         EngineSnapshot {
             state: lifecycle.state,
             generation: lifecycle.generation,
@@ -1283,6 +1312,12 @@ impl InterconnectEngine {
 }
 
 impl EngineInner {
+    pub(super) fn lock_lifecycle(&self) -> Result<std::sync::MutexGuard<'_, Lifecycle>> {
+        self.lifecycle
+            .lock()
+            .map_err(|_| anyhow::anyhow!("状态锁已毒化，拒绝操作：引擎生命周期"))
+    }
+
     /// 原生 BLE 即使未启用 WLAN，也不得向宿主暴露可写认证表。
     fn owns_native_authentication(&self) -> bool {
         self.config.network.manage_wlan || self.drivers.ble.is_some() || self.ble_extensions.driver_factory().is_some()
@@ -1313,7 +1348,7 @@ impl EngineInner {
         name: &str,
         task: impl FnOnce() + Send + 'static,
     ) -> Result<()> {
-        let mut lifecycle = self.lifecycle.lock().unwrap();
+        let mut lifecycle = self.lock_lifecycle()?;
         ensure!(
             lifecycle.generation == generation && lifecycle.state == EngineState::Running,
             SdkError::new(SdkErrorCode::Disconnected, "引擎运行代次已经结束")

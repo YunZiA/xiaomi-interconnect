@@ -12,6 +12,8 @@ pub(super) struct WindowsMfAudioDecoder {
 }
 
 #[cfg(target_os = "windows")]
+// SAFETY: `WindowsMfAudioDecoder` 在多线程 COM 套间（MTA）中创建并独占 `IMFTransform` 实例，
+// 所有配置与解码均经由 `&mut self` 串行调用，跨线程转移所有权安全。
 unsafe impl Send for WindowsMfAudioDecoder {}
 
 #[cfg(target_os = "windows")]
@@ -23,6 +25,8 @@ impl WindowsMfAudioDecoder {
         };
         use windows::core::GUID;
 
+        // SAFETY: 初始化多线程 COM 套间与 Media Foundation 运行时，并按标准 AAC MFT CLSID 创建
+        // 进程内 `IMFTransform` COM 实例；失败时直接返回 `None`。
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             if MFStartup(MF_VERSION, 0).is_err() {
@@ -54,6 +58,8 @@ impl WindowsMfAudioDecoder {
             MFT_MESSAGE_NOTIFY_START_OF_STREAM,
         };
 
+        // SAFETY: `self.mft` 为构造期已校验的有效 `IMFTransform` COM 对象，所有媒体类型属性与
+        // `user_data` 字节切片均满足 Media Foundation ABI 与长度边界约束。
         unsafe {
             let _ = self.mft.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
             let Ok(in_type) = MFCreateMediaType() else {
@@ -147,6 +153,8 @@ impl WindowsMfAudioDecoder {
                 continue;
             }
             rate = Some(info.sample_rate);
+            // SAFETY: `self.mft` 有效且由 `self` 独占；输入/输出 `IMFMediaBuffer` 仅在 `Lock` 成功后
+            // 按返回指针与有效字节长度读写并配对 `Unlock`，`ManuallyDrop` 持有的 COM 输出样本在同轮即回收。
             unsafe {
                 let Ok(in_buf) = MFCreateMemoryBuffer(adts_frame.len() as u32) else {
                     continue;

@@ -1,4 +1,6 @@
 //! 桌面应用的进程内接口。业务调用由客户端分发，视图不持有运行时或协议对象。
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
 
 mod account;
 mod client;
@@ -14,7 +16,13 @@ pub(crate) use crate::host::logging::{
 };
 mod error;
 pub(crate) use crate::application_events as events;
-pub(crate) use crate::host::device_profile::{DeviceJoinCode, DeviceMode, DeviceProfileState, LanReceiverState, MacBookCredentials, TransferPreferences};
+pub(crate) use crate::host::device_profile::{
+    DeviceJoinCode, DeviceMode, DeviceProfileState, LanReceiverState, MacBookCredentials, MiShareSendMode, NetworkAdvancedSettings,
+    SelfTestStepStatus, TransferPreferences, WifiDirectMode, WifiSelfTestGrade, WifiSelfTestPhase,
+    WifiSelfTestReport,
+};
+#[cfg(test)]
+pub(crate) use crate::host::device_profile::WifiSelfTestStep;
 mod hotspot;
 pub(crate) mod map_tiles;
 mod mirror;
@@ -70,22 +78,30 @@ pub(crate) use self::account::{QrLoginTestDriver, QrTestWaitDecision};
 #[allow(unused_imports)]
 pub(crate) use self::account::QrTestCredential;
 pub(crate) use self::client::{AppClient, SystemApi, TransferApi};
+pub(crate) use self::transfer::AcceptedTransfers;
+pub(crate) use self::updater::UpdaterApplyOutcome;
 pub(crate) use crate::host::updater::{
-    AvailableUpdate, InstallCapability, NoteCategoryGroup, UpdateAvailabilityKind, UpdateChannel,
+    AvailableUpdate, InstallCapability, UpdateAvailabilityKind, UpdateChannel,
     UpdaterPhase, UpdaterView, VersionNoteBlock, PROJECT_AUTHOR_NAME, PROJECT_AUTHOR_URL,
     PROJECT_CONTRIBUTORS_URL, PROJECT_LICENSE_NAME, PROJECT_LICENSE_URL, PROJECT_RELEASES_URL,
     PROJECT_REPO_DISPLAY, PROJECT_REPO_URL,
 };
+#[cfg(test)]
+pub(crate) use crate::host::updater::NoteCategoryGroup;
 pub(crate) use crate::services::deviceprofile::cloud::CloudPeerOptions;
-pub(crate) use self::cloud::{CloudSession, FindCommand};
+#[cfg(test)]
+pub(crate) use crate::services::deviceprofile::cloud::CloudPeerOption;
+pub(crate) use self::cloud::{CloudAuthorization, CloudSession, FindCommand};
 pub(crate) use self::error::{AppError, AppResult};
 #[allow(unused_imports)]
 pub(crate) use self::error::LoginError;
 pub use self::models::*;
-pub(crate) use self::settings::RETENTION_OPTIONS;
+pub(crate) use self::settings::{retention_label, RETENTION_SECONDS};
+pub(crate) use crate::i18n::LanguagePreference;
 pub(crate) use self::state::{HistoryQuery, HistoryRead, HISTORY_PAGE_SIZE};
 #[cfg(test)]
 pub(crate) use crate::services::micloud::CloudTransferTaskView;
 pub(crate) use crate::services::micloud::{
-    CloudFindDeviceView, CloudMediaView, CloudNoteView, CloudSnapshot, CloudTodoView,
+    CloudContentScope, CloudFindDeviceView, CloudMediaView, CloudNoteView, CloudSnapshot,
+    CloudTodoView,
 };

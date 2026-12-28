@@ -50,6 +50,18 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// 连接准入在设备锁等待、原生连接及重试期间均可能被撤销。
 pub type ConnectionAdmission<'a> = &'a (dyn Fn() -> bool + Send + Sync);
 
+/// 原生建连仍在进行，本轮业务应让路，不得重新提交连接或将其当成对端拒绝。
+#[derive(Debug)]
+pub struct GattConnectPending;
+
+impl fmt::Display for GattConnectPending {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("BLE 物理连接仍在进行")
+    }
+}
+
+impl std::error::Error for GattConnectPending {}
+
 /// 已定位写特征与通知特征的物理链路，不代表业务认证已完成。
 pub trait GattLink: Send + Sync {
     /// 根据平台 ATT 能力及上层给出的帧封装开销计算有效载荷容量（字节）。

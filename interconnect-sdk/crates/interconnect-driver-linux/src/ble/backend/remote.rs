@@ -29,6 +29,8 @@ pub(in super::super) enum DeviceChange {
 }
 
 pub(in super::super) trait DiscoveryBackend: Send + Sync {
+    /// 目标正在建连为 true，确认控制器已无待建 LE 连接为 false，无法确认时为 None。
+    fn le_initiating(&self, address: BleAddress) -> Option<bool>;
     fn set_discovery_filter(&self, duplicate_data: bool) -> BoxFuture<'_, Result<()>>;
     fn discover_devices(&self) -> BoxFuture<'_, Result<EventStream<'_, DiscoveryEvent>>>;
     fn device_addresses(&self) -> BoxFuture<'_, Result<Vec<BleAddress>>>;

@@ -1,14 +1,20 @@
 //! 身份引导与账号切换共享的落盘门禁。云请求不持锁，提交阶段与换代串行。
 
-use std::sync::{Arc, Mutex};
+use crate::util::lock_policy::CriticalMutex;
+use std::sync::Arc;
 
-#[derive(Default)]
-pub struct BootstrapEpoch(Mutex<u64>);
+pub struct BootstrapEpoch(CriticalMutex<u64>);
+
+impl Default for BootstrapEpoch {
+    fn default() -> Self {
+        Self(CriticalMutex::new(0, "身份引导落盘门禁"))
+    }
+}
 
 impl BootstrapEpoch {
     /// 绑定当前授权代次，不撤销同时运行的其他类型身份引导。
     pub fn current_ticket(self: &Arc<Self>) -> BootstrapTicket {
-        let generation = *self.0.lock().unwrap_or_else(|err| err.into_inner());
+        let generation = self.0.lock().map(|g| *g).unwrap_or(u64::MAX);
         BootstrapTicket { epoch: self.clone(), generation }
     }
 
@@ -18,13 +24,16 @@ impl BootstrapEpoch {
     }
 
     pub fn invalidate(&self) -> u64 {
-        let mut current = self.0.lock().unwrap_or_else(|err| err.into_inner());
-        *current += 1;
-        *current
+        let mut next = 0;
+        self.0.teardown(|current| {
+            *current = current.saturating_add(1);
+            next = *current;
+        });
+        next
     }
 
     pub fn is_current(&self, generation: u64) -> bool {
-        *self.0.lock().unwrap_or_else(|err| err.into_inner()) == generation
+        self.0.lock().is_ok_and(|current| *current == generation)
     }
 }
 
@@ -40,7 +49,7 @@ impl BootstrapTicket {
 
     /// 只允许当前引导代次执行同步持久化操作；回调中不得等待异步任务。
     pub fn persist<T>(&self, action: impl FnOnce() -> anyhow::Result<T>) -> anyhow::Result<T> {
-        let current = self.epoch.0.lock().unwrap_or_else(|err| err.into_inner());
+        let current = self.epoch.0.lock()?;
         anyhow::ensure!(*current == self.generation, "身份引导代次已失效");
         action()
     }

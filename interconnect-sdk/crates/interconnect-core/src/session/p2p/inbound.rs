@@ -1,7 +1,10 @@
 //! 被动升级的 Wi-Fi Direct 控制连接。入组守卫覆盖所有逻辑路由，路由撤销先于网络恢复。
 
 use super::routes::Routes;
-use crate::transport::p2p::{self, P2pPolicy};
+use crate::driver_api::wifi_p2p::P2pAction;
+use crate::transport::p2p::{
+    self, NetworkProtectionGuard, P2pPolicy, ProtectionVerdict, SharedPeerLinkGuard,
+};
 use crate::{
     auth::d2d_cipher::DirectionalD2dKeys,
     channel_rpc::{is_kcp_timeout, ChannelSocketConnection},
@@ -115,12 +118,19 @@ pub(crate) struct WlanP2pUpgradeRun {
 }
 
 /// 同步执行由已认证 WLAN 会话移交的 Wi-Fi Direct 升级，复用统一 P2P 协议状态机与入组守卫。
-pub(crate) fn run_wlan_upgrade(run: WlanP2pUpgradeRun) -> anyhow::Result<()> {
+pub(crate) fn run_wlan_upgrade(mut run: WlanP2pUpgradeRun) -> anyhow::Result<()> {
+    run.client.stop = run.client.policy.register_active_p2p_session(&run.client.stop);
     run.client.stop.check()?;
     let endpoint = server_endpoint(&run.config)?;
     anyhow::ensure!(
-        run.client.policy.p2p_upgrade_allowed_for_service(true, run.peer_on_lan),
-        "Wi-Fi Direct 升级不可用"
+        run.client
+            .policy
+            .p2p_upgrade_allowed_for_service(true, run.peer_on_lan)
+            && run
+                .client
+                .policy
+                .allow_client_join_for_service(&run.request.service_name, run.peer_on_lan),
+        "Wi-Fi Direct 客户端升级不可用"
     );
     Upgrade {
         client: run.client,
@@ -145,8 +155,12 @@ impl Upgrade {
         self.client.stop.check()?;
         let endpoint = server_endpoint(&self.config)?;
         anyhow::ensure!(
-            self.client.policy.p2p_upgrade_allowed(false),
-            "Wi-Fi Direct 升级不可用"
+            self.client.policy.p2p_upgrade_allowed(false)
+                && self
+                    .client
+                    .policy
+                    .allow_client_join_for_service(&self.request.service_name, false),
+            "Wi-Fi Direct 客户端升级不可用"
         );
         let id = self.id;
         std::thread::Builder::new()
@@ -164,10 +178,19 @@ impl Upgrade {
         anyhow::ensure!(self.local_device_type != 0, "直连缺少本机认证设备类型");
         let policy = &self.client.policy;
         let stop = &self.client.stop;
+        let action = policy
+            .preferred_client_join_action()
+            .unwrap_or(P2pAction::JoinLegacySwitchSta);
+        let mut protection = policy.begin_network_protection_for(action);
+        let mut user_switched_wifi = false;
         let handshake = policy.begin_p2p_handshake();
         let association = policy.join_for_service(
             &self.request.service_name, peer_on_lan, &self.config, stop, || Ok(()),
         )?;
+        let primary_lease = self
+            .peer
+            .as_ref()
+            .map(|peer| policy.acquire_peer_link_lease(peer.short_id, endpoint));
         let mut session = p2p::connect_control_session_from(
             Some(association.local_addr),
             endpoint,
@@ -192,6 +215,7 @@ impl Upgrade {
         // 部分已复用的控制连接不再回复物理同步，保留原有的有限等待。
         let deadline = Instant::now() + Duration::from_secs(4);
         while Instant::now() < deadline {
+            check_network_protection(policy, &mut protection, action, &mut user_switched_wifi)?;
             let Some(msg) = receive(&mut session, stop)? else {
                 continue;
             };
@@ -224,9 +248,25 @@ impl Upgrade {
             Some(&self.keys),
         )?)?;
         drop(handshake);
-        self.serve(&mut session, endpoint)
+        let result = self.serve_introduced_protected(
+            &mut session,
+            endpoint,
+            false,
+            action,
+            &mut protection,
+            &mut user_switched_wifi,
+            primary_lease,
+        );
+        if result.is_ok() {
+            check_network_protection(policy, &mut protection, action, &mut user_switched_wifi)?;
+            if !user_switched_wifi && action == P2pAction::JoinConcurrentGc {
+                policy.record_concurrent_session_verified(action);
+            }
+        }
+        result
     }
 
+    #[allow(dead_code)]
     pub(super) fn serve(
         &self,
         session: &mut XiaomiKcpSession,
@@ -238,11 +278,49 @@ impl Upgrade {
     /// 运行 P2P 控制连接上的逻辑路由与数据端口协商循环。
     /// `already_introduced` 为 `true` 时（例如本地 Autonomous GO 已完成 `ClientIntroduction` 握手），
     /// 立即尝试打开主路由数据端口，不额外等待 1500ms 宽限。
+    #[allow(dead_code)]
     pub(super) fn serve_introduced(
         &self,
         session: &mut XiaomiKcpSession,
         endpoint: SocketAddr,
         already_introduced: bool,
+    ) -> anyhow::Result<()> {
+        let action = if already_introduced {
+            P2pAction::HostAutonomousGo
+        } else {
+            self.client
+                .policy
+                .preferred_client_join_action()
+                .unwrap_or(P2pAction::JoinLegacySwitchSta)
+        };
+        let mut protection = self.client.policy.begin_network_protection_for(action);
+        let mut user_switched_wifi = false;
+        let primary_lease = self
+            .peer
+            .as_ref()
+            .map(|peer| self.client.policy.acquire_peer_link_lease(peer.short_id, endpoint));
+        self.serve_introduced_protected(
+            session,
+            endpoint,
+            already_introduced,
+            action,
+            &mut protection,
+            &mut user_switched_wifi,
+            primary_lease,
+        )
+    }
+
+    /// 在主网络保护守卫与同对端共享物理租约约束下运行 P2P 控制会话主循环。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn serve_introduced_protected(
+        &self,
+        session: &mut XiaomiKcpSession,
+        endpoint: SocketAddr,
+        already_introduced: bool,
+        action: P2pAction,
+        protection: &mut NetworkProtectionGuard,
+        user_switched_wifi: &mut bool,
+        mut primary_lease: Option<SharedPeerLinkGuard>,
     ) -> anyhow::Result<()> {
         const IDLE: Duration = Duration::from_secs(35);
         let started = Instant::now();
@@ -254,11 +332,32 @@ impl Upgrade {
             routes.open_primary(session)?;
         }
         let services = &self.client.services;
-        let shared = || services.shared_link_active(self.peer.as_ref(), endpoint);
+        let policy = &self.client.policy;
+        let has_shared = |own_held: bool| {
+            services.shared_link_active(self.peer.as_ref(), endpoint)
+                || policy.has_other_shared_peer_lease(
+                    self.peer.as_ref(),
+                    endpoint,
+                    usize::from(own_held),
+                )
+        };
         while Instant::now() < idle && started.elapsed() < Duration::from_secs(30 * 60) {
-            self.client.stop.check()?;
-            if !routes.has_primary() && !shared() {
-                break;
+            if let Err(err) = self.client.stop.check() {
+                self.client.stop.signal_stop();
+                return Err(err);
+            }
+            if let Err(err) =
+                check_network_protection(policy, protection, action, user_switched_wifi)
+            {
+                self.client.stop.signal_stop();
+                return Err(err);
+            }
+            if !routes.has_primary() {
+                // 主业务路由结束后先释放本会话自身的租约，再检查同对端是否仍有其他活跃业务共享物理链路。
+                drop(primary_lease.take());
+                if !has_shared(false) {
+                    break;
+                }
             }
             if routes.has_active_sockets() {
                 idle = Instant::now() + IDLE;
@@ -279,7 +378,8 @@ impl Upgrade {
                         break;
                     };
                     heartbeat
-                        && (services.renew_on_keepalive(&self.request.service_name) || shared())
+                        && (services.renew_on_keepalive(&self.request.service_name)
+                            || has_shared(primary_lease.is_some()))
                 }
                 TRANS_DATA_TYPE_LOGICAL_PROTOCOL => {
                     let Some(frame) = decode_miconnect_frame(packet.payload)
@@ -294,8 +394,11 @@ impl Upgrade {
                             continue;
                         }
                         handled = true;
-                        if !routes.has_primary() && !shared() {
-                            return Ok(());
+                        if !routes.has_primary() {
+                            drop(primary_lease.take());
+                            if !has_shared(false) {
+                                return Ok(());
+                            }
                         }
                         if !introduced && routes.has_primary() && logical.logi_conn_id == self.id {
                             routes.open_primary(session)?;
@@ -313,7 +416,50 @@ impl Upgrade {
                 idle = Instant::now() + IDLE;
             }
         }
+        drop(primary_lease);
         Ok(())
+    }
+}
+
+/// 轮询主网络保护守卫并执行自动止损或速率退让；尊重用户手动切换新 Wi-Fi 绝不抢回旧网。
+pub(super) fn check_network_protection(
+    policy: &P2pPolicy,
+    guard: &mut NetworkProtectionGuard,
+    action: P2pAction,
+    user_switched_wifi: &mut bool,
+) -> anyhow::Result<()> {
+    match policy.poll_network_protection(guard) {
+        ProtectionVerdict::Healthy => Ok(()),
+        ProtectionVerdict::ThrottleTransfer { factor_pct } => {
+            policy
+                .rate_coordinator()
+                .notify_primary_quality_degraded(factor_pct);
+            Ok(())
+        }
+        ProtectionVerdict::RespectUserWifiSwitch { .. } => {
+            if !*user_switched_wifi {
+                *user_switched_wifi = true;
+                tracing::info!("检测到用户手动切换主 Wi-Fi，尊重用户换网并不尝试恢复旧网");
+            }
+            Ok(())
+        }
+        ProtectionVerdict::AbortAndRecover {
+            anomaly,
+            mark_unstable,
+            attempt_restore_primary,
+        } => {
+            tracing::warn!(
+                ?action,
+                ?anomaly,
+                mark_unstable,
+                attempt_restore_primary,
+                "主网络保护守卫触发止损，立即中止当前 P2P 会话"
+            );
+            if mark_unstable {
+                policy.record_concurrent_session_unstable(action, anomaly);
+            }
+            anyhow::bail!("主网络保护触发止损 ({anomaly:?})，已中止 P2P 会话")
+        }
     }
 }
 

@@ -54,7 +54,7 @@ impl FileTransferEngine {
         ensure!(!self.is_cancelled(&transfer_id), "互传发送已取消");
         let (tx, rx) = mpsc::sync_channel(1);
         let lease = {
-            let mut pending = self.native_sends.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = self.native_sends.lock()?;
             pending.retain(|_, send| {
                 let valid = send.lease.is_open() && send.deadline > Instant::now() && !self.is_cancelled(&send.meta.transfer_id);
                 if !valid { send.lease.close(); }
@@ -75,7 +75,7 @@ impl FileTransferEngine {
                 Err(mpsc::RecvTimeoutError::Disconnected) => bail!("互传数据通道未能建立"),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
-            let mut pending = self.native_sends.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = self.native_sends.lock()?;
             if let Some(send) = pending.get(&peer).filter(|send| send.meta.transfer_id == transfer_id) {
                 let cancelled = self.is_cancelled(&transfer_id);
                 let lease_closed = !lease.is_open();
@@ -104,7 +104,7 @@ impl FileTransferEngine {
     pub(crate) fn serve_native_mishare(&self, ctx: StreamContext, mut stream: EncryptedChannelStream<'_>) -> Result<()> {
         ensure!(ctx.service_name == MISHARE_SERVICE_NAME, "主动互传数据通道服务不匹配");
         let send = {
-            let mut pending = self.native_sends.lock().unwrap_or_else(|e| e.into_inner());
+            let mut pending = self.native_sends.lock()?;
             ensure!(pending.get(&ctx.peer.short_id).is_some_and(|send| {
                 send.peer.cert_did == ctx.peer.cert_did && send.lease.matches_context(&ctx)
                     && send.deadline > Instant::now() && !self.is_cancelled(&send.meta.transfer_id)
@@ -290,7 +290,10 @@ impl FileTransferEngine {
         let expected_hash = meta.sha256_hash.as_str();
         // 大文件收尾阶段手机需要落盘、迁移媒体库并校验哈希，预留 60 秒终态确认窗口；
         // 传输期间实时消费对端发来的 FileSendCancel / FileSendError，并在发送 state=3 前校验实际传输字节的 SHA-256。
-        let stream_result = stream.send_from_reader_with_hooks(
+        if stream.rate_coordinator().is_none() {
+            stream.set_rate_coordinator(self.rate_coordinator());
+        }
+        let send = || stream.send_from_reader_with_hooks(
             &mut reader,
             expected,
             &permit,
@@ -337,6 +340,7 @@ impl FileTransferEngine {
                 Ok(())
             },
         );
+        let stream_result = crate::host::logging::with_transfer_link(transfer_id, send);
         if let Err(error) = stream_result {
             if !self.is_cancelled(transfer_id)
                 && stream.is_open()

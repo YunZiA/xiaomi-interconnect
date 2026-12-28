@@ -46,9 +46,9 @@ pub enum UpdateChannel {
 
 impl UpdateChannel {
     /// 返回界面展示名称。
-    pub const fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::Release => "正式版",
+            Self::Release => crate::i18n::tr("正式版", "Stable"),
             Self::Nightly => "Nightly",
         }
     }
@@ -60,7 +60,7 @@ impl UpdateChannel {
         matches!(self, Self::Release)
     }
 
-    /// 按当前运行二进制的 `CLIPBOARD_SYNC_BUILD_ID` 推断首次启动的默认通道。
+    /// 按当前运行二进制的 `INTERCONNECT_BUILD_ID` 推断首次启动的默认通道。
     pub fn default_for_build_id(app_version: &str, build_id: &str) -> Self {
         match version::BuildIdentity::parse(app_version, build_id).flavor {
             version::InstalledFlavor::Nightly { .. } => Self::Nightly,

@@ -8,13 +8,13 @@ use crate::continuity::identity::bootstrap::BootstrapStage;
 use crate::continuity::identity::bootstrap_epoch::BootstrapEpoch;
 use crate::continuity::sdk::{host_adapter::HostAdapter, identity_provider::IdentityProvider};
 use crate::runtime::sync_state::XIAOMI_ACCOUNT_SID;
+use crate::services::micloud::CloudContentAccess;
 use anyhow::Context;
-use crate::host::lock_policy::lock_required;
 use crate::host::device_profile::DeviceMode;
+use crate::host::lock_policy::CriticalMutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::sync::Mutex;
 
 /// 状态归属于单个 `Runtime` 实例，不依赖进程级全局查找。
 pub(super) struct AccountState {
@@ -23,15 +23,17 @@ pub(super) struct AccountState {
         Box<dyn crate::host::credential_vault::SecretStore + Send + Sync>,
     >,
     skip_identity_bootstrap: bool,
-    pub(super) same_account_hash: Mutex<Option<[u8; 2]>>,
-    pub(super) credential: Arc<Mutex<Option<ServiceToken>>>,
-    pub(super) credential_update: Mutex<()>,
+    pub(super) same_account_hash: CriticalMutex<Option<[u8; 2]>>,
+    pub(super) credential: Arc<CriticalMutex<Option<ServiceToken>>>,
+    pub(super) credential_update: CriticalMutex<()>,
     pub(super) bootstrap_epoch: Arc<BootstrapEpoch>,
     pub(super) session_generation: AtomicU64,
+    /// 同一账号代次共享云内容授权和普通写入限制，换号后旧请求只能影响旧实例。
+    cloud_content: CriticalMutex<(u64, Arc<CloudContentAccess>)>,
     /// 单调递增的云快照写入会话代次，按连接/客户端分配，防止 UI 重启后序号回绕被旧记录拒写。
     pub(super) next_cloud_writer_epoch: AtomicU64,
     /// 记录最近一次已落盘云快照的 `(user_id, account_generation, (writer_epoch, write_seq))`。
-    pub(super) committed_cloud_write: Mutex<Option<(String, u64, (u64, u64))>>,
+    pub(super) committed_cloud_write: CriticalMutex<Option<(String, u64, (u64, u64))>>,
 }
 
 impl AccountState {
@@ -42,7 +44,7 @@ impl AccountState {
     pub(super) fn new(
         config: &crate::host::config::AppConfig,
         db: Arc<crate::host::storage::Database>,
-        credential: Arc<Mutex<Option<ServiceToken>>>,
+        credential: Arc<CriticalMutex<Option<ServiceToken>>>,
         test_isolation: bool,
     ) -> Self {
         let vault = if test_isolation {
@@ -54,13 +56,14 @@ impl AccountState {
             db,
             vault,
             skip_identity_bootstrap: test_isolation,
-            same_account_hash: Default::default(),
+            same_account_hash: CriticalMutex::new(None, "账号发现状态"),
             credential,
-            credential_update: Default::default(),
+            credential_update: CriticalMutex::new((), "账号更新事务"),
             bootstrap_epoch: Default::default(),
             session_generation: Default::default(),
+            cloud_content: CriticalMutex::new(Default::default(), "云内容写入限制"),
             next_cloud_writer_epoch: AtomicU64::new(1),
-            committed_cloud_write: Mutex::new(None),
+            committed_cloud_write: CriticalMutex::new(None, "云快照提交序号"),
         }
     }
 
@@ -87,20 +90,40 @@ pub(super) fn credentials_match(left: &ServiceToken, right: &ServiceToken) -> bo
 impl Runtime {
     /// 账号级云服务共用凭据和缓存写入门禁，身份切换不重建小米账号。
     pub(crate) fn cloud_client_for_generation(
-        self: &Arc<Self>, uid: &str, generation: u64,
+        self: &Arc<Self>,
+        uid: &str,
+        generation: u64,
     ) -> Option<crate::services::micloud::MiCloudAccountClient> {
+        let mut content = self.account.cloud_content.lock().ok()?;
         let credential = self.current_credential()?;
-        if self.is_closed() || credential.user_id != uid || self.account_session_generation() != generation {
+        if self.is_closed()
+            || credential.user_id != uid
+            || self.account_session_generation() != generation
+        {
             return None;
         }
-        let pass_token = credential.pass_token.filter(|token| !token.trim().is_empty())?;
+        if content.0 != generation {
+            *content = (generation, Default::default());
+        }
+        let pass_token = credential
+            .pass_token
+            .filter(|token| !token.trim().is_empty())?;
         let owner = Arc::downgrade(self);
         let uid = uid.to_owned();
-        Some(crate::services::micloud::MiCloudAccountClient::new(
-            credential.user_id, pass_token, credential.c_user_id, self.config.data_dir.clone(),
-        ).with_cache_gate(Arc::new(move |write| {
-            owner.upgrade().is_some_and(|rt| rt.with_account_cache_write_for_generation(&uid, generation, write))
-        })))
+        let client = crate::services::micloud::MiCloudAccountClient::new(
+            credential.user_id,
+            pass_token,
+            credential.c_user_id,
+            self.config.data_dir.clone(),
+        );
+        Some(client.with_account_session(
+            content.1.clone(),
+            Arc::new(move |write| {
+                owner.upgrade().is_some_and(|rt| {
+                    rt.with_account_cache_write_for_generation(&uid, generation, write)
+                })
+            }),
+        ))
     }
 
     pub(crate) fn persist_refreshed_credential(
@@ -109,9 +132,9 @@ impl Runtime {
     ) -> anyhow::Result<()> {
         let app = self;
         validate_credential(&token)?;
-        drop(lock_required(&app.account.credential, "账号授权凭据")?);
+        drop(app.account.credential.lock()?);
         app.account.vault.save(&app.account.db, &token)?;
-        *lock_required(&app.account.credential, "账号授权凭据")? = Some(token);
+        *app.account.credential.lock()? = Some(token);
         Ok(())
     }
 
@@ -121,7 +144,7 @@ impl Runtime {
         persist: bool,
     ) -> anyhow::Result<()> {
         let app = self;
-        let _credential_update = lock_required(&app.account.credential_update, "账号更新事务")?;
+        let _credential_update = app.account.credential_update.lock()?;
         self.install_credential_locked(token, persist)
     }
 
@@ -131,7 +154,7 @@ impl Runtime {
         generation: u64,
         token: ServiceToken,
     ) -> anyhow::Result<()> {
-        let _update = lock_required(&self.account.credential_update, "账号更新事务")?;
+        let _update = self.account.credential_update.lock()?;
         if self.is_closed() || self.account_session_generation() != generation {
             return Err(super::CommandError::new("cancelled", "登录请求已失效").into());
         }
@@ -149,15 +172,15 @@ impl Runtime {
         }
         validate_credential(&token)?;
         // 在持久化前确认关键内存状态仍可访问，不使用中断事务留下的凭据。
-        drop(lock_required(&app.account.credential, "账号授权凭据")?);
-        drop(lock_required(&app.account.same_account_hash, "账号发现状态")?);
+        drop(app.account.credential.lock()?);
+        drop(app.account.same_account_hash.lock()?);
 
         if persist {
             app.account.vault.save(&app.account.db, &token)?;
         }
 
         // 重复加载当前凭据不能重启身份引导或替换仍然有效的认证会话。
-        let credential_changed = lock_required(&app.account.credential, "账号授权凭据")?
+        let credential_changed = app.account.credential.lock()?
             .as_ref()
             .is_none_or(|current| !credentials_match(current, &token));
         if !credential_changed {
@@ -165,7 +188,7 @@ impl Runtime {
         }
         app.account.bootstrap_epoch.invalidate();
 
-        let previous_user = lock_required(&app.account.credential, "账号授权凭据")?
+        let previous_user = app.account.credential.lock()?
             .as_ref()
             .map(|c| c.user_id.clone());
         let cache_owner = crate::continuity::discovery::endpoint_cache::account_cache_owner(
@@ -182,7 +205,7 @@ impl Runtime {
             crate::services::notify_trans::mipush_cloud::deactivate_account_session(&app.plugin_host.notify_trans.cloud);
             // 换号撤销旧会话，但保留服务启动意图；用户并发关闭服务仍可清除此标志。
             {
-                let _lifecycle = lock_required(&self.transport.lifecycle, "互联服务生命周期")?;
+                let _lifecycle = self.transport.lifecycle.lock()?;
                 self.stop_for_identity_change(true);
             }
             self.clear_account_session(uid);
@@ -196,13 +219,13 @@ impl Runtime {
 
         // 若切换为真正不同的账号凭据，旧账号名下的全部路由均随之失效；
         // 必须先停止服务再发布新凭据，防止旧的已认证路由被误判为新账号可用。
-        if lock_required(&app.account.credential, "账号授权凭据")?.is_some() {
+        if app.account.credential.lock()?.is_some() {
             self.stop_xiaomi_inbound_service();
         }
 
-        *lock_required(&app.account.same_account_hash, "账号发现状态")? = None;
+        *app.account.same_account_hash.lock()? = None;
         app.sdk_host.replace_account(Some(&token.user_id))?;
-        *lock_required(&app.account.credential, "账号授权凭据")? = Some(token.clone());
+        *app.account.credential.lock()? = Some(token.clone());
         app.engine.notify_host_changed()?;
         if let Err(error) = app.write_account_cache_owner(&token.user_id) {
             tracing::warn!(%error, "未能记录账号缓存所有者，下次登录将重新建立缓存");
@@ -256,7 +279,7 @@ impl Runtime {
             match self.existing_profile(DeviceMode::MacBook, &account.user_id) {
                 Ok(profile) => {
                     self.bind_profile(&profile)?;
-                    *lock_required(&self.account.same_account_hash, "账号发现状态")? = Some(account.account_hash);
+                    *self.account.same_account_hash.lock()? = Some(account.account_hash);
                     self.transport.client.mark_identity_ready();
                 }
                 Err(error) => {
@@ -324,7 +347,7 @@ impl Runtime {
         result: anyhow::Result<crate::continuity::identity::bootstrap::BootstrapResult>,
     ) {
         let app = self;
-        let _credential_update = match lock_required(&app.account.credential_update, "账号更新事务") {
+        let _credential_update = match app.account.credential_update.lock() {
             Ok(guard) => guard,
             Err(error) => { self.engine.request_stop(); self.set_last_error(error.to_string()); return; }
         };
@@ -367,7 +390,7 @@ impl Runtime {
                 if let Err(error) = app.engine.notify_host_changed() {
                     tracing::warn!(%error, "SDK 身份快照刷新失败");
                 }
-                if let Ok(mut hash) = lock_required(&app.account.same_account_hash, "账号发现状态") {
+                if let Ok(mut hash) = app.account.same_account_hash.lock() {
                     *hash = Some(result.account_hash);
                 } else {
                     self.engine.request_stop();
@@ -375,7 +398,7 @@ impl Runtime {
                 }
                 app.refresh_ble_device_advertisement();
                 app.transport.client.mark_identity_ready();
-                *app.last_error.lock().unwrap() = None;
+                *app.last_error.lock() = None;
                 // 运行时启动时异步小米身份引导尚未完成；一旦身份可用即在此直接拉起实时服务，
                 // 无需等待 UI 快照轮询或用户再次切换同步开关。
                 if let Err(error) = self.ensure_realtime_service() {
@@ -393,7 +416,7 @@ impl Runtime {
                 app.transport
                     .client
                     .mark_identity_failed(reason);
-                *app.last_error.lock().unwrap() = Some(reason.into());
+                *app.last_error.lock() = Some(reason.into());
             }
             Err(error) => {
                 // 传输层生成的错误刻意剔除了响应体、请求头、Cookie 与请求表单；
@@ -405,7 +428,7 @@ impl Runtime {
                 app.transport
                     .client
                     .mark_identity_failed(reason.clone());
-                *app.last_error.lock().unwrap() = Some(reason);
+                *app.last_error.lock() = Some(reason);
             }
         }
         self.changes.notify(crate::application_events::Domain::Settings);
@@ -414,7 +437,7 @@ impl Runtime {
 
     pub(crate) fn load_credential(self: &Arc<Self>) -> i32 {
         let app = self;
-        let _credential_update = match lock_required(&app.account.credential_update, "账号更新事务") {
+        let _credential_update = match app.account.credential_update.lock() {
             Ok(guard) => guard,
             Err(error) => { self.engine.request_stop(); self.set_last_error(error.to_string()); return -1; }
         };
@@ -464,7 +487,7 @@ impl Runtime {
         generation: u64,
         write: impl FnOnce(),
     ) -> bool {
-        let Ok(_update) = lock_required(&self.account.credential_update, "账号更新事务") else { return false; };
+        let Ok(_update) = self.account.credential_update.lock() else { return false; };
         if self.account_session_generation() == generation
             && self
                 .current_credential()
@@ -499,16 +522,27 @@ impl Runtime {
     ) -> bool {
         let mut wrote = false;
         self.with_account_cache_write_for_generation(user_id, generation, || {
-            let mut committed = self
-                .account
-                .committed_cloud_write
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Ok(mut committed) = self.account.committed_cloud_write.lock() else {
+                return;
+            };
             let candidate = (writer_epoch, write_seq);
             if let Some((last_uid, last_gen, last_order)) = committed.as_ref() {
                 if last_uid == user_id && *last_gen == generation && candidate <= *last_order {
                     return;
                 }
+            }
+            let Ok(content) = self.account.cloud_content.lock() else {
+                return;
+            };
+            if content.0 == generation && content.1.protected() {
+                *committed = Some((user_id.to_owned(), generation, candidate));
+                crate::services::micloud::clear_cached_cloud_snapshot(&self.config.data_dir, user_id);
+                wrote = true;
+                return;
+            }
+            // 普通快照的状态未知时只跳过本次落盘，不能消耗后续本地写入的序号。
+            if crate::services::micloud::skip_unconfirmed_cache_write(snapshot) {
+                return;
             }
             *committed = Some((user_id.to_owned(), generation, candidate));
             crate::services::micloud::save_cached_cloud_snapshot(&self.config.data_dir, snapshot);
@@ -529,11 +563,18 @@ impl Runtime {
     }
 
     fn clear_account_session(&self, user_id: &str) {
+        self.account
+            .cloud_content
+            .teardown(|content| *content = Default::default());
         self.replace_plugin_identity();
         let root = super::device_profile::identity_root(&self.config.data_dir, self.device_mode(), user_id);
         crate::services::notify_trans::mipush_cloud::clear_account_session(&self.plugin_host.notify_trans.cloud, &root);
         self.plugin_host.notify_trans.clear_account_peers();
-        self.transport.ble_learned_d2d.lock().unwrap().clear();
+        if let Some(generation) = self.transport.current_generation() {
+            generation
+                .peers
+                .teardown(|peers| peers.ble_learned_d2d.clear());
+        }
         self.plugin_host.remote_file.clear_account_state();
         if !user_id.is_empty() {
             crate::services::micloud::clear_cached_cloud_tokens(&self.config.data_dir, user_id);
@@ -546,50 +587,55 @@ impl Runtime {
     /// 设备身份 (keys) 保留, 下次登录复用同一设备, 避免重复注册。
     pub(crate) fn logout(self: &Arc<Self>) -> i32 {
         let app = self;
+        let mut status = 0;
         // 退出只撤销与清除资源，即使事务门禁中毒仍等待并执行清理；不读取损坏的凭据。
-        let _credential_update = app.account.credential_update.lock();
-        // 使旧登录会话及其身份引导结果失效，避免退登后重新安装凭证。
-        app.account.bootstrap_epoch.invalidate();
-        app.account
-            .session_generation
-            .fetch_add(1, Ordering::AcqRel);
-        match app.account.committed_cloud_write.lock() {
-            Ok(mut committed) => *committed = None,
-            Err(mut poisoned) => **poisoned.get_mut() = None,
-        }
-        crate::services::notify_trans::mipush_cloud::deactivate_account_session(&app.plugin_host.notify_trans.cloud);
-        self.stop_unified_service();
-        match app.account.same_account_hash.lock() {
-            Ok(mut hash) => *hash = None,
-            Err(mut poisoned) => **poisoned.get_mut() = None,
-        }
-        let old_credential = match app.account.credential.lock() {
-            Ok(mut current) => current.take(),
-            Err(mut poisoned) => { poisoned.get_mut().take(); None }
-        };
-        if let Err(error) = app.sdk_host.replace_account(None) {
-            tracing::warn!(%error, "宿主身份状态已隔离，继续清除账号资源");
-        }
-        if let Err(error) = app.engine.notify_host_changed() {
-            tracing::warn!(%error, "SDK 退登身份快照刷新失败");
-        }
-        let owner = old_credential
-            .map(|old| old.user_id)
-            .or_else(|| self.account_cache_owner());
-        self.clear_account_session(owner.as_deref().unwrap_or(""));
-        app.transport.client.mark_logged_out();
-        self.account_changed();
-        match app.account.vault.clear(&app.account.db)
-        {
-            Ok(()) => {
-                *app.last_error.lock().unwrap() = None;
-                0
+        app.account.credential_update.teardown(|_| {
+            // 使旧登录会话及其身份引导结果失效，避免退登后重新安装凭证。
+            app.account.bootstrap_epoch.invalidate();
+            app.account
+                .session_generation
+                .fetch_add(1, Ordering::AcqRel);
+            app.account
+                .committed_cloud_write
+                .teardown(|committed| *committed = None);
+            crate::services::notify_trans::mipush_cloud::deactivate_account_session(
+                &app.plugin_host.notify_trans.cloud,
+            );
+            self.stop_unified_service();
+            app.account.same_account_hash.teardown(|hash| *hash = None);
+            let credential_poisoned = app.account.credential.is_poisoned();
+            let mut old_credential = None;
+            app.account.credential.teardown(|current| {
+                if credential_poisoned {
+                    let _ = current.take();
+                } else {
+                    old_credential = current.take();
+                }
+            });
+            if let Err(error) = app.sdk_host.replace_account(None) {
+                tracing::warn!(%error, "宿主身份状态已隔离，继续清除账号资源");
             }
-            Err(error) => {
-                self.set_last_error(format!("clear xiaomi credential failed: {error}"));
-                -1
+            if let Err(error) = app.engine.notify_host_changed() {
+                tracing::warn!(%error, "SDK 退登身份快照刷新失败");
             }
-        }
+            let owner = old_credential
+                .map(|old| old.user_id)
+                .or_else(|| self.account_cache_owner());
+            self.clear_account_session(owner.as_deref().unwrap_or(""));
+            app.transport.client.mark_logged_out();
+            self.account_changed();
+            status = match app.account.vault.clear(&app.account.db) {
+                Ok(()) => {
+                    *app.last_error.lock() = None;
+                    0
+                }
+                Err(error) => {
+                    self.set_last_error(format!("clear xiaomi credential failed: {error}"));
+                    -1
+                }
+            };
+        });
+        status
     }
 }
 
@@ -607,6 +653,63 @@ mod tests {
             pass_token: Some(format!("pass-{suffix}")),
             user_name: Some(user_id.into()),
         }
+    }
+
+    #[test]
+    fn cloud_content_restrictions_are_shared_only_within_one_account_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::open_for_test(dir.path()).unwrap();
+        let uid = "fixture-cloud-user";
+        runtime
+            .install_credential(fixture_token(uid, "a"), false)
+            .unwrap();
+        let first = runtime.account_session_generation();
+        let access = |generation| {
+            runtime
+                .cloud_client_for_generation(uid, generation)
+                .unwrap();
+            runtime.account.cloud_content.lock().unwrap().1.clone()
+        };
+        let old = access(first);
+        assert!(Arc::ptr_eq(&old, &access(first)));
+        runtime.logout();
+        runtime
+            .install_credential(fixture_token(uid, "b"), false)
+            .unwrap();
+        let current = access(runtime.account_session_generation());
+        assert!(!Arc::ptr_eq(&old, &current));
+        assert!(runtime.cloud_client_for_generation(uid, first).is_none());
+        runtime.shutdown_daemon_runtime();
+    }
+
+    #[test]
+    fn unconfirmed_snapshot_does_not_consume_a_newer_local_write_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::open_for_test(dir.path()).unwrap();
+        let uid = "example-write-order-user";
+        runtime
+            .install_credential(fixture_token(uid, "order"), false)
+            .unwrap();
+        let generation = runtime.account_session_generation();
+
+        let mut original = crate::services::micloud::CloudSnapshot {
+            user_id: uid.into(),
+            ..Default::default()
+        };
+        original.transfers.push(Default::default());
+        assert!(runtime.commit_cloud_snapshot(uid, generation, 1, 1, &original));
+
+        let mut unconfirmed = original.clone();
+        unconfirmed.sync_errors.content_unconfirmed = true;
+        assert!(!runtime.commit_cloud_snapshot(uid, generation, 1, 3, &unconfirmed));
+
+        let mut cleared = unconfirmed;
+        cleared.sync_errors.content_unconfirmed = false;
+        cleared.transfers.clear();
+        assert!(runtime.commit_cloud_snapshot(uid, generation, 1, 2, &cleared));
+        let disk = crate::services::micloud::load_cached_cloud_snapshot(dir.path(), uid).unwrap();
+        assert!(disk.transfers.is_empty());
+        runtime.shutdown_daemon_runtime();
     }
 
     #[test]

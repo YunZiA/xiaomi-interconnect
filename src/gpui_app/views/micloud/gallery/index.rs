@@ -60,7 +60,7 @@ impl CloudGalleryView {
         match tab {
             CloudGalleryTab::Albums if album.is_none() => {
                 for (i, media) in snapshot.medias.iter().enumerate() {
-                    if media.local_thumb_path.is_none() {
+                    if media.local_thumb_path.is_none() && snapshot.authorization_id.is_none() {
                         continue;
                     }
                     if media.group_id != "100" && !index.covers.contains_key(&media.group_id) {

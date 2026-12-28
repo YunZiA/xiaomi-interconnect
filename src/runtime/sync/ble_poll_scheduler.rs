@@ -1,5 +1,6 @@
 //! 维护 BLE 最新剪贴板回退拉取的待办、节流和中断重排。
 
+use crate::host::lock_policy::CacheMutex;
 use interconnect_core::driver_api::BleEndpoint;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -61,8 +62,13 @@ pub(super) fn resolve_periodic_pull_interval_with_idle(
 }
 
 /// 按设备跟踪连续空剪贴板轮询次数；收到新广播、拉到正文或手动刷新时立即清零。
-#[derive(Default)]
-pub(super) struct IdlePollTracker(std::sync::Mutex<HashMap<String, u8>>);
+pub(super) struct IdlePollTracker(CacheMutex<HashMap<String, u8>>);
+
+impl Default for IdlePollTracker {
+    fn default() -> Self {
+        Self(CacheMutex::new_default("BLE 空闲轮询计数"))
+    }
+}
 
 impl IdlePollTracker {
     fn key(device_id: &str) -> String {
@@ -72,23 +78,19 @@ impl IdlePollTracker {
     pub(super) fn count(&self, device_id: &str) -> u8 {
         self.0
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
             .get(&Self::key(device_id))
             .copied()
             .unwrap_or(0)
     }
 
     pub(super) fn record_empty(&self, device_id: &str) {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.0.lock();
         let entry = guard.entry(Self::key(device_id)).or_insert(0);
         *entry = entry.saturating_add(1);
     }
 
     pub(super) fn reset(&self, device_id: &str) {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&Self::key(device_id));
+        self.0.lock().remove(&Self::key(device_id));
     }
 }
 

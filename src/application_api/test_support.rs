@@ -15,6 +15,27 @@ impl TestBackend {
         Self::open(directory)
     }
 
+    /// 为需要核对账号代次的回调安装虚构凭据，不启动发现或云同步。
+    pub(crate) fn with_cloud_account(uid: &str) -> Self {
+        use crate::continuity::identity::account::{ServiceToken, XIAOMI_ACCOUNT_SID};
+        let backend = Self::new();
+        let token = ServiceToken {
+            sid: XIAOMI_ACCOUNT_SID.into(),
+            user_id: uid.into(),
+            service_token: "example-service".into(),
+            c_user_id: "example-user".into(),
+            ssecurity: "example-security".into(),
+            pass_token: Some("example-pass".into()),
+            user_name: Some("示例".into()),
+        };
+        backend
+            .client
+            .test_runtime()
+            .install_credential(token, false)
+            .unwrap();
+        backend
+    }
+
     fn open(directory: std::path::PathBuf) -> Self {
         let runtime = crate::runtime::Runtime::open_for_test(&directory).expect("打开测试运行时");
         let mut client = AppClient::new(runtime);
@@ -116,7 +137,7 @@ fn file_query_after_shutdown_is_cancelled_on_first_poll() {
 }
 
 #[tokio::test]
-async fn rust_and_v1_share_settings_validation_and_disabled_service_policy() {
+async fn typed_app_client_enforces_settings_validation_and_disabled_service_policy() {
     use super::{events::Domain, AppError};
     let backend = TestBackend::new();
     let client = &backend.client;
@@ -129,36 +150,27 @@ async fn rust_and_v1_share_settings_validation_and_disabled_service_policy() {
         .unwrap();
     assert!(settings.pending());
     assert!(!history.pending());
+
     let call = |method, params| client.test_runtime().dispatch_daemon_value(method, params);
     let snapshot = call("ui.full_snapshot", serde_json::json!({}))
         .result
         .unwrap();
     assert_eq!(snapshot["local_device_name"], "fixture-desktop");
-    let invalid = call(
-        "config.device_name.set",
-        serde_json::json!({"device_name":" "}),
-    )
-    .error
-    .unwrap();
-    assert_eq!(invalid.code, "invalid_device_name");
+
+    // 强类型入口校验非法设备名与总开关门禁。
     assert_eq!(
         client
             .settings()
             .set_device_name(" ".into())
             .await
             .unwrap_err(),
-        AppError::from_code(&invalid.code)
+        AppError::from_code("invalid_device_name")
     );
     client
         .settings()
         .set_cross_device_flow_enabled(false)
         .await
         .unwrap();
-    let disabled = call("ringfind.start", serde_json::json!({})).error.unwrap();
-    assert_eq!(
-        AppError::from_code(&disabled.code),
-        AppError::ServiceDisabled
-    );
     assert_eq!(
         client
             .ring()
@@ -166,15 +178,121 @@ async fn rust_and_v1_share_settings_validation_and_disabled_service_policy() {
             .await,
         Err(AppError::ServiceDisabled)
     );
+
+    // JSON v1 写方法全部返回 unsupported_method 且不触发领域变更通知。
     let notifications = client.subscribe(Domain::Notification);
     let transfers = client.subscribe(Domain::Transfer);
-    assert!(call("notify_trans.clear", serde_json::json!({})).ok);
+    for (method, params) in [
+        ("config.device_name.set", serde_json::json!({"device_name": " "})),
+        ("ringfind.start", serde_json::json!({})),
+        ("notify_trans.clear", serde_json::json!({})),
+        ("mishare.clear_transfers", serde_json::json!({})),
+        ("service.start", serde_json::json!({})),
+        ("runtime.shutdown", serde_json::json!({})),
+    ] {
+        let response = call(method, params);
+        assert!(!response.ok, "{method}");
+        assert_eq!(response.error.unwrap().code, "unsupported_method", "{method}");
+    }
+    assert!(!notifications.pending());
+    assert!(!transfers.pending());
+
+    // 强类型清空入口各自精确通知对应领域。
+    client.notification().clear().await.unwrap();
     assert!(notifications.pending());
     assert!(!transfers.pending());
-    assert!(call("mishare.clear_transfers", serde_json::json!({})).ok);
+    client.transfer().clear().await.unwrap();
     assert!(transfers.pending());
+
     client.system().shutdown();
     assert_eq!(client.device().refresh().await, Err(AppError::Cancelled));
+    let closed = call("service.snapshot", serde_json::json!({}));
+    assert!(!closed.ok);
+    assert_eq!(closed.error.unwrap().code, "runtime_closed");
+}
+
+#[tokio::test]
+async fn in_process_and_ipc_app_clients_share_business_gates_and_snapshot_state() {
+    use super::AppError;
+    use crate::ipc::{IpcClient, IpcServer, protocol::ClientRole};
+    use std::sync::Arc;
+
+    let hex = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let dir = std::path::PathBuf::from(format!("/tmp/xi-dual-{hex}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let runtime = crate::runtime::Runtime::open_for_test(&dir).unwrap();
+    let server = IpcServer::start(Arc::clone(&runtime), Arc::new(|| {}), Arc::new(|| {})).unwrap();
+    let ipc = IpcClient::connect(&dir, ClientRole::Ui).await.unwrap();
+
+    let in_process = AppClient::new(Arc::clone(&runtime));
+    let remote = AppClient::from_ipc(Arc::clone(&ipc));
+
+    // 双模式设置写入与只读诊断快照保持一致。
+    remote
+        .settings()
+        .set_device_name("fixture-dual".into())
+        .await
+        .unwrap();
+    assert_eq!(in_process.settings().snapshot().device_name, "fixture-dual");
+    assert_eq!(remote.settings().snapshot().device_name, "fixture-dual");
+    let snapshot = runtime
+        .dispatch_daemon_value("ui.full_snapshot", serde_json::json!({}))
+        .result
+        .unwrap();
+    assert_eq!(snapshot["local_device_name"], "fixture-dual");
+
+    // 双模式业务门禁（关闭跨设备流转总开关）返回一致的 AppError::ServiceDisabled。
+    in_process
+        .settings()
+        .set_cross_device_flow_enabled(false)
+        .await
+        .unwrap();
+    assert_eq!(
+        in_process
+            .ring()
+            .start("fixture-peer".into(), "fixture-phone".into())
+            .await,
+        Err(AppError::ServiceDisabled)
+    );
+    assert_eq!(
+        remote
+            .ring()
+            .start("fixture-peer".into(), "fixture-phone".into())
+            .await,
+        Err(AppError::ServiceDisabled)
+    );
+    assert_eq!(
+        in_process.mirror().open_screen("fixture-peer".into(), None).await,
+        Err(AppError::ServiceDisabled)
+    );
+    assert_eq!(
+        remote.mirror().open_screen("fixture-peer".into(), None).await,
+        Err(AppError::ServiceDisabled)
+    );
+    assert_eq!(
+        in_process.hotspot().set_enabled("fixture-peer".into(), true).await,
+        Err(AppError::ServiceDisabled)
+    );
+    assert_eq!(
+        remote.hotspot().set_enabled("fixture-peer".into(), true).await,
+        Err(AppError::ServiceDisabled)
+    );
+    assert_eq!(
+        in_process.remote_file().connect("fixture-peer").await,
+        Err(AppError::ServiceDisabled)
+    );
+    assert_eq!(
+        remote.remote_file().connect("fixture-peer").await,
+        Err(AppError::ServiceDisabled)
+    );
+
+    drop(remote);
+    drop(ipc);
+    server.stop();
+    drop(server);
+    drop(in_process);
+    runtime.shutdown_daemon_runtime();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -246,10 +364,27 @@ async fn typed_rename_preserves_files_and_relocates_nested_mount_entries() {
     assert_eq!(hit.parent_path, "/sdcard/新版/sub");
     assert_eq!(hit.local_cache_path.as_deref().map(std::path::Path::new), Some(renamed.as_path()));
     assert_eq!(api.category(id, super::RemoteFileCategory::Archive).unwrap().len(), 1);
-    let response = backend.client.test_runtime().dispatch_daemon_value("remote_file.rename", serde_json::json!({
-        "device_id": id, "src_path": hit.path, "dst_path": "/sdcard/新版/sub/final.zip"
-    }));
-    assert_eq!(response.result.unwrap()["ok"], true);
+    // JSON v1 写命令 remote_file.rename 已裁剪，返回 unsupported_method 且不改动文件。
+    let v1_response = backend.client.test_runtime().dispatch_daemon_value(
+        "remote_file.rename",
+        serde_json::json!({
+            "device_id": id,
+            "src_path": hit.path,
+            "dst_path": "/sdcard/新版/sub/final.zip"
+        }),
+    );
+    assert!(!v1_response.ok);
+    assert_eq!(v1_response.error.unwrap().code, "unsupported_method");
+    assert!(renamed.exists());
+
+    // 通过强类型 AppClient 完成最终重命名并验证索引持久化。
+    api.rename(
+        id.into(),
+        hit.path.clone(),
+        "/sdcard/新版/sub/final.zip".into(),
+    )
+    .await
+    .unwrap();
     assert!(!renamed.exists());
     assert_eq!(fs::read(root.join("新版/sub/final.zip")).unwrap(), b"fixture-original");
     let reloaded = crate::services::remote_file::RemoteFileService::new("fixture-local", &backend.directory);
@@ -258,16 +393,30 @@ async fn typed_rename_preserves_files_and_relocates_nested_mount_entries() {
 }
 
 #[tokio::test]
-async fn typed_rename_and_v1_report_the_same_missing_mount() {
+async fn typed_rename_reports_missing_mount_and_v1_rejects_write_method() {
     let backend = TestBackend::new();
     let client = &backend.client;
-    let error = client.test_runtime().dispatch_daemon_value("remote_file.rename", serde_json::json!({
-        "device_id": "fixture-peer", "src_path": "/sdcard/example.txt", "dst_path": "/sdcard/renamed.txt"
-    })).error.unwrap();
-    assert_eq!(error.code, "remote_file_rename_failed");
-    assert_eq!(client.remote_file().rename(
-        "fixture-peer".into(), "/sdcard/example.txt".into(), "/sdcard/renamed.txt".into()
-    ).await, Err(super::AppError::from_code(&error.code)));
+    assert_eq!(
+        client
+            .remote_file()
+            .rename(
+                "fixture-peer".into(),
+                "/sdcard/example.txt".into(),
+                "/sdcard/renamed.txt".into(),
+            )
+            .await,
+        Err(super::AppError::from_code("remote_file_rename_failed"))
+    );
+    let v1_response = client.test_runtime().dispatch_daemon_value(
+        "remote_file.rename",
+        serde_json::json!({
+            "device_id": "fixture-peer",
+            "src_path": "/sdcard/example.txt",
+            "dst_path": "/sdcard/renamed.txt"
+        }),
+    );
+    assert!(!v1_response.ok);
+    assert_eq!(v1_response.error.unwrap().code, "unsupported_method");
 }
 
 #[test]

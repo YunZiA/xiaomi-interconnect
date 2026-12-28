@@ -7,21 +7,186 @@ mod objc_util;
 mod scanner;
 
 use anyhow::{Result, bail};
+use dispatch2::{DispatchQueue, DispatchQueueAttr, DispatchRetained};
 use interconnect_core::driver_api::{
     BleAdapterInfo, BleAddress, BleAdvConfig, BleAdvertiseSession, BleCapabilities, BleDriver,
     BleEndpoint, BleEndpointScope, BlePeerPolicy, BleScanConfig, BleScanSession, BoxFuture,
     ConnectionAdmission, GattConnection, GattConnector, GattPeripheralSession, GattServiceConfig,
 };
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{AnyObject, NSObject};
+use objc2::{AnyThread, DefinedClass, define_class, msg_send};
 use objc_util::{
-    CB_MANAGER_STATE_POWERED_OFF, CB_MANAGER_STATE_POWERED_ON, CB_MANAGER_STATE_UNAUTHORIZED,
-    CB_MANAGER_STATE_UNSUPPORTED,
+    CB_MANAGER_STATE_POWERED_OFF, CB_MANAGER_STATE_POWERED_ON, CB_MANAGER_STATE_RESETTING,
+    CB_MANAGER_STATE_UNAUTHORIZED, CB_MANAGER_STATE_UNKNOWN, CB_MANAGER_STATE_UNSUPPORTED,
+    SendObj, cb_init_central_manager, cb_set_delegate, cb_state,
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tokio::sync::OnceCell;
+use tokio::sync::{OnceCell, watch};
 
 const ADAPTER_STATE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_STATE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 根据 CoreBluetooth `CBManagerState` 实时派生标准适配器诊断信息。
+pub(crate) fn adapter_info_from_state(state: isize) -> BleAdapterInfo {
+    BleAdapterInfo {
+        name: "CoreBluetooth".to_string(),
+        address: None,
+        powered: state == CB_MANAGER_STATE_POWERED_ON,
+        discoverable: false,
+        pairable: false,
+    }
+}
+
+fn is_settled_cb_state(state: isize) -> bool {
+    state != CB_MANAGER_STATE_UNKNOWN && state != CB_MANAGER_STATE_RESETTING
+}
+
+struct AdapterStateShared {
+    raw_state_tx: watch::Sender<isize>,
+    info_tx: watch::Sender<BleAdapterInfo>,
+}
+
+impl AdapterStateShared {
+    /// 先更新已稳定态的 `info_tx`，再发布 `raw_state_tx`，
+    /// 确保被 `raw_state_tx` 唤醒的等待者读取 `info_tx` 时永远看到同步后的最新值。
+    fn publish_state(&self, state: isize) {
+        if is_settled_cb_state(state) {
+            let next_info = adapter_info_from_state(state);
+            self.info_tx.send_if_modified(|current| {
+                if *current != next_info {
+                    *current = next_info;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        self.raw_state_tx.send_if_modified(|current| {
+            if *current != state {
+                *current = state;
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[ivars = Arc<AdapterStateShared>]
+    struct AdapterStateDelegate;
+
+    impl AdapterStateDelegate {
+        #[unsafe(method(centralManagerDidUpdateState:))]
+        fn central_manager_did_update_state(&self, central: *mut AnyObject) {
+            if central.is_null() {
+                return;
+            }
+            // SAFETY: CoreBluetooth 在状态观察器专属 GCD 串行队列回调此方法，`central` 非空有效。
+            let state = unsafe { cb_state(central) };
+            self.ivars().publish_state(state);
+        }
+    }
+);
+
+/// 进程级只读 CoreBluetooth 状态观察器。
+///
+/// 仅监听 `centralManagerDidUpdateState:`，不启动扫描、不缓存外设；
+/// 整个守护进程生命周期内最多创建 1 次 `CBCentralManager`，彻底消除周期性重建与 XPC 唤醒。
+struct AdapterStateObserver {
+    queue: DispatchRetained<DispatchQueue>,
+    manager: SendObj,
+    _delegate: SendObj,
+    shared: Arc<AdapterStateShared>,
+}
+
+impl AdapterStateObserver {
+    fn new() -> Result<Arc<Self>> {
+        let (raw_state_tx, _) = watch::channel(CB_MANAGER_STATE_UNKNOWN);
+        let (info_tx, _) = watch::channel(adapter_info_from_state(CB_MANAGER_STATE_UNKNOWN));
+        let shared = Arc::new(AdapterStateShared {
+            raw_state_tx,
+            info_tx,
+        });
+        let queue = DispatchQueue::new(
+            "com.xiaomi.interconnect.ble.state-observer",
+            DispatchQueueAttr::SERIAL,
+        );
+
+        let (manager, delegate) = autoreleasepool(|_| -> Result<(SendObj, SendObj)> {
+            let this = AdapterStateDelegate::alloc().set_ivars(shared.clone());
+            // SAFETY: `this` 为已设置 ivars 的有效 `Allocated<AdapterStateDelegate>`，调用父类 `init` 遵循 Create Rule。
+            let delegate: Retained<AdapterStateDelegate> = unsafe { msg_send![super(this), init] };
+            // SAFETY: `AdapterStateDelegate` 继承自 `NSObject`，可安全向上转型为 `AnyObject`。
+            let erased = unsafe { Retained::cast_unchecked(delegate) };
+            let delegate_obj = SendObj::new(erased);
+            let manager = cb_init_central_manager(&delegate_obj, &queue)?;
+            Ok((manager, delegate_obj))
+        })?;
+
+        Ok(Arc::new(Self {
+            queue,
+            manager,
+            _delegate: delegate,
+            shared,
+        }))
+    }
+
+    async fn wait_for_settled_info(&self, timeout: Duration) -> BleAdapterInfo {
+        let mut rx = self.shared.raw_state_tx.subscribe();
+        let current = *rx.borrow_and_update();
+        if is_settled_cb_state(current) {
+            return adapter_info_from_state(current);
+        }
+        let _ = tokio::time::timeout(timeout, rx.wait_for(|&s| is_settled_cb_state(s))).await;
+        let state = *rx.borrow();
+        adapter_info_from_state(state)
+    }
+
+    fn subscribe_info(&self) -> watch::Receiver<BleAdapterInfo> {
+        self.shared.info_tx.subscribe()
+    }
+
+    fn current_settled_info(&self) -> Option<BleAdapterInfo> {
+        let state = *self.shared.raw_state_tx.borrow();
+        is_settled_cb_state(state).then(|| self.shared.info_tx.borrow().clone())
+    }
+}
+
+impl Drop for AdapterStateObserver {
+    fn drop(&mut self) {
+        let manager = self.manager.clone();
+        self.queue.exec_sync(move || {
+            autoreleasepool(|_| {
+                // SAFETY: 当前闭包在状态观察器专属 GCD 串行队列的 `autoreleasepool` 内执行，`manager` 有效。
+                unsafe { cb_set_delegate(manager.as_ref(), None) };
+            });
+        });
+    }
+}
+
+static ADAPTER_STATE_OBSERVER: OnceLock<std::result::Result<Arc<AdapterStateObserver>, String>> =
+    OnceLock::new();
+
+fn shared_adapter_state_observer() -> Result<Arc<AdapterStateObserver>> {
+    match ADAPTER_STATE_OBSERVER.get_or_init(|| {
+        AdapterStateObserver::new().map_err(|err| err.to_string())
+    }) {
+        Ok(observer) => Ok(Arc::clone(observer)),
+        Err(reason) => bail!("{reason}"),
+    }
+}
+
+/// 当 `MacosBleDriver` 内部的中心角色队列收到状态更新时，同步汇入共享观察器（若已初始化），
+/// 消除双 `CBCentralManager` 队列回调时序差导致的旧值读取或漏通知。
+pub(crate) fn notify_shared_adapter_state_if_initialized(state: isize) {
+    if let Some(Ok(observer)) = ADAPTER_STATE_OBSERVER.get() {
+        observer.shared.publish_state(state);
+    }
+}
 
 /// macOS 本机蓝牙地址探测占位；CoreBluetooth 不向应用暴露本机蓝牙 MAC 地址。
 #[derive(Default)]
@@ -47,17 +212,20 @@ pub(crate) const fn macos_ble_capabilities() -> BleCapabilities {
     }
 }
 
-/// 诊断探测本机 CoreBluetooth 适配器状态，不启动任何扫描、广播或外设会话。
+/// 诊断探测本机 CoreBluetooth 适配器状态，复用进程级只读观察器且不反复重建 `CBCentralManager`。
 pub async fn probe_adapter_info() -> Result<BleAdapterInfo> {
-    let central = scanner::CentralContext::new()?;
-    let state = central.wait_for_settled_state(PROBE_STATE_TIMEOUT).await;
-    Ok(BleAdapterInfo {
-        name: "CoreBluetooth".to_string(),
-        address: None,
-        powered: state == CB_MANAGER_STATE_POWERED_ON,
-        discoverable: false,
-        pairable: false,
-    })
+    let observer = shared_adapter_state_observer()?;
+    Ok(observer.wait_for_settled_info(PROBE_STATE_TIMEOUT).await)
+}
+
+/// 订阅本机 CoreBluetooth 适配器状态事件流；无蓝牙开关变化时零唤醒、零 XPC。
+pub async fn subscribe_adapter_info() -> Result<(BleAdapterInfo, watch::Receiver<BleAdapterInfo>)> {
+    let observer = shared_adapter_state_observer()?;
+    // 先订阅再等待稳定态，随后通过 `borrow_and_update()` 取初值，消除两步间状态翻转丢边沿窗口。
+    let mut rx = observer.subscribe_info();
+    let _ = observer.wait_for_settled_info(PROBE_STATE_TIMEOUT).await;
+    let initial = rx.borrow_and_update().clone();
+    Ok((initial, rx))
 }
 
 /// 基于 Apple CoreBluetooth 的 macOS BLE 硬件驱动。
@@ -65,7 +233,6 @@ pub struct MacosBleDriver {
     central: Arc<scanner::CentralContext>,
     peripheral_mgr: OnceCell<Arc<gatt_server::PeripheralManagerContext>>,
     capabilities: BleCapabilities,
-    info: BleAdapterInfo,
     endpoints: BleEndpointScope,
 }
 
@@ -81,18 +248,10 @@ impl MacosBleDriver {
             CB_MANAGER_STATE_POWERED_OFF => bail!("蓝牙无线电已关闭"),
             other => bail!("CoreBluetooth 适配器未就绪（state={other}）"),
         }
-        let info = BleAdapterInfo {
-            name: "CoreBluetooth".to_string(),
-            address: None,
-            powered: true,
-            discoverable: false,
-            pairable: false,
-        };
         Ok(Self {
             central,
             peripheral_mgr: OnceCell::new(),
             capabilities: macos_ble_capabilities(),
-            info,
             endpoints: BleEndpointScope::default(),
         })
     }
@@ -149,7 +308,12 @@ impl BleDriver for MacosBleDriver {
     }
 
     fn local_adapter_info(&self) -> Option<BleAdapterInfo> {
-        Some(self.info.clone())
+        if let Some(Ok(observer)) = ADAPTER_STATE_OBSERVER.get() {
+            if let Some(info) = observer.current_settled_info() {
+                return Some(info);
+            }
+        }
+        Some(adapter_info_from_state(self.central.current_state()))
     }
 
     fn start_scanner(&self, config: BleScanConfig) -> BoxFuture<'_, Result<Box<dyn BleScanSession>>> {

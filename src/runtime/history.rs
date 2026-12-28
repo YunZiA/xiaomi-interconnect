@@ -4,6 +4,7 @@ use super::configuration::Configuration;
 use super::Runtime;
 use crate::host::clipboard::ClipboardImage;
 use crate::host::config::DEFAULT_TTL_SECONDS;
+use crate::host::lock_policy::{CacheMutex, CriticalMutex};
 use crate::host::storage::ClipboardRecord;
 use crate::host::storage::Database;
 use crate::host::storage::MAX_RECORD_CONTENT_BYTES;
@@ -24,7 +25,6 @@ use std::sync::atomic::AtomicI64;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::sync::Mutex;
 
 const MAX_PENDING_EVENTS: usize = 256;
 const MAX_PENDING_EVENT_BYTES: usize = 8 * 1024 * 1024;
@@ -38,13 +38,52 @@ pub(super) struct HistoryState {
     data_dir: PathBuf,
     limit: usize,
     settings: Arc<Configuration>,
-    runtime_history: Mutex<VecDeque<MemoryRecord>>,
+    runtime_history: CriticalMutex<VecDeque<MemoryRecord>>,
     runtime_record_id: AtomicI64,
-    pending_events: Mutex<VecDeque<PendingClipboardEvent>>,
+    pending_events: CacheMutex<VecDeque<PendingClipboardEvent>>,
     next_event_sequence: AtomicU64,
-    history_write_lock: Mutex<()>,
+    history_write_lock: CriticalMutex<()>,
     /// 清理持久历史的过渡状态；与持久化设置本身不是同一个值。
     persistence_suspended: AtomicBool,
+}
+
+/// 落盘后的本机剪贴板图片路径与单遍预计算缩略图。
+pub(super) struct PersistedClipboardImage {
+    pub(super) path: PathBuf,
+    pub(super) thumbnail: Vec<u8>,
+}
+
+/// 基于零拷贝 RGBA 视图按保持宽高比计算不超过 `320 × 320` 的 PNG 缩略图。
+fn encode_rgba_thumbnail_zero_copy(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    max_bytes: usize,
+) -> Vec<u8> {
+    let Some(view) = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(width, height, rgba)
+    else {
+        return Vec::new();
+    };
+    let (thumb_w, thumb_h) = if width <= 320 && height <= 320 {
+        (width, height)
+    } else {
+        let ratio = (320.0 / f64::from(width)).min(320.0 / f64::from(height));
+        (
+            ((f64::from(width) * ratio).round() as u32).clamp(1, 320),
+            ((f64::from(height) * ratio).round() as u32).clamp(1, 320),
+        )
+    };
+    let thumb = image::imageops::thumbnail(&view, thumb_w, thumb_h);
+    let mut encoded = Vec::new();
+    if PngEncoder::new(&mut encoded)
+        .write_image(thumb.as_raw(), thumb.width(), thumb.height(), ExtendedColorType::Rgba8)
+        .is_ok()
+        && encoded.len() <= max_bytes
+    {
+        encoded
+    } else {
+        Vec::new()
+    }
 }
 
 /// 临时历史的索引随记录一起淘汰，关闭持久化时不会写入数据库。
@@ -67,6 +106,7 @@ pub(super) fn clear_ephemeral_clipboard_content(data_dir: &Path) -> anyhow::Resu
     for directory in [
         data_dir.join("clipboard_images"),
         runtime_image_directory(data_dir),
+        data_dir.join(crate::services::clipboard::history::OUTBOUND_STAGING_DIR_NAME),
         data_dir.join("xiaomi-inbound"),
     ] {
         match std::fs::remove_dir_all(directory) {
@@ -127,9 +167,12 @@ impl HistoryState {
     pub(super) fn new(db: Arc<Database>, data_dir: PathBuf, limit: usize, settings: Arc<Configuration>) -> Self {
         Self {
             db, data_dir, limit: limit.clamp(1, 500), settings,
-            runtime_history: Default::default(), runtime_record_id: AtomicI64::new(RUNTIME_RECORD_ID_START),
-            pending_events: Default::default(), next_event_sequence: Default::default(),
-            history_write_lock: Default::default(), persistence_suspended: Default::default(),
+            runtime_history: CriticalMutex::new(VecDeque::new(), "剪贴板临时历史"),
+            runtime_record_id: AtomicI64::new(RUNTIME_RECORD_ID_START),
+            pending_events: CacheMutex::new(VecDeque::new(), "剪贴板待推送事件"),
+            next_event_sequence: Default::default(),
+            history_write_lock: CriticalMutex::new((), "剪贴板历史提交"),
+            persistence_suspended: Default::default(),
         }
     }
 
@@ -159,7 +202,7 @@ impl HistoryState {
             let cutoff_ms = chrono::Utc::now().timestamp_millis() - i64::from(self.ttl_seconds()) * 1000;
             return self.db.history_page(offset, limit, cutoff_ms);
         }
-        let mut history = self.runtime_history.lock().unwrap();
+        let mut history = self.runtime_history.lock()?;
         self.prune_runtime_history(&mut history);
         Ok(history.iter().skip(offset).take(limit).map(|item| item.record.clone()).collect())
     }
@@ -171,7 +214,7 @@ impl HistoryState {
             let cutoff = chrono::Utc::now().timestamp_millis() - i64::from(self.ttl_seconds()) * 1000;
             return self.db.history_headers(offset, limit, cutoff);
         }
-        let mut history = self.runtime_history.lock().unwrap();
+        let mut history = self.runtime_history.lock()?;
         self.prune_runtime_history(&mut history);
         Ok(history.iter().rev().skip(offset).take(limit).map(|item| &item.record).map(|r| ClipboardRecord {
             id: r.id, content: String::new(), mime_type: r.mime_type.clone(),
@@ -187,7 +230,7 @@ impl HistoryState {
         if self.history_persistence_enabled() {
             return self.db.fill_history_content(records);
         }
-        let history = self.runtime_history.lock().unwrap();
+        let history = self.runtime_history.lock()?;
         for record in records {
             // 临时主键在写锁内递增，过期淘汰和删除均保持队列顺序。
             let pos = history.binary_search_by_key(&record.id, |item| item.record.id)
@@ -198,45 +241,45 @@ impl HistoryState {
     }
 
     pub(super) fn cursor(&self) -> u64 {
-        let _events = self.pending_events.lock().unwrap();
+        let _events = self.pending_events.lock();
         self.next_event_sequence.load(Ordering::Acquire)
     }
 
     pub(super) fn event_count(&self) -> usize {
-        self.pending_events.lock().unwrap_or_else(|error| error.into_inner()).len()
+        self.pending_events.lock().len()
     }
 
     pub(super) fn events_after(&self, after: u64, limit: usize) -> (Vec<PendingClipboardEvent>, u64, bool) {
-        let events = self.pending_events.lock().unwrap();
+        let events = self.pending_events.lock();
         pending_event_batch(&events, after, limit, self.next_event_sequence.load(Ordering::Acquire))
     }
 
     pub(super) fn drain_events(&self) -> Vec<ClipboardRecord> {
-        self.pending_events.lock().unwrap().drain(..).map(|event| event.record).collect()
+        self.pending_events.lock().drain(..).map(|event| event.record).collect()
     }
 
-    /// 守护进程进入无界面空闲态时收紧 SQLite 页缓存与待推送事件队列容量。
+    /// 守护进程进入无界面空闲态时收紧 SQLite 页缓存、临时历史与待推送事件队列容量。
     ///
     /// 保留最近 8 条事件以维持 2 秒内的防重窗口；更早游标仍会通过 `oldest.sequence` 准确报告 `gap`。
     pub(super) fn trim_idle_memory(&self) {
         const IDLE_PENDING_EVENT_RETENTION: usize = 8;
 
         self.db.shrink_memory();
-        if self.history_persistence_enabled() {
-            if let Ok(mut history) = self.runtime_history.lock() {
-                history.shrink_to_fit();
+        if let Ok(mut history) = self.runtime_history.lock() {
+            if !self.history_persistence_enabled() {
+                self.prune_runtime_history(&mut history);
             }
+            history.shrink_to_fit();
         }
-        if let Ok(mut events) = self.pending_events.lock() {
-            while events.len() > IDLE_PENDING_EVENT_RETENTION {
-                events.pop_front();
-            }
-            events.shrink_to_fit();
+        let mut events = self.pending_events.lock();
+        while events.len() > IDLE_PENDING_EVENT_RETENTION {
+            events.pop_front();
         }
+        events.shrink_to_fit();
     }
 
     pub(super) fn matching_recent_event(&self, record: &ClipboardRecord) -> Option<ClipboardRecord> {
-        let events = self.pending_events.lock().ok()?;
+        let events = self.pending_events.lock();
         let last = &events.back()?.record;
         (last.content == record.content && last.mime_type == record.mime_type
             && record.created_at_ms.saturating_sub(last.created_at_ms) < 2_000).then(|| last.clone())
@@ -247,7 +290,7 @@ impl HistoryState {
         if record.content.len() > MAX_RECORD_CONTENT_BYTES {
             anyhow::bail!("clipboard record exceeds the 4 MiB content limit");
         }
-        let _history_write_guard = crate::host::lock_policy::lock_required(&self.history_write_lock, "剪贴板历史提交")?;
+        let _history_write_guard = self.history_write_lock.lock()?;
         let persistent = self.history_persistence_enabled();
         if persistent {
             record.id = self.db.add_record(&record)?;
@@ -256,13 +299,13 @@ impl HistoryState {
                 .runtime_record_id
                 .fetch_add(1, Ordering::Relaxed);
             let index = SearchIndex::new(&record.content);
-            let mut history = self.runtime_history.lock().unwrap();
+            let mut history = self.runtime_history.lock()?;
             self.prune_runtime_history(&mut history);
             history.push_back(MemoryRecord { record: record.clone(), index });
             self.prune_runtime_history(&mut history);
         }
         let record_bytes = pending_record_bytes(&record);
-        let mut events = self.pending_events.lock().unwrap();
+        let mut events = self.pending_events.lock();
         let sequence = self
             .next_event_sequence
             .fetch_add(1, Ordering::AcqRel)
@@ -275,11 +318,124 @@ impl HistoryState {
         Ok((record, persistent))
     }
 
+    /// 落盘本机剪贴板直通 PNG 字节（macOS `public.png` 快路径），同时按需生成单遍缩略图。
+    pub(super) fn persist_local_clipboard_png(
+        &self,
+        png_bytes: &[u8],
+    ) -> anyhow::Result<PersistedClipboardImage> {
+        const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+        const MAX_THUMBNAIL_BYTES: usize = 256 * 1024;
+        const MAX_DECODE_DIM: u32 = 8192;
+        const MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
+
+        let _heavy = crate::host::memory::begin_heavy_work("clipboard_local_png_persist");
+        if png_bytes.is_empty() || png_bytes.len() > MAX_IMAGE_BYTES {
+            anyhow::bail!("clipboard PNG size must be between 1 byte and 64 MiB");
+        }
+        let (width, height) = image::ImageReader::with_format(
+            std::io::Cursor::new(png_bytes),
+            image::ImageFormat::Png,
+        )
+        .into_dimensions()
+        .context("read clipboard PNG dimensions")?;
+        let rgba_len = usize::try_from(width)
+            .ok()
+            .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+            .and_then(|pixels| pixels.checked_mul(4));
+        if width == 0
+            || height == 0
+            || rgba_len.is_none_or(|len| len == 0 || len > MAX_IMAGE_BYTES)
+        {
+            anyhow::bail!("clipboard PNG decoded RGBA size exceeds limit or dimensions are invalid");
+        }
+
+        let _history_write_guard = self.history_write_lock.lock()?;
+        let image_dir = if self.history_persistence_enabled() {
+            self.data_dir.join("clipboard_images")
+        } else {
+            runtime_image_directory(&self.data_dir)
+        };
+        std::fs::create_dir_all(&image_dir).context("create clipboard image directory")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&image_dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+
+        let digest = Sha256::digest(png_bytes);
+        let destination = image_dir.join(format!("{}.png", hex::encode(digest)));
+        if !destination
+            .metadata()
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+        {
+            let temporary = image_dir.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+            let write_result = (|| -> anyhow::Result<()> {
+                let mut file = std::fs::File::create(&temporary)
+                    .context("create temporary clipboard PNG")?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
+                }
+                file.write_all(png_bytes)
+                    .context("write temporary clipboard PNG")?;
+                file.flush().context("flush temporary clipboard PNG")?;
+                Ok(())
+            })();
+            if let Err(error) = write_result {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(error);
+            }
+            if let Err(error) = std::fs::rename(&temporary, &destination) {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(error).context("commit clipboard PNG");
+            }
+        }
+
+        let thumbnail = if png_bytes.len() <= MAX_THUMBNAIL_BYTES && width <= 320 && height <= 320 {
+            // 仅当文件体积与像素尺寸同时满足缩略图上限时直接复用原始 PNG 字节，全程零像素编解码。
+            png_bytes.to_vec()
+        } else {
+            let mut reader = image::ImageReader::with_format(
+                std::io::Cursor::new(png_bytes),
+                image::ImageFormat::Png,
+            );
+            let mut limits = image::Limits::default();
+            limits.max_image_width = Some(MAX_DECODE_DIM);
+            limits.max_image_height = Some(MAX_DECODE_DIM);
+            limits.max_alloc = Some(MAX_DECODE_ALLOC);
+            reader.limits(limits);
+            reader
+                .decode()
+                .ok()
+                .map(|decoded| {
+                    let thumb = decoded.thumbnail(320, 320);
+                    drop(decoded);
+                    let mut encoded = std::io::Cursor::new(Vec::new());
+                    if thumb.write_to(&mut encoded, image::ImageFormat::Png).is_ok()
+                        && encoded.get_ref().len() <= MAX_THUMBNAIL_BYTES
+                    {
+                        encoded.into_inner()
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .unwrap_or_default()
+        };
+
+        Ok(PersistedClipboardImage {
+            path: destination,
+            thumbnail,
+        })
+    }
+
     pub(super) fn persist_local_clipboard_image(
         &self,
         image: &ClipboardImage,
-    ) -> anyhow::Result<PathBuf> {
+    ) -> anyhow::Result<PersistedClipboardImage> {
         const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+        const MAX_THUMBNAIL_BYTES: usize = 256 * 1024;
+        let _heavy = crate::host::memory::begin_heavy_work("clipboard_local_rgba_persist");
         let expected_len = image
             .width
             .checked_mul(image.height)
@@ -288,8 +444,10 @@ impl HistoryState {
         if image.width == 0 || image.height == 0 || image.rgba.len() != expected_len {
             anyhow::bail!("clipboard image has invalid RGBA dimensions");
         }
+        let width = u32::try_from(image.width).context("clipboard image width is too large")?;
+        let height = u32::try_from(image.height).context("clipboard image height is too large")?;
 
-        let _history_write_guard = crate::host::lock_policy::lock_required(&self.history_write_lock, "剪贴板历史提交")?;
+        let _history_write_guard = self.history_write_lock.lock()?;
         let image_dir = if self.history_persistence_enabled() {
             self.data_dir.join("clipboard_images")
         } else {
@@ -304,69 +462,70 @@ impl HistoryState {
 
         let digest = Sha256::digest(&image.rgba);
         let destination = image_dir.join(format!("{}.png", hex::encode(digest)));
-        if destination
+        if !destination
             .metadata()
             .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
         {
-            return Ok(destination);
-        }
+            let temporary = image_dir.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+            let encode_result = (|| -> anyhow::Result<()> {
+                let file =
+                    std::fs::File::create(&temporary).context("create temporary clipboard image")?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
+                }
 
-        let temporary = image_dir.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
-        let encode_result = (|| -> anyhow::Result<()> {
-            let file =
-                std::fs::File::create(&temporary).context("create temporary clipboard image")?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o600))?;
+                // 直接将 PNG 流式编码写入磁盘：若先在内存中分配完整 PNG `Vec`，大图场景下会使原始 RGBA 与压缩 PNG 的峰值内存翻倍。
+                let mut output = BufWriter::new(file);
+                PngEncoder::new(&mut output)
+                    .write_image(&image.rgba, width, height, ExtendedColorType::Rgba8)
+                    .context("encode clipboard image as PNG")?;
+                output.flush().context("flush temporary clipboard image")?;
+                drop(output);
+
+                let encoded_len = std::fs::metadata(&temporary)
+                    .context("inspect temporary clipboard image")?
+                    .len();
+                if encoded_len == 0 || encoded_len > MAX_IMAGE_BYTES as u64 {
+                    anyhow::bail!("encoded clipboard image exceeds the 64 MiB limit");
+                }
+                Ok(())
+            })();
+            if let Err(error) = encode_result {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(error);
             }
-
-            // 直接将 PNG 流式编码写入磁盘：若先在内存中分配完整 PNG `Vec`，大图场景下会使原始 RGBA 与压缩 PNG 的峰值内存翻倍。
-            let width = u32::try_from(image.width).context("clipboard image width is too large")?;
-            let height =
-                u32::try_from(image.height).context("clipboard image height is too large")?;
-            let mut output = BufWriter::new(file);
-            PngEncoder::new(&mut output)
-                .write_image(&image.rgba, width, height, ExtendedColorType::Rgba8)
-                .context("encode clipboard image as PNG")?;
-            output.flush().context("flush temporary clipboard image")?;
-            drop(output);
-
-            let encoded_len = std::fs::metadata(&temporary)
-                .context("inspect temporary clipboard image")?
-                .len();
-            if encoded_len == 0 || encoded_len > MAX_IMAGE_BYTES as u64 {
-                anyhow::bail!("encoded clipboard image exceeds the 64 MiB limit");
+            if let Err(error) = std::fs::rename(&temporary, &destination) {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(error).context("commit clipboard image");
             }
-            Ok(())
-        })();
-        if let Err(error) = encode_result {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(error);
         }
-        if let Err(error) = std::fs::rename(&temporary, &destination) {
-            let _ = std::fs::remove_file(&temporary);
-            return Err(error).context("commit clipboard image");
-        }
-        Ok(destination)
+
+        // 直接基于借用的 RGBA 零拷贝视图等比下采样生成缩略图，消除落盘后再读盘二次解码。
+        let thumbnail = encode_rgba_thumbnail_zero_copy(width, height, &image.rgba, MAX_THUMBNAIL_BYTES);
+        Ok(PersistedClipboardImage {
+            path: destination,
+            thumbnail,
+        })
     }
 
     fn delete(&self, id: i64) -> anyhow::Result<()> {
-        let _write = crate::host::lock_policy::lock_required(&self.history_write_lock, "剪贴板历史提交")?;
+        let _write = self.history_write_lock.lock()?;
         if self.history_persistence_enabled() {
             self.db.delete_record(id)?;
         } else {
-            self.runtime_history.lock().unwrap().retain(|item| item.record.id != id);
+            self.runtime_history.lock()?.retain(|item| item.record.id != id);
         }
         Ok(())
     }
 
     fn toggle_favorite(&self, id: i64) -> anyhow::Result<bool> {
-        let _write = crate::host::lock_policy::lock_required(&self.history_write_lock, "剪贴板历史提交")?;
+        let _write = self.history_write_lock.lock()?;
         if self.history_persistence_enabled() {
             return self.db.toggle_favorite(id);
         }
-        let mut history = self.runtime_history.lock().unwrap();
+        let mut history = self.runtime_history.lock()?;
         let record = history.iter_mut().map(|item| &mut item.record)
             .find(|record| record.id == id).context("剪贴板记录不存在")?;
         record.is_favorite = !record.is_favorite;
@@ -374,18 +533,18 @@ impl HistoryState {
     }
 
     fn clear(&self) -> anyhow::Result<usize> {
-        let _write = crate::host::lock_policy::lock_required(&self.history_write_lock, "剪贴板历史提交")?;
+        let _write = self.history_write_lock.lock()?;
         if self.history_persistence_enabled() {
             return self.db.clear_history();
         }
-        let mut history = self.runtime_history.lock().unwrap();
+        let mut history = self.runtime_history.lock()?;
         let before = history.len();
         history.retain(|item| item.record.is_favorite);
         Ok(before - history.len())
     }
 
     fn set_persistence(&self, enabled: bool, save: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
-        let _write = crate::host::lock_policy::lock_required(&self.history_write_lock, "剪贴板历史提交")?;
+        let _write = self.history_write_lock.lock()?;
         if self.history_persistence_enabled() == enabled { return Ok(()); }
         self.persistence_suspended.store(!enabled, Ordering::Release);
         let result = (|| {
@@ -394,7 +553,7 @@ impl HistoryState {
                 clear_ephemeral_clipboard_content(&self.data_dir)?;
             }
             save().context("保存剪贴板历史设置")?;
-            self.runtime_history.lock().unwrap().clear();
+            self.runtime_history.lock()?.clear();
             Ok(())
         })();
         self.persistence_suspended.store(false, Ordering::Release);
@@ -408,27 +567,33 @@ impl HistoryState {
     fn set_ttl(&self, seconds: i64, save: impl FnOnce() -> anyhow::Result<()>) -> anyhow::Result<()> {
         anyhow::ensure!((MIN_HISTORY_TTL_SECONDS..=MAX_HISTORY_TTL_SECONDS).contains(&seconds),
             "clipboard history retention period is invalid");
-        let _write = crate::host::lock_policy::lock_required(&self.history_write_lock, "剪贴板历史提交")?;
+        let _write = self.history_write_lock.lock()?;
         save().context("保存剪贴板历史保留时间")?;
         if self.history_persistence_enabled() {
             let _ = self.db.clean_expired(seconds);
         } else {
-            self.prune_runtime_history(&mut self.runtime_history.lock().unwrap());
+            self.prune_runtime_history(&mut *self.runtime_history.lock()?);
         }
         Ok(())
     }
 
     fn cleanup_ephemeral(&self) -> anyhow::Result<()> {
-        let _write = crate::host::lock_policy::lock_required(&self.history_write_lock, "剪贴板历史提交")?;
-        if !self.history_persistence_enabled() {
-            self.runtime_history.lock().unwrap().clear();
-            clear_ephemeral_clipboard_content(&self.data_dir)?;
-        }
-        Ok(())
+        let mut outcome = Ok(());
+        self.history_write_lock.teardown(|_| {
+            if !self.history_persistence_enabled() {
+                self.runtime_history.teardown(VecDeque::clear);
+                outcome = clear_ephemeral_clipboard_content(&self.data_dir);
+            }
+        });
+        outcome
     }
 }
 
 impl Runtime {
+    pub(crate) fn daemon_history_records(self: &Arc<Self>) -> anyhow::Result<Vec<ClipboardRecord>> {
+        self.history.records()
+    }
+
     /// 仅用于排除一定不含查询词的正文。动态来源名和最终的精确匹配仍由调用方处理。
     pub(crate) fn clipboard_search_candidates(
         &self, ids: &[i64], query: &str,
@@ -438,7 +603,7 @@ impl Runtime {
             return self.history.db.search_candidates(ids, &probe);
         }
         let requested: std::collections::HashSet<_> = ids.iter().copied().collect();
-        let history = self.history.runtime_history.lock().unwrap();
+        let history = self.history.runtime_history.lock()?;
         let hits = history.iter()
             .filter(|item| requested.contains(&item.record.id) && item.index.may_match(&probe))
             .map(|item| item.record.id).collect();
@@ -486,7 +651,7 @@ impl Runtime {
             self.update_config(|config| config.persist_clipboard_history = enabled != 0)?;
             Ok(())
         });
-        if result.is_ok() { *crate::host::lock_policy::reset_cache(&self.last_error, "运行时诊断") = None; }
+        if result.is_ok() { *self.last_error.lock() = None; }
         self.history_operation_result(result.map(|()| 0), "切换剪贴板历史持久化失败")
     }
 
@@ -502,7 +667,7 @@ impl Runtime {
         });
         match result {
             Ok(()) => {
-                *crate::host::lock_policy::reset_cache(&self.last_error, "运行时诊断") = None;
+                *self.last_error.lock() = None;
                 self.changes.notify(super::Domain::Clipboard);
                 0
             }
@@ -585,7 +750,7 @@ mod tests {
         history.trim_idle_memory();
 
         assert_eq!(history.event_count(), 8);
-        assert!(history.pending_events.lock().unwrap().capacity() <= 16);
+        assert!(history.pending_events.lock().capacity() <= 16);
         let latest_probe = ClipboardRecord {
             id: 0,
             content: "item-31".into(),
@@ -601,6 +766,95 @@ mod tests {
         let (events, _cursor, gap) = history.events_after(0, 10);
         assert!(gap);
         assert_eq!(events.len(), 8);
+
+        drop(history);
+        drop(db);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn persist_local_clipboard_png_rejects_bomb_and_downsamples_large_dimensions_small_files() {
+        fn synthetic_png_header(width: u32, height: u32) -> Vec<u8> {
+            fn crc32(bytes: &[u8]) -> u32 {
+                let mut crc: u32 = 0xffff_ffff;
+                for &byte in bytes {
+                    crc ^= u32::from(byte);
+                    for _ in 0..8 {
+                        let mask = (crc & 1).wrapping_neg();
+                        crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                    }
+                }
+                !crc
+            }
+            fn push_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+                out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+                let start = out.len();
+                out.extend_from_slice(chunk_type);
+                out.extend_from_slice(data);
+                let crc = crc32(&out[start..]);
+                out.extend_from_slice(&crc.to_be_bytes());
+            }
+            let mut out = Vec::with_capacity(69);
+            out.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+            let mut ihdr = Vec::with_capacity(13);
+            ihdr.extend_from_slice(&width.to_be_bytes());
+            ihdr.extend_from_slice(&height.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+            push_chunk(&mut out, b"IHDR", &ihdr);
+            push_chunk(&mut out, b"IDAT", &[]);
+            push_chunk(&mut out, b"IEND", &[]);
+            out
+        }
+
+        fn encode_solid_png(width: u32, height: u32) -> Vec<u8> {
+            let rgba = vec![0x42u8; (width as usize) * (height as usize) * 4];
+            let mut encoded = Vec::new();
+            PngEncoder::new(&mut encoded)
+                .write_image(&rgba, width, height, ExtendedColorType::Rgba8)
+                .unwrap();
+            encoded
+        }
+
+        let root = std::env::temp_dir().join(format!("history-png-guard-{}", uuid::Uuid::new_v4()));
+        let mut config = crate::host::config::AppConfig::load_readonly(&root);
+        config.persist_clipboard_history = true;
+        let db = Arc::new(Database::open(&config.db_path()).unwrap());
+        let settings = Arc::new(Configuration::new(config));
+        let history = HistoryState::new(db.clone(), root.clone(), 64, settings);
+
+        // 1. 20000 × 20000 解压炸弹必须被拒绝且不得落盘。
+        let bomb = synthetic_png_header(20_000, 20_000);
+        assert_eq!(
+            image::ImageReader::with_format(std::io::Cursor::new(&bomb), image::ImageFormat::Png)
+                .into_dimensions()
+                .unwrap(),
+            (20_000, 20_000)
+        );
+        let err = history.persist_local_clipboard_png(&bomb).err().unwrap();
+        assert!(
+            err.to_string().contains("RGBA size exceeds limit"),
+            "应命中 RGBA 像素上限校验，实际错误：{err}"
+        );
+        assert!(!root.join("clipboard_images").exists());
+
+        // 2. 1920 × 1080 纯色 PNG 压缩后远小于 256 KiB，但尺寸超 320 × 320，缩略图必须下采样。
+        let hd_png = encode_solid_png(1920, 1080);
+        assert!(hd_png.len() < 256 * 1024);
+        let hd_persisted = history.persist_local_clipboard_png(&hd_png).unwrap();
+        assert!(!hd_persisted.thumbnail.is_empty());
+        let (tw, th) = image::ImageReader::with_format(
+            std::io::Cursor::new(&hd_persisted.thumbnail),
+            image::ImageFormat::Png,
+        )
+        .into_dimensions()
+        .unwrap();
+        assert!(tw <= 320 && th <= 320, "缩略图尺寸应不超过 320x320，实际 {tw}x{th}");
+        assert_eq!((tw, th), (320, 180));
+
+        // 3. <= 320 × 320 且 <= 256 KiB 的小图原样直通。
+        let small_png = encode_solid_png(200, 120);
+        let small_persisted = history.persist_local_clipboard_png(&small_png).unwrap();
+        assert_eq!(small_persisted.thumbnail, small_png);
 
         drop(history);
         drop(db);

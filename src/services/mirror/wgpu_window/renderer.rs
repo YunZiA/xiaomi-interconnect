@@ -92,6 +92,8 @@ impl WgpuMirrorRenderer {
             raw_display_handle: Some(raw_display),
             raw_window_handle: raw_window,
         };
+        // SAFETY: 调用方保证 `raw_display` 与 `raw_window` 在 `WgpuMirrorRenderer` 整个生命周期内保持有效，
+        // 且平台窗口在释放本渲染器之后才销毁底层原生窗口句柄。
         let surface = unsafe { instance.create_surface_unsafe(target)? };
 
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {

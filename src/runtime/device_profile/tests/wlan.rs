@@ -171,7 +171,10 @@ fn macbook_prefers_authenticated_wlan_over_ble_and_never_sends_to_a_stale_identi
     let path = fixture.root.join("fixture.bin");
     std::fs::write(&path, b"fixture").unwrap();
     let meta = FileTransferEngine::prepare_outbound_meta(&path, "fixture-task").unwrap();
-    let error = runtime.send_mishare_to_device(&path, &meta, &id).unwrap_err();
+    runtime
+        .set_wifi_direct_mode(DeviceMode::MacBook, WifiDirectMode::LanOnly)
+        .unwrap();
+    let error = runtime.send_mishare_to_device(&path, &meta, &id, None).unwrap_err();
     assert!(error.to_string().contains("同一局域网"), "{error:#}");
     assert_eq!(runtime.p2p_driver.join_stats(), (0, 0));
     phone.start().unwrap();
@@ -180,7 +183,7 @@ fn macbook_prefers_authenticated_wlan_over_ble_and_never_sends_to_a_stale_identi
         assert!(!request.network_switch);
         assert!(request.reply.unwrap().decide(true));
     }));
-    let (_, route) = runtime.send_mishare_to_device(&path, &meta, &id).unwrap();
+    let (_, route) = runtime.send_mishare_to_device(&path, &meta, &id, None).unwrap();
     assert_eq!(route, "continuity_kcp");
     assert_eq!(std::fs::read(transfer.download_dir().join("fixture.bin")).unwrap(), b"fixture");
     assert_eq!(runtime.p2p_driver.join_stats(), (0, 0));
@@ -194,10 +197,76 @@ fn macbook_prefers_authenticated_wlan_over_ble_and_never_sends_to_a_stale_identi
     peer.cert_did = "fixture-wrong-cert".into();
     assert!(trusted_target(&trusted, &id, Some(peer)).is_err());
     let serial = runtime.mishare_send_lock.lock().unwrap();
-    let pending = runtime.send_mishare_files(&[path], &id).unwrap();
+    let pending = runtime.send_mishare_files(&[path], &id, Default::default()).unwrap();
     runtime.set_device_mode(DeviceMode::XiaomiPc).unwrap();
     assert!(runtime.file_transfer.is_cancelled(&pending.transfer_id));
     drop(serial);
+    phone.stop().unwrap();
+    runtime.shutdown_daemon_runtime();
+}
+
+#[test]
+fn same_lan_without_a_ble_route_uses_wlan_once_and_never_switches_wifi() {
+    use crate::services::file_transfer::engine::TransferPhase;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let fixture = Fixture::new();
+    fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
+    let runtime = fixture.open();
+    runtime.set_network_advanced_settings(DeviceMode::XiaomiPc, NetworkAdvancedSettings {
+        prefer_lan_when_concurrent: false, ..Default::default()
+    }).unwrap();
+    runtime.start_unified_service().unwrap();
+    let (phone, transfer, id, _) = phone(&fixture);
+    phone.start().unwrap();
+    connect(&runtime.engine, &phone, id);
+    // 发现与认证事件由不同线程消费，显式提供发现证据，不等待后台事件竞速。
+    let mut data = interconnect_core::sdk::ble::build_fcc0_service_data(id.to_bytes(), account_hash_for_uid(ACCOUNT), "示例手机", &[]);
+    data[2] = 1;
+    let advert = interconnect_core::sdk::ble::XiaomiBleAdvertisement::parse_fcc0(Default::default(), None, &data).unwrap();
+    runtime.engine.discovery().unwrap().record_ble_device(
+        crate::continuity::discovery::mdns::DiscoveredXiaomiDevice::from_ble_advertisement(&advert).unwrap(),
+    );
+    let target = id.to_string();
+    let confirmations = Arc::new(AtomicUsize::new(0));
+    let seen = confirmations.clone();
+    transfer.install_confirmation_handler(Arc::new(move |request| {
+        assert!(!request.network_switch);
+        let accept = seen.fetch_add(1, Ordering::SeqCst) == 0;
+        assert!(request.reply.unwrap().decide(accept));
+    }));
+    // 同一手机已有真实 WLAN 会话，但没有获准的蓝牙端点。主动直连不能把文件交给 WLAN。
+    let explicit = crate::host::device_profile::MiShareSendMode::P2pOnly {
+        device_mode: DeviceMode::XiaomiPc, account_generation: runtime.account_session_generation(),
+    };
+    let direct_path = fixture.root.join("direct-only.bin");
+    std::fs::write(&direct_path, b"fixture-direct").unwrap();
+    let error = runtime.send_mishare_files(&[direct_path], &target, explicit).err().unwrap();
+    assert_eq!(error.code, "mishare_direct_unavailable");
+    assert!(error.message.contains("蓝牙"));
+    assert_eq!(confirmations.load(Ordering::SeqCst), 0);
+    assert!(!transfer.download_dir().join("direct-only.bin").exists());
+    // 下一批普通发送仍能复用原会话，拒绝和取消不产生多余请求。
+    for (name, expected) in [("accepted.bin", TransferPhase::Completed), ("rejected.bin", TransferPhase::Failed),
+        ("cancelled.bin", TransferPhase::Cancelled)] {
+        let path = fixture.root.join(name);
+        std::fs::write(&path, b"fixture-wlan").unwrap();
+        let meta = FileTransferEngine::prepare_outbound_meta(&path, name).unwrap();
+        runtime.file_transfer.begin_outbound_progress(&meta);
+        if expected == TransferPhase::Cancelled { runtime.file_transfer.request_cancel(name); }
+        let result = runtime.send_mishare_to_device(&path, &meta, &target, None);
+        if expected == TransferPhase::Completed {
+            assert_eq!(result.unwrap().1, "continuity_kcp");
+            assert_eq!(std::fs::read(transfer.download_dir().join(name)).unwrap(), b"fixture-wlan");
+        } else {
+            assert!(result.is_err());
+            assert!(!transfer.download_dir().join(name).exists());
+        }
+        assert_eq!(runtime.file_transfer.get_progress(name).unwrap().phase, expected);
+    }
+    assert_eq!(confirmations.load(Ordering::SeqCst), 2);
+    assert_eq!(runtime.wifi_direct_mode(), WifiDirectMode::ConcurrentOnly);
+    assert_eq!(runtime.p2p_driver.join_stats(), (0, 0));
     phone.stop().unwrap();
     runtime.shutdown_daemon_runtime();
 }
@@ -797,7 +866,7 @@ fn type4_lan_p2p_cast_takeover_recovers_after_peer_aborts_first_attempt_during_p
             panic!(
                 "首轮被对端拆链后，第 2 次同网 52020 拦截必须触发第 2 轮反向 WLAN 接管: {err}; cast_state={:?}; last_error={:?}; live_lease={}",
                 runtime.plugin_host.cast.current_state_for(&phone_id.to_string()),
-                runtime.last_error.lock().unwrap().clone(),
+                runtime.last_error.lock().clone(),
                 runtime.plugin_host.mirror_cast.has_live_signaling_lease_for(&phone_id.to_string()),
             )
         });
@@ -819,5 +888,41 @@ fn type4_lan_p2p_cast_takeover_recovers_after_peer_aborts_first_attempt_during_p
 
     runtime.plugin_host.cast.stop_device(&phone_id.to_string());
     phone_engine.stop().unwrap();
+    runtime.shutdown_daemon_runtime();
+}
+
+#[test]
+fn lan_only_mode_blocks_p2p_and_ble_fallback_for_xiaomi_pc_outbound() {
+    use crate::continuity::discovery::mdns::DiscoveredXiaomiDevice;
+    use interconnect_core::sdk::ble::{build_fcc0_service_data, XiaomiBleAdvertisement};
+
+    let fixture = Fixture::new();
+    fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
+    let runtime = fixture.open();
+    runtime
+        .set_wifi_direct_mode(DeviceMode::XiaomiPc, WifiDirectMode::LanOnly)
+        .unwrap();
+    runtime.start_unified_service().unwrap();
+
+    let (_, _, phone_id, _) = phone(&fixture);
+    let id = phone_id.to_string();
+    let discovery = runtime.engine.discovery().unwrap();
+    let mut data = build_fcc0_service_data(
+        phone_id.to_bytes(),
+        account_hash_for_uid(ACCOUNT),
+        "示例手机",
+        &[],
+    );
+    data[2] = 1;
+    let advert = XiaomiBleAdvertisement::parse_fcc0(Default::default(), None, &data).unwrap();
+    discovery.record_ble_device(DiscoveredXiaomiDevice::from_ble_advertisement(&advert).unwrap());
+
+    let path = fixture.root.join("lan-only.bin");
+    std::fs::write(&path, b"fixture-lan-only").unwrap();
+    let meta = FileTransferEngine::prepare_outbound_meta(&path, "fixture-lan-only").unwrap();
+    let err = runtime.send_mishare_to_device(&path, &meta, &id, None).unwrap_err();
+    assert!(err.to_string().contains("仅使用局域网"), "{err:#}");
+    assert_eq!(runtime.p2p_driver.join_stats(), (0, 0));
+
     runtime.shutdown_daemon_runtime();
 }

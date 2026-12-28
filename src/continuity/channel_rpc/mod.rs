@@ -28,7 +28,7 @@ pub use interconnect_core::sdk::protocol::channel_rpc::wire_packet::*;
 pub use interconnect_core::sdk::protocol::channel_rpc::{
     EncryptedChannelStream,
     is_kcp_timeout, ChannelResponse,
-    ChannelStreamPayload, SocketPoll, SocketRpcHandler,
+    ChannelStreamPayload, ChannelStreamSource, SocketPoll, SocketRpcHandler,
     BUSINESS_PACKET_TIMEOUT, CHANNEL_FILE_BLOCK_TIMEOUT, CHANNEL_FILE_DATA_CHUNK_LEN,
     CHANNEL_PROTOCOL_EXTERNAL_DATA,
     CHANNEL_PROTOCOL_RESPONSE_CREATE_PROXY_CHANNEL, CHANNEL_PROTOCOL_RESPONSE_PEER_PORT,

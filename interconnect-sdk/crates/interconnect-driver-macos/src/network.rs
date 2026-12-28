@@ -8,41 +8,36 @@ use interconnect_core::driver_api::network::{
     macos_networksetup_join_args, macos_networksetup_output_error, parse_macos_wifi_device,
     LocalInterfaceInfo, NetworkInterfaceInfo, WifiJoinRequest,
 };
-use objc2::msg_send;
-use objc2::rc::autoreleasepool;
-use objc2::runtime::{AnyClass, AnyObject, Bool};
 use std::collections::BTreeMap;
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::CStr;
 use std::net::Ipv4Addr;
 use std::process::{Command, Output, Stdio};
 use std::ptr;
 use std::time::{Duration, Instant};
 
-#[link(name = "CoreWLAN", kind = "framework")]
-extern "C" {}
-
 /// 枚举可用的非回环 IPv4 接口，不识别上层线路介质。
 pub fn ipv4_interfaces() -> anyhow::Result<Vec<LocalInterfaceInfo>> {
     let mut head: *mut libc::ifaddrs = ptr::null_mut();
-    // 安全性：getifaddrs 返回由 libc 持有的链表，函数退出前统一通过 freeifaddrs 释放。
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+    // SAFETY: `head` 为有效可写输出指针；`getifaddrs` 返回由 libc 分配的链表，函数返回前统一由 `freeifaddrs` 释放。
+    let rc = unsafe { libc::getifaddrs(&mut head) };
+    if rc != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     let mut interfaces = Vec::new();
     let mut current = head;
     while !current.is_null() {
-        // 安全性：current 指向 getifaddrs 返回链表中的有效节点。
+        // SAFETY: `current` 指向 `getifaddrs` 返回链表中的有效节点，且在 `freeifaddrs` 之前保持只读有效。
         let entry = unsafe { &*current };
         current = entry.ifa_next;
         if entry.ifa_addr.is_null() {
             continue;
         }
-        // macOS 上 sa_family 为 u8，转换为 i32 后与 AF_INET 比较。
+        // SAFETY: `entry.ifa_addr` 非空且指向有效 `sockaddr` 头部，读取 `sa_family` 字段安全。
         let family = unsafe { (*entry.ifa_addr).sa_family as i32 };
         if family != libc::AF_INET {
             continue;
         }
-        // 安全性：已确认地址族为 AF_INET，可按 sockaddr_in 读取 IPv4 地址。
+        // SAFETY: 已确认地址族为 `AF_INET`，`entry.ifa_addr` 按 `sockaddr_in` 布局只读访问安全。
         let address = unsafe { &*(entry.ifa_addr as *const libc::sockaddr_in) };
         let raw = u32::from_be(address.sin_addr.s_addr);
         let ipv4 = Ipv4Addr::from(raw);
@@ -52,7 +47,7 @@ pub fn ipv4_interfaces() -> anyhow::Result<Vec<LocalInterfaceInfo>> {
         if entry.ifa_name.is_null() {
             continue;
         }
-        // 安全性：ifa_name 为以 NUL 结尾的 C 字符串。
+        // SAFETY: `entry.ifa_name` 非空且由 `getifaddrs` 保证为以 NUL 结尾的 C 字符串。
         let name = unsafe { CStr::from_ptr(entry.ifa_name) }
             .to_string_lossy()
             .into_owned();
@@ -63,7 +58,7 @@ pub fn ipv4_interfaces() -> anyhow::Result<Vec<LocalInterfaceInfo>> {
         let netmask = if entry.ifa_netmask.is_null() {
             Ipv4Addr::UNSPECIFIED
         } else {
-            // 安全性：IPv4 接口的 ifa_netmask 采用 sockaddr_in 布局。
+            // SAFETY: 当前接口地址族已确认为 `AF_INET`，非空 `ifa_netmask` 采用 `sockaddr_in` 布局。
             let mask = unsafe { &*(entry.ifa_netmask as *const libc::sockaddr_in) };
             Ipv4Addr::from(u32::from_be(mask.sin_addr.s_addr))
         };
@@ -75,7 +70,7 @@ pub fn ipv4_interfaces() -> anyhow::Result<Vec<LocalInterfaceInfo>> {
             point_to_point: flags & libc::IFF_POINTOPOINT != 0,
         });
     }
-    // 安全性：释放 getifaddrs 分配的整个链表。
+    // SAFETY: `head` 为本次 `getifaddrs` 成功返回的链表头指针，且此后不再解引用任何节点。
     unsafe { libc::freeifaddrs(head) };
     Ok(interfaces)
 }
@@ -83,19 +78,21 @@ pub fn ipv4_interfaces() -> anyhow::Result<Vec<LocalInterfaceInfo>> {
 /// 枚举所有原生接口名与点对点标记，包括尚无 IPv4 地址的接口。
 pub fn network_interfaces() -> anyhow::Result<Vec<NetworkInterfaceInfo>> {
     let mut head: *mut libc::ifaddrs = ptr::null_mut();
-    // 安全性：getifaddrs 返回由 libc 持有的链表，函数退出前通过 freeifaddrs 释放。
-    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+    // SAFETY: `head` 为有效可写输出指针；`getifaddrs` 返回由 libc 分配的链表，函数返回前统一由 `freeifaddrs` 释放。
+    let rc = unsafe { libc::getifaddrs(&mut head) };
+    if rc != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
     let mut entries: BTreeMap<String, bool> = BTreeMap::new();
     let mut current = head;
     while !current.is_null() {
-        // 安全性：链表在 freeifaddrs 前有效，接口名称由 libc 持有。
+        // SAFETY: `current` 指向 `getifaddrs` 返回链表中的有效节点，在 `freeifaddrs` 前只读有效。
         let entry = unsafe { &*current };
         current = entry.ifa_next;
         if entry.ifa_name.is_null() {
             continue;
         }
+        // SAFETY: `entry.ifa_name` 非空且由 `getifaddrs` 保证为以 NUL 结尾的 C 字符串。
         let name = unsafe { CStr::from_ptr(entry.ifa_name) }
             .to_string_lossy()
             .into_owned();
@@ -105,6 +102,7 @@ pub fn network_interfaces() -> anyhow::Result<Vec<NetworkInterfaceInfo>> {
             .and_modify(|existing| *existing |= point_to_point)
             .or_insert(point_to_point);
     }
+    // SAFETY: `head` 为本次 `getifaddrs` 成功返回的链表头指针，且此后不再解引用任何节点。
     unsafe { libc::freeifaddrs(head) };
     Ok(entries
         .into_iter()
@@ -117,85 +115,12 @@ pub fn network_interfaces() -> anyhow::Result<Vec<NetworkInterfaceInfo>> {
 
 /// 查询当前首选 Wi-Fi 接口的 SSID；macOS 14+ 缺少定位权限、未连接 Wi-Fi 或读取失败时返回 `None`。
 pub fn preferred_lan_ssid() -> Option<String> {
-    autoreleasepool(|_| {
-        let cls = AnyClass::get(c"CWWiFiClient")?;
-        // 安全性：CoreWLAN 框架已链接，sharedWiFiClient/interface/ssid 均为标准只读选择器。
-        let client: *mut AnyObject = unsafe { msg_send![cls, sharedWiFiClient] };
-        if client.is_null() {
-            return None;
-        }
-        let iface: *mut AnyObject = unsafe { msg_send![client, interface] };
-        if iface.is_null() {
-            return None;
-        }
-        let ssid_obj: *mut AnyObject = unsafe { msg_send![iface, ssid] };
-        if ssid_obj.is_null() {
-            return None;
-        }
-        let utf8: *const c_char = unsafe { msg_send![ssid_obj, UTF8String] };
-        if utf8.is_null() {
-            return None;
-        }
-        let ssid = unsafe { CStr::from_ptr(utf8) }
-            .to_string_lossy()
-            .trim()
-            .to_owned();
-        (!ssid.is_empty()).then_some(ssid)
-    })
-}
-
-fn nsstring_from_str(value: &str) -> Option<*mut AnyObject> {
-    let cstr = CString::new(value).ok()?;
-    let cls = AnyClass::get(c"NSString")?;
-    // 安全性：在 autoreleasepool 内构造自动释放的 NSString，指针不逃逸当前调用。
-    let obj: *mut AnyObject = unsafe { msg_send![cls, stringWithUTF8String: cstr.as_ptr()] };
-    (!obj.is_null()).then_some(obj)
-}
-
-fn nserror_description(err: *mut AnyObject) -> String {
-    if err.is_null() {
-        return "未知 CoreWLAN 错误".to_owned();
-    }
-    let desc: *mut AnyObject = unsafe { msg_send![err, localizedDescription] };
-    if desc.is_null() {
-        return "CoreWLAN 操作失败".to_owned();
-    }
-    let utf8: *const c_char = unsafe { msg_send![desc, UTF8String] };
-    if utf8.is_null() {
-        return "CoreWLAN 操作失败".to_owned();
-    }
-    unsafe { CStr::from_ptr(utf8) }
-        .to_string_lossy()
-        .trim()
-        .to_owned()
+    crate::corewlan::with_default_interface(|iface| iface.ssid()).flatten()
 }
 
 /// 读取当前首选 Wi-Fi 接口的 BSD 名称（例如 `en0`），避免硬编码。
 fn corewlan_wifi_interface_name() -> Option<String> {
-    autoreleasepool(|_| {
-        let cls = AnyClass::get(c"CWWiFiClient")?;
-        let client: *mut AnyObject = unsafe { msg_send![cls, sharedWiFiClient] };
-        if client.is_null() {
-            return None;
-        }
-        let iface: *mut AnyObject = unsafe { msg_send![client, interface] };
-        if iface.is_null() {
-            return None;
-        }
-        let name_obj: *mut AnyObject = unsafe { msg_send![iface, interfaceName] };
-        if name_obj.is_null() {
-            return None;
-        }
-        let utf8: *const c_char = unsafe { msg_send![name_obj, UTF8String] };
-        if utf8.is_null() {
-            return None;
-        }
-        let name = unsafe { CStr::from_ptr(utf8) }
-            .to_string_lossy()
-            .trim()
-            .to_owned();
-        (!name.is_empty()).then_some(name)
-    })
+    crate::corewlan::with_default_interface(|iface| iface.interface_name()).flatten()
 }
 
 /// 通过 CoreWLAN 扫描指定 SSID 并尝试关联。
@@ -205,63 +130,18 @@ fn corewlan_try_associate(
     password: &str,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<bool, String> {
-    autoreleasepool(|_| {
-        let Some(cls) = AnyClass::get(c"CWWiFiClient") else {
-            return Err("CoreWLAN 不可用".to_owned());
-        };
-        let client: *mut AnyObject = unsafe { msg_send![cls, sharedWiFiClient] };
-        if client.is_null() {
-            return Err("无法获取 CWWiFiClient".to_owned());
-        }
-        let iface: *mut AnyObject = unsafe { msg_send![client, interface] };
-        if iface.is_null() {
-            return Err("未检测到可用的 macOS Wi-Fi 接口".to_owned());
-        }
-        let Some(ssid_ns) = nsstring_from_str(ssid) else {
-            return Err("热点 SSID 包含非法空字符".to_owned());
-        };
-        let mut scan_err: *mut AnyObject = ptr::null_mut();
-        // 安全性：scanForNetworksWithName:error: 返回自动释放的 NSSet<CWNetwork>。
-        let networks: *mut AnyObject =
-            unsafe { msg_send![iface, scanForNetworksWithName: ssid_ns, error: &mut scan_err] };
-        if networks.is_null() {
-            return if !scan_err.is_null() {
-                Err(nserror_description(scan_err))
-            } else {
-                Ok(false)
-            };
-        }
-        let network: *mut AnyObject = unsafe { msg_send![networks, anyObject] };
-        if network.is_null() {
+    crate::corewlan::with_default_interface(|iface| {
+        let networks = iface.scan_for_networks(ssid, false)?;
+        let Some(network) = networks.into_iter().next() else {
             return Ok(false);
-        }
-        let pwd_ns = if password.is_empty() {
-            ptr::null_mut()
-        } else {
-            match nsstring_from_str(password) {
-                Some(ns) => ns,
-                None => return Err("热点密码包含非法空字符".to_owned()),
-            }
         };
-        let mut assoc_err: *mut AnyObject = ptr::null_mut();
         if is_cancelled() {
             return Err("连接热点 Wi-Fi 已取消".into());
         }
-        // 安全性：CoreWLAN associateToNetwork:password:error: 返回 ObjC BOOL（objc2::runtime::Bool）。
-        let ok: Bool = unsafe {
-            msg_send![
-                iface,
-                associateToNetwork: network,
-                password: pwd_ns,
-                error: &mut assoc_err
-            ]
-        };
-        if ok.as_bool() {
-            Ok(true)
-        } else {
-            Err(nserror_description(assoc_err))
-        }
+        iface.associate(network, password)?;
+        Ok(true)
     })
+    .unwrap_or_else(|| Err("未检测到可用的 macOS Wi-Fi 接口".to_owned()))
 }
 
 fn run_command_bounded(

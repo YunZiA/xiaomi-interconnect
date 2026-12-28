@@ -11,6 +11,7 @@
 > - `src/host/notify.rs`：系统桌面通知推送（`notify-rust`）、验证码提取与操作按钮
 > - `src/host/notify/phone.rs`：来源应用名称映射、手机通知标题与应用图片
 > - `src/host/notify/freedesktop.rs`：Linux 通知的持久 D-Bus 发送连接、标准通知参数和动作信号
+> - `src/host/notify/win_toast.rs`：Windows 手机通知的原生 WinRT Toast 投递（`appLogoOverride` 小方图标与显式静音）
 > - `src/gpui_app/views/notifications_view.rs`：主工作台「通知流转」历史记录列表、快捷复制与清空操作
 
 ---
@@ -212,7 +213,7 @@ com.xingin.xhs, com.eg.android.AlipayGphone, tv.danmaku.bili
    - 单个包名失败后进入 `FAILURE_COOLDOWN`（10 分钟）冷却，冷却期内不再重试。
 4. **隐私边界**：图标查询只发送包名字符串，不携带用户 ID、设备信息或通知正文。
 5. **系统弹窗**只展示标题和正文预览，不附加设备名或应用来源行。缺少标题时用应用名，未知应用的包名以「手机通知」代替。预览与标题相同时省略预览。只有标题和截断后的预览都未显示验证码时，才补上验证码。
-6. **图标和分组**仍归属「小米互联」。有缓存时使用来源应用图标，Linux 同时发送 `app_icon` 和 `image-path`，后者供 GNOME 46 显示通知内容图片。无缓存时使用小米互联图标，不等待下载、不补发重复通知。
+6. **图标和分组**仍归属「小米互联」。有缓存时使用来源应用图标，Linux 同时发送 `app_icon` 和 `image-path`，后者供 GNOME 46 显示通知内容图片；Windows 通过原生 WinRT Toast 的 `appLogoOverride` 将图标显示在标题左侧（方形小图标），不发送正文大图，避免 `notify-rust` 的 `image-path` 在 Windows 上触发通栏大图布局。无缓存时使用小米互联图标，不等待下载、不补发重复通知。
 7. **历史列表**只在缺少图标且标题与应用名不同的情况下补充应用标签，未知应用保留完整包名。仅当查看全部设备且历史中有多个通知来源设备时，卡片才显示设备名。
 
 
@@ -233,7 +234,7 @@ com.xingin.xhs, com.eg.android.AlipayGphone, tv.danmaku.bili
 
 ### Linux 系统通知的连接生命周期
 
-Linux 的手机通知、剪贴板与互传提示共用一条进程持有的会话 D-Bus 连接，每条通知仍创建独立 ID。通知发送返回后释放临时句柄，不会关闭发送连接；互传通知的点击及关闭信号按通知 ID 分发，避免其他通知触发错误的打开动作。由于 GNOME Shell 会忽略 `Notify` 请求的 `expire_timeout` 参数且在键鼠空闲超过 1 秒时不会自动隐藏横幅，客户端会在 `Notify` 返回 ID 后按 `Timeout::Milliseconds`（如 3500 ms / 8000 ms）在共享异步运行时上定时调用 `CloseNotification(id)` 自动关闭通知（同时收起横幅、移除通知中心条目并结束未点击的 `wait_for_action` 监听）。Windows 继续使用 notify-rust 后端。
+Linux 的手机通知、剪贴板与互传提示共用一条进程持有的会话 D-Bus 连接，每条通知仍创建独立 ID。通知发送返回后释放临时句柄，不会关闭发送连接；互传通知的点击及关闭信号按通知 ID 分发，避免其他通知触发错误的打开动作。由于 GNOME Shell 会忽略 `Notify` 请求的 `expire_timeout` 参数且在键鼠空闲超过 1 秒时不会自动隐藏横幅，客户端会在 `Notify` 返回 ID 后按 `Timeout::Milliseconds`（如 3500 ms / 8000 ms）在共享异步运行时上定时调用 `CloseNotification(id)` 自动关闭通知（同时收起横幅、移除通知中心条目并结束未点击的 `wait_for_action` 监听）。Windows 手机通知通过 `tauri-winrt-notification` 直接构造原生 WinRT Toast（`appLogoOverride` 小图标与显式静音），剪贴板与互传等其余 Windows 通知继续沿用 `notify-rust` 后端。
 
 本机 GNOME 46 的 `FdoNotificationDaemonSource._onNameVanished` 会在识别到应用的通知发送者离线时销毁来源。因此，通知方法返回成功不等于用户看到了横幅：若每次发送后立即关闭连接，横幅和通知中心记录仍可能立即消失。该行为已与本机安装的 Shell 代码核对，来源见 [GNOME 46 通知守护实现](https://gitlab.gnome.org/GNOME/gnome-shell/-/blob/gnome-46/js/ui/notificationDaemon.js)。发送格式遵守 [freedesktop 通知规范](https://specifications.freedesktop.org/notification/latest-single/)，不改变系统免打扰或用户通知开关。
 

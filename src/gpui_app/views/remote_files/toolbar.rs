@@ -3,8 +3,9 @@
 use super::{NameEdit, PageLayout, RemoteFilesView, ThemePalette, WorkspacePage};
 use crate::application_api::RemoteDeviceFileState;
 use crate::gpui_app::components::{
-    ui_icon_button, ui_popover_surface, ToolHint, FONT_MD, RADIUS_CARD, RADIUS_MD,
+    ui_icon_button, ui_popover_surface, IconButtonExt, FONT_MD, RADIUS_CARD, RADIUS_MD,
 };
+use crate::i18n::tr;
 use gpui::{div, prelude::*, px, svg, Context, Div, Role, Stateful};
 
 mod devices;
@@ -26,6 +27,7 @@ impl RemoteFilesView {
         &self,
         device_name: String,
         active_state: Option<&RemoteDeviceFileState>,
+        can_upload: bool,
         palette: ThemePalette,
         cx: &Context<Self>,
     ) -> Div {
@@ -37,20 +39,34 @@ impl RemoteFilesView {
             };
             ui_icon_button(id, icon, tint, palette)
                 .debug_selector(move || id.into())
-                .role(Role::Button)
-                .aria_label(label)
-                .tooltip(move |_, cx| cx.new(|_| ToolHint(label.into(), palette)).into())
+                .with_hint(label, palette)
         };
-        let open = self.toolbar_menu == Some(ToolbarMenu::Add);
-        let active = open || matches!(self.name_edit, Some(NameEdit::Create { .. }));
-        let add = button("rf-add", "icons/plus.svg", "上传文件或新建文件夹", active)
-            .aria_expanded(open)
-            .when(active, |button| button.bg(palette.accent_bg))
-            .on_click(cx.listener(|this, _, _, cx| this.open_toolbar_menu(ToolbarMenu::Add, cx)));
+        let open = can_upload && self.toolbar_menu == Some(ToolbarMenu::Add);
+        let active = open || (can_upload && matches!(self.name_edit, Some(NameEdit::Create { .. })));
+        let add = button(
+            "rf-add",
+            "icons/plus.svg",
+            if can_upload {
+                tr("上传文件或新建文件夹", "Upload files or create folder")
+            } else {
+                tr(
+                    "暂无可用设备，无法上传或新建",
+                    "No available device to upload or create folder",
+                )
+            },
+            active,
+        )
+        .aria_expanded(open)
+        .when(!can_upload, |button| button.opacity(0.45).cursor_default())
+        .when(can_upload, |button| {
+            button
+                .when(active, |button| button.bg(palette.accent_bg))
+                .on_click(cx.listener(|this, _, _, cx| this.open_toolbar_menu(ToolbarMenu::Add, cx)))
+        });
         let refresh = button(
             "rf-refresh",
             "icons/refresh.svg",
-            "刷新文件列表",
+            tr("刷新文件列表", "Refresh file list"),
             self.remote_file_loading,
         )
         .on_click(cx.listener(|this, _, _, cx| this.reload_current_query(cx)));
@@ -72,12 +88,14 @@ impl RemoteFilesView {
         &self,
         devices: Vec<(String, String)>,
         selected: &str,
+        can_upload: bool,
         palette: ThemePalette,
         cx: &Context<Self>,
     ) -> Option<Stateful<Div>> {
         Some(match self.toolbar_menu? {
             ToolbarMenu::Devices => self.device_menu(devices, selected, palette, cx),
-            ToolbarMenu::Add => self.add_menu(selected, palette, cx),
+            ToolbarMenu::Add if can_upload => self.add_menu(selected, palette, cx),
+            ToolbarMenu::Add => return None,
         })
     }
 
@@ -108,18 +126,21 @@ impl RemoteFilesView {
                 .child(label)
         };
         let upload_device = selected.to_owned();
-        let upload = item("rf-upload", "icons/upload.svg", "上传文件").on_click(cx.listener(
-            move |this, _, _, cx| {
+        let upload = item("rf-upload", "icons/upload.svg", tr("上传文件", "Upload Files"))
+            .on_click(cx.listener(move |this, _, _, cx| {
                 this.close_popovers(cx);
                 this.pick_and_upload_remote_file(upload_device.clone(), cx);
-            },
-        ));
+            }));
         let device = selected.to_owned();
         let creating = matches!(self.name_edit, Some(NameEdit::Create { .. }));
         let folder = if creating {
-            item("rf-mkdir", "icons/close.svg", "取消新建")
+            item("rf-mkdir", "icons/close.svg", tr("取消新建", "Cancel"))
         } else {
-            item("rf-mkdir", "icons/folder_plus.svg", "新建文件夹")
+            item(
+                "rf-mkdir",
+                "icons/folder_plus.svg",
+                tr("新建文件夹", "New Folder"),
+            )
         }
         .on_click(cx.listener(move |this, _, window, cx| {
             this.close_popovers(cx);

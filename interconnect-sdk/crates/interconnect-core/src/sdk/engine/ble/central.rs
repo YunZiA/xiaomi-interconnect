@@ -6,7 +6,6 @@ use crate::{
     netbus::peer::ShortDeviceId,
     sdk::{EngineEvent, MediumKind},
     session::{ble_central::connect_authenticated_ble_tracked, identity::IdentityStores},
-    util::lock_policy::lock_required,
 };
 use anyhow::{ensure, Context, Result};
 
@@ -18,7 +17,7 @@ impl EngineInner {
     ) -> Result<()> {
         let started = std::time::Instant::now();
         stop.check()?;
-        let snapshot = lock_required(&self.host_snapshot, "宿主身份快照")?.clone();
+        let snapshot = self.host_snapshot.lock()?.clone();
         ensure!(snapshot.account.as_ref().is_some_and(|account| account.user_id == authenticated.identity.uid), "BLE 本机认证账号已失效");
         let identity_revision = snapshot.identity_revision;
         let current = || !stop.is_stopped() && sessions.is_active() && manager.is_active()
@@ -28,13 +27,13 @@ impl EngineInner {
         ensure!(current(), "BLE 运行代次已结束");
         // 认证网络等待期间不锁住共享存储；独立快照内部的持久化提交由 StopToken 串行化。
         let mut stores = IdentityStores::load_for_generation(authenticated.paths.clone(), &authenticated.identity, stop.clone())?;
-        let local_info = lock_required(&authenticated.published, "运行代次身份属性")?.1.clone();
+        let local_info = authenticated.published.lock()?.1.clone();
         let mut connection = crate::util::async_rt::block_on_borrowed(connect_authenticated_ble_tracked(
             &manager, endpoint, &authenticated.identity, &local_info, &mut stores, &self.p2p, &stop, expected, Duration::from_secs(20),
             &|| task.authenticating(),
         ))?;
         stop.check()?;
-        lock_required(&authenticated.stores, "运行代次可信存储")?.reload_from_disk(&authenticated.identity)?;
+        authenticated.stores.lock()?.reload_from_disk(&authenticated.identity)?;
         let verified = connection.peer().clone();
         let peer = connection.peer_identity().context("BLE 认证缺少证书路由身份")?;
         ensure!(self.host.allow_peer_connect(&peer), "宿主拒绝 BLE 已认证对端");
@@ -49,14 +48,14 @@ impl EngineInner {
         self.events.message_center_ready(generation, peer.clone(), MediumKind::Ble);
         let result = (|| -> Result<()> {
             while active() && connection.is_active() {
-                let local_info = lock_required(&authenticated.published, "运行代次身份属性")?.1.clone();
+                let local_info = authenticated.published.lock()?.1.clone();
                 if let Some(metadata) = crate::util::async_rt::block_on_borrowed(connection.poll_with_topics(
                     &local_info, &self.topics, registration.claim_topics(), &active,
                 ))? {
                     if active() { self.events.peer_metadata_updated(generation, peer.clone(), MediumKind::Ble, metadata); }
                 }
                 if let Some(key) = connection.take_authenticated_adv_key().filter(|_| active()) {
-                    lock_required(&authenticated.stores, "运行代次可信存储")?.record_authenticated_adv_key(&authenticated.identity, &verified, key)?;
+                    authenticated.stores.lock()?.record_authenticated_adv_key(&authenticated.identity, &verified, key)?;
                 }
             }
             Ok(())

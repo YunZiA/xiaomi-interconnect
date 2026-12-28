@@ -1,7 +1,7 @@
 # GPUI 表单焦点与 Tab 导航
 
-> 适用范围：主工作窗口（`workspace/window.rs` 根节点、`LoginView` 登录表单及 `ControlCenterModal` 设置弹窗）及 MiShare 接收确认窗（`views/mishare_window/confirm_window.rs`）。
-> 实现位置：`src/gpui_app/components/focus.rs`、`src/gpui_app/components/text_input.rs`
+> 适用范围：主工作窗口（`workspace/window.rs` 根节点、`LoginView` 登录表单、`ControlCenterModal` 设置弹窗、各类模态对话框）及 MiShare 接收确认窗（`views/mishare_window/confirm_window.rs`）。
+> 实现位置：`src/gpui_app/components/focus.rs`、`src/gpui_app/components/modal.rs`、`src/gpui_app/components/text_input.rs`
 
 ---
 
@@ -83,6 +83,23 @@ div()
 | 登录表单（LoginView） | 10 | 已接入 |
 | 设置弹窗（ControlCenterModal） | 20 | 已接入；本机名称输入框使用局部 tab_index(4) |
 | MiShare 确认窗口 | 30 | 已接入（配合 `MiShareConfirm` key context 支持 `Enter` 接受/打开文件、`Esc`/`Ctrl+W` 关闭） |
+| 云服务可信设备验证弹窗（CloudAuth） | 40 | 已接入 `focus_trap_scope` + `ui_modal_dialog`；6 位验证码输入框自动获焦并支持回车直接校验 |
+| 云相册回收站永久删除确认弹窗（GalleryPurge） | 50 | 已接入 `ui_confirm_dialog`（内置 `focus_trap_scope` + `ui_modal_dialog` + `ui_a11y_inert` 底层隔离） |
+
+### 3.2.1 模态焦点陷阱与底层无障碍隔离（`focus_trap_scope` + `ui_a11y_inert`）
+
+模态弹窗打开时，除了视觉遮罩外，还必须满足两项键盘与无障碍约束：
+
+1. **焦点陷阱（`focus_trap_scope` / `focus_trap_scope_with_context`）**：
+   - 在模态容器上调用 `.focus_trap_scope(group_index, &trap_handle, cx)`。
+   - 内部自动挂载 `.track_focus(&trap_handle.clone().tab_stop(false))` 并拦截 `FocusNext` / `FocusPrev`（阻止冒泡）。
+   - 每次 `Tab` / `Shift+Tab` 步进后若越出 `trap_handle` 子树，会在最多 64 步内回绕回子树内；若子树内无可用子 tab stop，则回退聚焦 `trap_handle`。
+2. **底层辅助功能惰性化（`ui_a11y_inert`）与对话框语义（`ui_modal_dialog` / `ui_confirm_dialog`）**：
+   - 使用 `ui_a11y_inert(id, modal_open, base_view)` 包裹底层主工作区：`modal_open == false` 时零布局包装透传；`modal_open == true` 时写入 `Role::GenericContainer` 与 `accesskit::Node::set_hidden()`，保留视觉绘制的同时阻止屏幕阅读器穿透浏览底层控件。
+   - 模态弹窗外层使用 `ui_modal_dialog(id, label, surface)` 写入 `Role::Dialog`、无障碍名称与 `set_modal()`；外层与内部 `ui_popover_surface` 必须使用不同 `ElementId`，且内部表面不再重复设置 `.role(Role::Dialog)`。
+   - 高危二次确认（如回收站永久删除）直接使用单源原语 `ui_confirm_dialog(ConfirmDialogProps { .. }, window, cx, on_cancel, on_confirm)`，自动组合遮罩、`focus_trap_scope`、`ui_modal_dialog` 与可键盘激活的取消/确认按钮。
+3. **非文本控件接入焦点（`FocusableControlExt::focusable_control`）**：
+   - 对 `Stateful<Div>`（如弹窗按钮）调用 `.focusable_control(&handle, tab_index, focused_ring_color, window, on_activate)`，自动设置 `tab_stop(true)`、`tab_index`、2px 聚焦描边（失焦态预留透明 2px 边框防止文字跳动）以及无修饰键 `Enter` / `Space` 激活。
 
 子控件的 `tab_index` 是相对于该 scope 的局部序号，不需要全局统一编号。
 
@@ -154,11 +171,8 @@ div()
 - 只有**当前帧实际渲染**的控件会进入 Tab 顺序；切换登录阶段后无需手动清理焦点列表。
 - 不要把容器设为 tab stop；`FocusScope` 已通过 `tab_stop(false)` 排除容器自身。
 - `Tab` 动作必须在 `FocusScope` 子树内触发；如果焦点在 scope 外，应由外层 scope 或窗口根节点处理。
-- `focus_scope` 不是焦点陷阱。弹窗要求 Tab 不跑到背后的页面时，需要单独的 `FocusTrap` 设计，不能只依赖 `tab_group`。
-- 按钮、复选框、开关目前没有焦点句柄；如果后续要让它们参与 Tab，需要：
-  1. 设置 `track_focus` / `tab_stop(true)` / `tab_index(n)`
-  2. 添加焦点视觉态
-  3. 为 `Enter` / `Space` 绑定与点击等价的动作
+- `focus_scope` 仅建立局部 Tab 分组，不是焦点陷阱；模态弹窗必须使用 `focus_trap_scope`（并配合 `ui_a11y_inert` 与 `ui_modal_dialog`）防止 `Tab` 与屏幕阅读器泄漏到背后的页面。
+- 非文本交互控件（按钮、确认项等）如需参与键盘导航，统一通过 `FocusableControlExt::focusable_control` 接入 `tab_stop`、聚焦描边与 `Enter` / `Space` 激活。
 
 ---
 

@@ -36,6 +36,7 @@ fn lan_receiver_coexists_with_pc_clipboard_and_both_transfer_service_names() {
     let receiver = runtime.lan_receiver.engine().unwrap();
     assert_ne!(receiver.snapshot().wlan_endpoint, runtime.engine.snapshot().wlan_endpoint);
     assert_eq!(runtime.device_profile_state().lan_receiver, LanReceiverState::Listening);
+    assert_eq!(receiver.p2p_policy().effective_wifi_direct_mode(), WifiDirectMode::LanOnly);
     assert!(!receiver.p2p_policy().p2p_advertise_medium());
     connect(&sender, &receiver, rx_id);
     adapter.install_generation(Arc::new(OutboundClipboardHistory::new()), sender.stop_token().unwrap());
@@ -112,6 +113,58 @@ fn lan_receiver_authenticates_discovered_phone_after_quick_restart() {
         assert!(receiver.stop_token().is_none());
     }
     sender.stop().unwrap();
+    runtime.shutdown_daemon_runtime();
+}
+
+#[test]
+fn lan_receiver_stop_timeout_blocks_replacement_until_cleanup_finishes() {
+    use interconnect_core::sdk::{EngineState, SdkError, SdkErrorCode};
+    use std::sync::mpsc;
+
+    let fixture = Fixture::new();
+    fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
+    let mut config = EngineConfig::new(fixture.root.clone());
+    config.shutdown_timeout = Duration::from_millis(500);
+    let runtime = fixture.open_with_engine(config);
+    runtime.start_unified_service().unwrap();
+    let generation = runtime.account_session_generation();
+    let primary = runtime.engine.stop_token().unwrap();
+    let id = prepare_receiver(&fixture, &runtime);
+    let previous = runtime.lan_receiver.engine().unwrap();
+    let stop = previous.stop_token().unwrap();
+
+    // 占住旧代次的提交锁，让 SDK 的实际清理线程等待，直到两次启停请求都已返回。
+    std::thread::scope(|scope| {
+        let (entered, ready) = mpsc::channel();
+        let (release, resume) = mpsc::channel();
+        scope.spawn(move || {
+            stop.with_running(|| {
+                entered.send(())?;
+                resume.recv_timeout(Duration::from_secs(10))?;
+                Ok(())
+            }).unwrap();
+        });
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let error = runtime.set_lan_receiver(generation, false).unwrap_err();
+        assert_eq!(error.downcast_ref::<SdkError>().unwrap().code(), SdkErrorCode::Timeout);
+        assert_eq!(error.downcast_ref::<crate::runtime::CommandError>().unwrap().code, "lan_receiver_stopping");
+        assert_eq!(previous.snapshot().state, EngineState::Stopping);
+        assert!(runtime.lan_receiver.engine().is_none());
+        assert_eq!(runtime.device_profile_state().lan_receiver, LanReceiverState::Disabled);
+        assert!(runtime.set_lan_receiver(generation, true).is_err());
+        assert!(runtime.lan_receiver.engine().is_none());
+        assert_eq!(runtime.device_profile_state().lan_receiver, LanReceiverState::Failed);
+        assert!(runtime.lan_receiver.is_local(&id.to_string()));
+        assert!(!primary.is_stopped());
+        release.send(()).unwrap();
+    });
+
+    runtime.set_lan_receiver(generation, true).unwrap();
+    assert_eq!(previous.snapshot().state, EngineState::Stopped);
+    let next = runtime.lan_receiver.engine().unwrap();
+    assert!(!Arc::ptr_eq(&previous, &next));
+    assert_eq!(runtime.device_profile_state().lan_receiver, LanReceiverState::Listening);
+    assert!(!primary.is_stopped());
     runtime.shutdown_daemon_runtime();
 }
 

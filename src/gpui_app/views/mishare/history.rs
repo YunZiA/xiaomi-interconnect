@@ -3,12 +3,13 @@
 use super::{actions::TransferAction, MiShareView};
 use crate::application_api::MiShareTransferView;
 use crate::gpui_app::components::{
-    ui_clear_history_button, ui_section_title, ui_segmented_control, SegmentedOption,
+    ui_clear_history_button_with_scope, ui_section_title, ui_segmented_control, SegmentedOption,
     SegmentedSize, FONT_CAPTION, FONT_TITLE, PAGE_CONTROL_HEIGHT_PX, RECORD_SIDE_PADDING_PX,
 };
 use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::page_layout::PageLayout;
 use crate::gpui_app::workspace::SidebarNavItem;
+use crate::i18n::{current_locale, tr, Locale};
 use gpui::{div, prelude::*, px, Context, Div, FontWeight, Role};
 
 /// 吸顶及常规「传输记录」标题筛选栏的统一高度（逻辑像素）。
@@ -61,15 +62,19 @@ impl MiShareView {
     ) -> Div {
         let ids = if sticky {
             [
-                (HistoryFilter::All, "全部", "mishare-sticky-all"),
-                (HistoryFilter::Sent, "发送", "mishare-sticky-sent"),
-                (HistoryFilter::Received, "接收", "mishare-sticky-received"),
+                (HistoryFilter::All, tr("全部", "All"), "mishare-sticky-all"),
+                (HistoryFilter::Sent, tr("发送", "Sent"), "mishare-sticky-sent"),
+                (
+                    HistoryFilter::Received,
+                    tr("接收", "Received"),
+                    "mishare-sticky-received",
+                ),
             ]
         } else {
             [
-                (HistoryFilter::All, "全部", "mishare-all"),
-                (HistoryFilter::Sent, "发送", "mishare-sent"),
-                (HistoryFilter::Received, "接收", "mishare-received"),
+                (HistoryFilter::All, tr("全部", "All"), "mishare-all"),
+                (HistoryFilter::Sent, tr("发送", "Sent"), "mishare-sent"),
+                (HistoryFilter::Received, tr("接收", "Received"), "mishare-received"),
             ]
         };
         let options = ids
@@ -126,7 +131,7 @@ impl MiShareView {
             .items_center()
             .gap_2()
             .child(
-                ui_section_title("传输记录", palette)
+                ui_section_title(tr("传输记录", "Transfers"), palette)
                     .when(expose_selectors, |title| {
                         title.debug_selector(|| "mishare-history-title".into())
                     })
@@ -145,7 +150,7 @@ impl MiShareView {
         let left = if collapsed_at_bottom && !sticky {
             left.id("mishare-expand-history")
                 .role(Role::Button)
-                .aria_label("回到传输记录")
+                .aria_label(tr("回到传输记录", "Back to transfers"))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| this.set_expanded(false, cx)))
                 .into_any_element()
@@ -168,14 +173,24 @@ impl MiShareView {
                 } else {
                     "mishare-clear-transfers-btn"
                 };
+                let confirm_label = match current_locale() {
+                    Locale::ZhCn => format!("确认清空全部 {count} 条记录"),
+                    Locale::EnUs => format!("Clear All {count} Transfers"),
+                };
                 actions.child(
-                    ui_clear_history_button(clear_id, "清空传输记录", confirming, palette)
-                        .when(expose_selectors, |btn| {
-                            btn.debug_selector(|| "mishare-clear".into())
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.run_action(TransferAction::ClearHistory, cx);
-                        })),
+                    ui_clear_history_button_with_scope(
+                        clear_id,
+                        tr("清空传输记录", "Clear transfer history"),
+                        confirm_label,
+                        confirming,
+                        palette,
+                    )
+                    .when(expose_selectors, |btn| {
+                        btn.debug_selector(|| "mishare-clear".into())
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.run_action(TransferAction::ClearHistory, cx);
+                    })),
                 )
             });
 
@@ -267,12 +282,15 @@ impl MiShareView {
 
     pub(super) fn empty_history_section(&self, palette: ThemePalette) -> Div {
         let label = match self.filter {
-            HistoryFilter::All => "暂无传输记录",
-            HistoryFilter::Sent => "暂无发送记录",
-            HistoryFilter::Received => "暂无接收记录",
+            HistoryFilter::All => tr("暂无传输记录", "No transfers yet"),
+            HistoryFilter::Sent => tr("暂无发送记录", "No sent files"),
+            HistoryFilter::Received => tr("暂无接收记录", "No received files"),
         };
         let hint = if self.filter == HistoryFilter::All {
-            "点击上方设备，或将文件拖到设备上即可发送"
+            tr(
+                "点击上方设备，或将文件拖到设备上即可发送",
+                "Click a device above or drop files onto it to send",
+            )
         } else {
             ""
         };

@@ -60,6 +60,8 @@ pub(super) struct WinMmWaveOutSink {
 }
 
 #[cfg(target_os = "windows")]
+// SAFETY: `WinMmWaveOutSink` 独占 `HWAVEOUT` 句柄与全部 `Box<WaveHdr>`/`Box<[u8]>` 堆内存槽位，
+// 所有写入、重置与关闭均通过 `&mut self` 串行调用；`Box` 堆地址在移动结构体时保持稳定。
 unsafe impl Send for WinMmWaveOutSink {}
 
 #[cfg(target_os = "windows")]
@@ -81,6 +83,7 @@ impl WinMmWaveOutSink {
         };
         let mut hwo: isize = 0;
         // WAVE_MAPPER = u32::MAX, CALLBACK_NULL = 0
+        // SAFETY: `&mut hwo` 与 `&wfx` 为有效栈指针，符合 WinMM `waveOutOpen` 系统调用契约。
         let rc = unsafe { waveOutOpen(&mut hwo, u32::MAX, &wfx, 0, 0, 0) };
         if rc != 0 || hwo == 0 {
             debug!(rc, "waveOutOpen failed");
@@ -109,6 +112,13 @@ impl WinMmWaveOutSink {
         })
     }
 
+    fn slot_is_done(slot: &WaveSlot) -> bool {
+        // SAFETY: `slot.hdr` 为堆上稳定 `WaveHdr`，WinMM 驱动线程会异步回写 `dw_flags` 的 `WHDR_DONE` 位，
+        // 使用易失读避免编译器缓存旧值。
+        let flags = unsafe { std::ptr::read_volatile(&slot.hdr.dw_flags) };
+        (flags & Self::WHDR_DONE) != 0
+    }
+
     pub(super) fn write(&mut self, pcm_s16le: &[u8]) -> bool {
         let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
         for chunk in pcm_s16le.chunks(Self::SLOT_CAPACITY) {
@@ -118,7 +128,7 @@ impl WinMmWaveOutSink {
 
             // 若槽位仍在声卡队列中播放，最多短等 25ms；若仍未完成则跳过本块以防堆积延迟
             let mut spins = 0;
-            while (unsafe { std::ptr::read_volatile(&slot.hdr.dw_flags) } & Self::WHDR_DONE) == 0 {
+            while !Self::slot_is_done(slot) {
                 if spins >= 25 {
                     return true;
                 }
@@ -126,6 +136,9 @@ impl WinMmWaveOutSink {
                 spins += 1;
             }
 
+            // SAFETY: 已确认 `WHDR_DONE` 置位，WinMM 不再访问该槽位；`slot.hdr` 与 `slot.data`
+            // 位于堆上且在 `Drop` 调用 `waveOutReset` + `waveOutUnprepareHeader` 前持续有效，
+            // `chunk.len() <= SLOT_CAPACITY == slot.data.len()`。
             unsafe {
                 if (slot.hdr.dw_flags & Self::WHDR_PREPARED) != 0 {
                     let _ = waveOutUnprepareHeader(self.hwo, &mut *slot.hdr, hdr_size);
@@ -150,6 +163,8 @@ impl WinMmWaveOutSink {
 
     pub(super) fn reset(&mut self) {
         let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
+        // SAFETY: `self.hwo` 有效且由 `self` 独占；`waveOutReset` 同步将全部在途槽位归还并标记完成，
+        // 随后安全解除每个已准备槽位的头准备状态。
         unsafe {
             let _ = waveOutReset(self.hwo);
             for slot in &mut self.slots {
@@ -166,6 +181,7 @@ impl WinMmWaveOutSink {
 impl Drop for WinMmWaveOutSink {
     fn drop(&mut self) {
         self.reset();
+        // SAFETY: `self.reset()` 已同步停止播放并解除全部 `WaveHdr` 准备状态，此时关闭 `self.hwo` 安全。
         unsafe {
             let _ = waveOutClose(self.hwo);
         }

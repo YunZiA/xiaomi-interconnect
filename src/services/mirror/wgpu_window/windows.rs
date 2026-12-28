@@ -41,10 +41,14 @@ unsafe extern "system" fn mirror_wnd_proc(
         WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SIZE,
     };
 
+    // SAFETY: `hwnd` 由 Win32 窗口过程在创建线程同步传入，查询关联的 `Win32WindowState` 指针。
     let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Win32WindowState };
     if state_ptr.is_null() {
+        // SAFETY: 尚未绑定状态时按 Win32 契约转发给默认窗口过程 `DefWindowProcW`。
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
+    // SAFETY: `state_ptr` 指向 `run_platform_wgpu_window` 栈上 `Box<Win32WindowState>`，
+    // 窗口过程与消息循环在同一线程串行运行，且释放 `state` 前已清零 `GWLP_USERDATA`。
     let state = unsafe { &mut *state_ptr };
 
     let mut point = POINT {
@@ -52,8 +56,12 @@ unsafe extern "system" fn mirror_wnd_proc(
         y: (lparam.0 >> 16) as i16 as i32,
     };
     // Microsoft Learn 的 WM_MOUSEWHEEL 契约使用屏幕坐标，其余客户区鼠标消息已是本地坐标。
-    if msg == WM_MOUSEWHEEL && !unsafe { ScreenToClient(hwnd, &mut point) }.as_bool() {
-        return LRESULT(0);
+    if msg == WM_MOUSEWHEEL {
+        // SAFETY: `hwnd` 为当前有效窗口句柄，`&mut point` 为栈上坐标结构。
+        let converted = unsafe { ScreenToClient(hwnd, &mut point) }.as_bool();
+        if !converted {
+            return LRESULT(0);
+        }
     }
     let (x, y) = (point.x as f32, point.y as f32);
     let win_w = state.renderer.surface_config.width as f32;
@@ -88,7 +96,9 @@ unsafe extern "system" fn mirror_wnd_proc(
                 state.renderer.last_corner_radii,
             );
             if msg == WM_MOUSEWHEEL {
-                if hit == -1 && unsafe { GetCapture() } != hwnd {
+                // SAFETY: `GetCapture` 为无前提条件的当前线程鼠标捕获窗口查询。
+                let captured = unsafe { GetCapture() };
+                if hit == -1 && captured != hwnd {
                     state.wheel.push(
                         (wparam.0 >> 16) as i16,
                         [x, y],
@@ -120,6 +130,7 @@ unsafe extern "system" fn mirror_wnd_proc(
                 state.renderer.pressed_id = state.input.pressed_id;
                 state.renderer.render_frame();
             }
+            // SAFETY: `hwnd` 为当前线程有效窗口句柄，按下左键后捕获鼠标以接收窗口外抬起事件。
             let _ = unsafe { SetCapture(hwnd) };
             LRESULT(0)
         }
@@ -132,18 +143,24 @@ unsafe extern "system" fn mirror_wnd_proc(
                     state.alive.store(false, Ordering::Release);
                     state.stop_flag.store(true, Ordering::Release);
                 }
-                ChromeAction::MinimizeWindow => unsafe {
-                    let _ = ShowWindow(hwnd, SW_MINIMIZE);
-                },
-                ChromeAction::ToggleZoom => unsafe {
-                    let cmd = if IsZoomed(hwnd).as_bool() {
-                        SW_RESTORE
-                    } else {
-                        SW_MAXIMIZE
-                    };
-                    let _ = ShowWindow(hwnd, cmd);
-                },
-                ChromeAction::TogglePin => unsafe {
+                ChromeAction::MinimizeWindow => {
+                    // SAFETY: `hwnd` 为当前线程有效窗口句柄，请求最小化。
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                    }
+                }
+                ChromeAction::ToggleZoom => {
+                    // SAFETY: `hwnd` 为当前线程有效窗口句柄，查询最大化状态并切换恢复/最大化。
+                    unsafe {
+                        let cmd = if IsZoomed(hwnd).as_bool() {
+                            SW_RESTORE
+                        } else {
+                            SW_MAXIMIZE
+                        };
+                        let _ = ShowWindow(hwnd, cmd);
+                    }
+                }
+                ChromeAction::TogglePin => {
                     state.renderer.is_pinned = !state.renderer.is_pinned;
                     let z_order = if state.renderer.is_pinned {
                         HWND_TOPMOST
@@ -151,15 +168,29 @@ unsafe extern "system" fn mirror_wnd_proc(
                         HWND_NOTOPMOST
                     };
                     state.renderer.render_frame();
-                    let _ = SetWindowPos(hwnd, Some(z_order), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-                },
+                    // SAFETY: `hwnd` 为当前线程有效窗口句柄，切换置顶 Z 序。
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            Some(z_order),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE,
+                        );
+                    }
+                }
                 ChromeAction::Redraw => {
                     state.renderer.render_frame();
                 }
                 _ => {}
             }
             // ReleaseCapture 会同步重入 WM_CAPTURECHANGED，先完成本次状态更新。
-            if unsafe { GetCapture() } == hwnd {
+            // SAFETY: `GetCapture` 与 `ReleaseCapture` 均操作当前线程的鼠标捕获状态。
+            let captured = unsafe { GetCapture() };
+            if captured == hwnd {
+                // SAFETY: 当前窗口正持有鼠标捕获，释放捕获。
                 let _ = unsafe { ReleaseCapture() };
             }
             LRESULT(0)
@@ -172,6 +203,7 @@ unsafe extern "system" fn mirror_wnd_proc(
                     .cancel_press(state.renderer.compute_video_rect());
                 state.renderer.pressed_id = state.input.pressed_id;
             }
+            // SAFETY: 按 Win32 消息契约将系统状态通知转发给 `DefWindowProcW`。
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CLOSE | WM_DESTROY => {
@@ -180,7 +212,10 @@ unsafe extern "system" fn mirror_wnd_proc(
             state.stop_flag.store(true, Ordering::Release);
             LRESULT(0)
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        _ => {
+            // SAFETY: 未处理的 Win32 消息按契约交由 `DefWindowProcW` 默认处理。
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
     }
 }
 
@@ -208,6 +243,8 @@ pub(super) fn run_platform_wgpu_window(
         SW_SHOW, WINDOW_EX_STYLE, WNDCLASSW,
     };
 
+    // SAFETY: 本线程独占创建并驱动 Win32 投屏窗口：`class_name`/`title_wide` 均为 NUL 结尾 UTF-16，
+    // `WgpuMirrorRenderer` 持有有效 `hwnd` 且在退出时严格按 `清零 GWLP_USERDATA -> drop(state) -> DestroyWindow(hwnd)` 顺序销毁。
     unsafe {
         let hinstance = match GetModuleHandleW(None) {
             Ok(h) => h,

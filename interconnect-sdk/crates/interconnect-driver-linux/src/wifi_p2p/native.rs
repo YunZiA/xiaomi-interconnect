@@ -3,6 +3,7 @@
 //! 每份手机配置只激活一次，避免旧 SSID 的重复关联占用无线网卡。
 //! 已知 SSID 直接交给 NetworkManager 定向探测，不在激活前等待全频段扫描。
 
+use super::{client_request::valid_bssid, nl80211::frequency_to_band_and_channel};
 use super::{P2pSessionToken, DEFAULT_P2P_CLIENT_IP};
 use anyhow::{bail, Context, Result};
 use interconnect_core::driver_api::wifi_p2p::P2pJoinConfig;
@@ -111,9 +112,57 @@ struct TemporaryConnection {
     activation_attempted: bool,
 }
 
+/// 判断退出临时 P2P 连接后是否应恢复原 Wi-Fi 连接。
+///
+/// 若用户已在会话期间手动切换到其他新 Wi-Fi 连接（当前 UUID 非空且既非原连接也非本次临时 profile），
+/// 必须严格尊重用户操作，返回 `false` 绝不抢回旧连接。
+fn should_restore_previous_connection(
+    current_uuid: &str,
+    current_name: &str,
+    temp_profile: &str,
+    previous_uuid: &str,
+) -> bool {
+    let cur_uuid = current_uuid.trim();
+    let cur_name = current_name.trim();
+    if cur_uuid == previous_uuid {
+        return false;
+    }
+    if !cur_uuid.is_empty() && cur_name != temp_profile {
+        return false;
+    }
+    true
+}
+
 impl Drop for TemporaryConnection {
     fn drop(&mut self) {
-        if self.activation_attempted {
+        let current_name = self
+            .runner
+            .run(
+                &["-g", "GENERAL.CONNECTION", "device", "show", &self.iface],
+                COMMAND_TIMEOUT,
+            )
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            .unwrap_or_default();
+        let current_uuid_before = self
+            .runner
+            .run(
+                &["-g", "GENERAL.CON-UUID", "device", "show", &self.iface],
+                COMMAND_TIMEOUT,
+            )
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            .unwrap_or_default();
+
+        // 若用户已手动切换到其他连接，仅删除临时 profile，绝不中断用户的新连接。
+        let switched_to_other = !current_uuid_before.is_empty()
+            && !current_name.is_empty()
+            && current_name != self.profile
+            && self.previous_uuid.as_deref() != Some(current_uuid_before.as_str());
+
+        if self.activation_attempted && !switched_to_other {
             // --wait 超时只代表客户端停止等待，必须主动取消仍在进行的激活。
             let _ = self.runner.run(
                 &["--wait", "2", "connection", "down", "id", &self.profile],
@@ -124,6 +173,10 @@ impl Drop for TemporaryConnection {
             &["--wait", "2", "connection", "delete", "id", &self.profile],
             COMMAND_TIMEOUT,
         );
+        if switched_to_other {
+            tracing::info!("User manually switched to another Wi-Fi connection; skipping previous Wi-Fi restore");
+            return;
+        }
         let Some(previous) = self
             .previous_uuid
             .as_deref()
@@ -131,16 +184,32 @@ impl Drop for TemporaryConnection {
         else {
             return;
         };
-        let already_restored = self
+        let current_uuid_after = self
             .runner
             .run(
                 &["-g", "GENERAL.CON-UUID", "device", "show", &self.iface],
                 COMMAND_TIMEOUT,
             )
-            .is_ok_and(|out| {
-                out.status.success() && String::from_utf8_lossy(&out.stdout).trim() == previous
-            });
-        if already_restored {
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            .unwrap_or_default();
+        let current_name_after = self
+            .runner
+            .run(
+                &["-g", "GENERAL.CONNECTION", "device", "show", &self.iface],
+                COMMAND_TIMEOUT,
+            )
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            .unwrap_or_default();
+        if !should_restore_previous_connection(
+            &current_uuid_after,
+            &current_name_after,
+            &self.profile,
+            previous,
+        ) {
             return;
         }
         match self.runner.run(
@@ -175,47 +244,40 @@ fn active_wifi(text: &str) -> Option<(String, String)> {
     })
 }
 
-fn valid_bssid(value: &str) -> bool {
-    let bytes: Option<Vec<u8>> = value
-        .split(':')
-        .map(|part| {
-            (part.len() == 2)
-                .then(|| u8::from_str_radix(part, 16).ok())
-                .flatten()
-        })
-        .collect();
-    bytes.is_some_and(|bytes| {
-        bytes.len() == 6 && bytes[0] & 1 == 0 && bytes.iter().any(|&byte| byte != 0)
+fn active_wifi_on_iface(text: &str, target_iface: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let mut fields = line.split(':');
+        let uuid = fields.next()?;
+        let kind = fields.next()?;
+        let iface = fields.next()?;
+        (!uuid.is_empty() && kind == "802-11-wireless" && iface == target_iface)
+            .then(|| uuid.to_owned())
     })
 }
 
-/// 仅识别明确的 2.4/5 GHz 频道或 MHz 频率；未知值不限制频段，交由驱动发现。
-fn band_and_channel(value: u32) -> Option<(&'static str, u32)> {
-    let channel = match value {
-        2412..=2472 if (value - 2407) % 5 == 0 => (value - 2407) / 5,
-        2484 => 14,
-        5180..=5885 if value % 5 == 0 => (value - 5000) / 5,
-        _ => value,
-    };
-    match channel {
-        1..=14 => Some(("bg", channel)),
-        36..=177 => Some(("a", channel)),
-        _ => None,
-    }
-}
-
+#[allow(dead_code)]
 pub(super) fn connect(
     cfg: &P2pJoinConfig,
     stop: &StopToken,
 ) -> Result<(Ipv4Addr, String, P2pNmConnectionGuard)> {
+    connect_staged(cfg, stop, &|| true, &|| true)
+}
+
+pub(super) fn connect_staged(
+    cfg: &P2pJoinConfig,
+    stop: &StopToken,
+    active: &dyn Fn() -> bool,
+    will_associate: &dyn Fn() -> bool,
+) -> Result<(Ipv4Addr, String, P2pNmConnectionGuard)> {
     stop.check()?;
+    anyhow::ensure!(active(), "Wi-Fi 入组许可已撤销");
     if cfg.ssid.trim().is_empty() {
         bail!("P2P 入组参数未提供 SSID");
     }
     let session = P2pSessionToken::acquire()?;
     let runner: Arc<dyn Nmcli> = Arc::new(SystemNmcli);
     // 不读取 NAME 列，避免含冒号的 Wi-Fi 名称破坏字段解析。
-    let active = runner.run_cancellable(
+    let active_cmd = runner.run_cancellable(
         &[
             "-t",
             "-f",
@@ -227,10 +289,10 @@ pub(super) fn connect(
         COMMAND_TIMEOUT,
         stop,
     )?;
-    if !active.status.success() {
+    if !active_cmd.status.success() {
         bail!("无法读取 NetworkManager 的活动连接");
     }
-    let previous = active_wifi(&String::from_utf8_lossy(&active.stdout));
+    let previous = active_wifi(&String::from_utf8_lossy(&active_cmd.stdout));
     let iface = previous
         .as_ref()
         .map(|(_, iface)| iface.clone())
@@ -245,7 +307,9 @@ pub(super) fn connect(
         })
         .context("未找到可用的 Wi-Fi 网卡")?;
     let previous_uuid = previous.map(|(uuid, _)| uuid);
-    let (ip, connection) = activate(cfg, iface.clone(), previous_uuid, runner, stop)?;
+    anyhow::ensure!(active(), "Wi-Fi 入组许可已撤销");
+    let (ip, connection) =
+        activate_staged(cfg, iface.clone(), previous_uuid, runner, stop, will_associate)?;
     Ok((
         ip,
         iface,
@@ -256,12 +320,24 @@ pub(super) fn connect(
     ))
 }
 
+#[allow(dead_code)]
 fn activate(
     cfg: &P2pJoinConfig,
     iface: String,
     previous_uuid: Option<String>,
     runner: Arc<dyn Nmcli>,
     stop: &StopToken,
+) -> Result<(Ipv4Addr, TemporaryConnection)> {
+    activate_staged(cfg, iface, previous_uuid, runner, stop, &|| true)
+}
+
+fn activate_staged(
+    cfg: &P2pJoinConfig,
+    iface: String,
+    previous_uuid: Option<String>,
+    runner: Arc<dyn Nmcli>,
+    stop: &StopToken,
+    will_associate: &dyn Fn() -> bool,
 ) -> Result<(Ipv4Addr, TemporaryConnection)> {
     stop.check()?;
     let local_ip = if cfg.local_ip.trim().is_empty() {
@@ -282,7 +358,7 @@ fn activate(
     };
     // NetworkManager 的 hidden 选项允许对已知 SSID 定向探测；不等待扫描缓存更新。
     // 仅本次临时 profile 保持协商时的 MAC，不修改用户已有的连接配置。
-    let band_channel = band_and_channel(cfg.channel);
+    let band_channel = frequency_to_band_and_channel(cfg.channel);
     let channel = band_channel
         .map(|(_, channel)| channel.to_string())
         .unwrap_or_default();
@@ -315,6 +391,8 @@ fn activate(
         &address,
         "ipv4.never-default",
         "yes",
+        "ipv4.ignore-auto-dns",
+        "yes",
         "ipv4.route-metric",
         "50",
         "ipv6.method",
@@ -337,6 +415,34 @@ fn activate(
         );
     }
     drop(add);
+    // 真正执行 `nmcli connection up` 切网前再次实时查询 NetworkManager 活动连接并复核切网许可，
+    // 封死 `nmcli connection add` 创建临时配置期间用户刚连上自身 Wi-Fi 的检查空窗。
+    let pre_up = connection.runner.run_cancellable(
+        &[
+            "-t",
+            "-f",
+            "UUID,TYPE,DEVICE",
+            "connection",
+            "show",
+            "--active",
+        ],
+        COMMAND_TIMEOUT,
+        stop,
+    )?;
+    if !pre_up.status.success() {
+        bail!("激活前无法复核 NetworkManager 的活动连接");
+    }
+    let latest_uuid = active_wifi_on_iface(
+        &String::from_utf8_lossy(&pre_up.stdout),
+        &connection.iface,
+    );
+    if latest_uuid.is_some() && latest_uuid != connection.previous_uuid {
+        bail!("创建临时连接期间检测到用户已连接新的 Wi-Fi 网络，已中止切网");
+    }
+    anyhow::ensure!(
+        will_associate(),
+        "激活临时连接前检测到网络状态变更或直连许可已撤销"
+    );
     connection.activation_attempted = true;
     let started = Instant::now();
     let activated = connection.runner.run_cancellable(
@@ -630,11 +736,150 @@ mod tests {
             (149, 5745, "a"),
             (161, 5805, "a"),
         ] {
-            assert_eq!(band_and_channel(channel), Some((band, channel)));
-            assert_eq!(band_and_channel(frequency), Some((band, channel)));
+            assert_eq!(frequency_to_band_and_channel(channel), Some((band, channel)));
+            assert_eq!(frequency_to_band_and_channel(frequency), Some((band, channel)));
         }
         for value in [0, 18, 200, 2413, 6000] {
-            assert!(band_and_channel(value).is_none());
+            assert!(frequency_to_band_and_channel(value).is_none());
         }
+    }
+
+    #[test]
+    fn restore_decision_respects_user_manual_wifi_switch() {
+        // 已断开：允许恢复原连接
+        assert!(should_restore_previous_connection("", "", "xiaomi-p2p-gc-1", "previous-wifi"));
+        // 仍停留在临时连接：允许恢复原连接
+        assert!(should_restore_previous_connection(
+            "temp-uuid",
+            "xiaomi-p2p-gc-1",
+            "xiaomi-p2p-gc-1",
+            "previous-wifi"
+        ));
+        // 已经自动回到原连接：无需重复拉起
+        assert!(!should_restore_previous_connection(
+            "previous-wifi",
+            "HomeWiFi",
+            "xiaomi-p2p-gc-1",
+            "previous-wifi"
+        ));
+        // 用户手动切换到其他新 Wi-Fi：绝不抢回旧连接
+        assert!(!should_restore_previous_connection(
+            "user-new-wifi-uuid",
+            "UserNewWiFi",
+            "xiaomi-p2p-gc-1",
+            "previous-wifi"
+        ));
+    }
+
+    #[test]
+    fn user_connecting_wifi_during_profile_add_aborts_before_connection_up_and_cleans_profile() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct RaceNmcli {
+            calls: Mutex<Vec<Vec<String>>>,
+            user_connected: AtomicBool,
+        }
+
+        impl Nmcli for RaceNmcli {
+            fn run(&self, args: &[&str], _timeout: Duration) -> Result<Output> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(args.iter().map(|s| (*s).to_owned()).collect());
+                if args.contains(&"add") {
+                    // 模拟在 `nmcli connection add` 期间用户连接了自己的 Wi-Fi。
+                    self.user_connected.store(true, Ordering::Release);
+                }
+                let stdout = if args.contains(&"--active")
+                    && self.user_connected.load(Ordering::Acquire)
+                {
+                    b"fixture-user-wifi:802-11-wireless:wlan-test\n".to_vec()
+                } else {
+                    Vec::new()
+                };
+                Ok(Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout,
+                    stderr: Vec::new(),
+                })
+            }
+        }
+
+        let runner = Arc::new(RaceNmcli {
+            calls: Mutex::new(Vec::new()),
+            user_connected: AtomicBool::new(false),
+        });
+        assert!(activate(
+            &cfg(),
+            "wlan-test".into(),
+            None,
+            runner.clone(),
+            &StopToken::default(),
+        )
+        .is_err());
+        let calls = runner.calls.lock().unwrap();
+        assert!(calls.iter().any(|args| args.iter().any(|v| v == "add")));
+        assert!(calls.iter().any(|args| args.iter().any(|v| v == "--active")));
+        assert!(
+            !calls.iter().any(|args| args.iter().any(|v| v == "up")),
+            "创建临时配置期间用户已连上 Wi-Fi 时绝不能再执行 connection up"
+        );
+        assert!(!calls.iter().any(|args| args.iter().any(|v| v == "down")));
+        assert!(calls.iter().any(|args| args.iter().any(|v| v == "delete")));
+    }
+
+    #[test]
+    fn will_associate_is_checked_after_profile_add_and_before_connection_up() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FlipOnAddNmcli {
+            calls: Mutex<Vec<Vec<String>>>,
+            profile_added: Arc<AtomicBool>,
+        }
+
+        impl Nmcli for FlipOnAddNmcli {
+            fn run(&self, args: &[&str], _timeout: Duration) -> Result<Output> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push(args.iter().map(|s| (*s).to_owned()).collect());
+                if args.contains(&"add") {
+                    self.profile_added.store(true, Ordering::Release);
+                }
+                Ok(Output {
+                    status: std::process::ExitStatus::from_raw(0),
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                })
+            }
+        }
+
+        let profile_added = Arc::new(AtomicBool::new(false));
+        let checked_after_add = Arc::new(AtomicBool::new(false));
+        let runner = Arc::new(FlipOnAddNmcli {
+            calls: Mutex::new(Vec::new()),
+            profile_added: Arc::clone(&profile_added),
+        });
+        let will_associate = || {
+            checked_after_add.store(profile_added.load(Ordering::Acquire), Ordering::Release);
+            false
+        };
+        assert!(activate_staged(
+            &cfg(),
+            "wlan-test".into(),
+            None,
+            runner.clone(),
+            &StopToken::default(),
+            &will_associate,
+        )
+        .is_err());
+        assert!(
+            checked_after_add.load(Ordering::Acquire),
+            "will_associate() 必须在 connection add 之后、connection up 之前执行"
+        );
+        let calls = runner.calls.lock().unwrap();
+        assert!(!calls.iter().any(|args| args.iter().any(|v| v == "up")));
+        assert!(!calls.iter().any(|args| args.iter().any(|v| v == "down")));
+        assert!(calls.iter().any(|args| args.iter().any(|v| v == "delete")));
     }
 }

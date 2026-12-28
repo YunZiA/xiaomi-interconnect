@@ -168,7 +168,7 @@ fn register_mipush_account_http(
     let request_data = rsa1024_encrypt_pkcs1v15(&raw_json);
 
     let resp_json: serde_json::Value = crate::host::async_rt::block_on(async move {
-        let client = crate::tls::client_builder()
+        let client = crate::host::tls::client_builder()
             .timeout(Duration::from_secs(12))
             .build()?;
         let body = format!(
@@ -232,7 +232,7 @@ fn acquire_micloud_auth(cloud: &MiPushCloud, generation: u64) -> anyhow::Result<
     let fallback_c_user_id = stored.c_user_id;
 
     crate::host::async_rt::block_on(async move {
-        let client = crate::tls::client_builder()
+        let client = crate::host::tls::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .build()?;
@@ -361,7 +361,7 @@ fn micloud_post(
     );
 
     let raw_resp = crate::host::async_rt::block_on(async move {
-        let client = crate::tls::client_builder()
+        let client = crate::host::tls::client_builder()
             .timeout(Duration::from_secs(12))
             .build()?;
         let resp = client
@@ -384,11 +384,8 @@ fn micloud_post(
 
 fn collect_target_peers(cloud: &MiPushCloud, data_dir: &Path, local_short_id: &str) -> anyhow::Result<Vec<String>> {
     anyhow::ensure!(cloud.healthy(), "云通知状态锁已毒化");
-    let mut peers = crate::host::lock_policy::lock_required(&cloud.pending_peers, "云通知待订阅队列")?
-        .clone();
-    let uid = crate::host::lock_policy::lock_required(&cloud.account, "云通知账号会话")?
-        .user_id
-        .clone();
+    let mut peers = cloud.pending_peers.lock()?.clone();
+    let uid = cloud.account.lock()?.user_id.clone();
     for id in crate::continuity::discovery::endpoint_cache::list_account_short_ids(
         data_dir,
         uid.as_deref(),
@@ -455,10 +452,9 @@ fn register_and_subscribe_on_micloud(
                     "Subscribed to phone notifications on Xiaomi Cloud interconnect API"
                 );
                 if sub_res.get("code").and_then(|v| v.as_i64()) == Some(0) {
-                    let session = crate::host::lock_policy::lock_required(&cloud.account, "云通知账号会话")?;
+                    let session = cloud.account.lock()?;
                     if session.generation == generation && session.user_id.is_some() {
-                        crate::host::lock_policy::lock_required(&cloud.subscribed_peers, "云通知订阅状态")?
-                            .insert(peer_id.clone());
+                        cloud.subscribed_peers.lock()?.insert(peer_id.clone());
                     }
                 }
             }
@@ -488,7 +484,9 @@ fn try_sync_cloud_subscriptions(
         peers,
         generation,
     );
-    let already = crate::host::lock_policy::lock_required(&cloud.subscribed_peers, "云通知订阅状态")
+    let already = cloud
+        .subscribed_peers
+        .lock()
         .map(|guard| guard.clone())
         .unwrap_or_default();
     let remaining: Vec<String> = peers
@@ -601,7 +599,7 @@ fn run_single_mipush_session(cloud: &MiPushCloud, data_dir: &Path, generation: u
         .context("resolve cn.app.chat.xiaomi.net:5222")?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
     {
-        let mut session = crate::host::lock_policy::lock_required(&cloud.account, "云通知账号会话")?;
+        let mut session = cloud.account.lock()?;
         anyhow::ensure!(
             session.generation == generation && session.user_id.is_some(),
             "云通知账号会话已变化"
@@ -805,8 +803,7 @@ fn run_single_mipush_session(cloud: &MiPushCloud, data_dir: &Path, generation: u
             let now = Instant::now();
             last_sub_check = now;
             let all_peers = collect_target_peers(cloud, data_dir, &local_short_id)?;
-            let already = crate::host::lock_policy::lock_required(&cloud.subscribed_peers, "云通知订阅状态")?
-                .clone();
+            let already = cloud.subscribed_peers.lock()?.clone();
             let unsynced: Vec<String> = all_peers
                 .into_iter()
                 .filter(|p| !already.contains(p))
@@ -972,9 +969,9 @@ fn run_single_mipush_session(cloud: &MiPushCloud, data_dir: &Path, generation: u
                                     len = payload_str.len(),
                                     "Received cloud notification payload over MiPush"
                                 );
-                                let _delivery = crate::host::lock_policy::lock_required(&cloud.delivery_gate, "云通知投递门禁")?;
+                                let _delivery = cloud.delivery_gate.lock()?;
                                 if is_current_session(cloud, generation) {
-                                    let service = crate::host::lock_policy::lock_required(&cloud.account, "云通知账号会话")?.service.upgrade();
+                                    let service = cloud.account.lock()?.service.upgrade();
                                     if let Some(service) = service {
                                         service.deliver_cloud_notification(&payload_str);
                                     }
@@ -1014,7 +1011,7 @@ fn run_single_mipush_session(cloud: &MiPushCloud, data_dir: &Path, generation: u
 fn mipush_cloud_worker_loop(cloud: Arc<MiPushCloud>) {
     loop {
         if !is_cloud_relay_enabled(&cloud) {
-            let Ok(mut started) = crate::host::lock_policy::lock_required(&cloud.worker_started, "云通知工作者租约") else { return; };
+            let Ok(mut started) = cloud.worker_started.lock() else { return; };
             // 与并发订阅启动串行，退出前重查，避免刚恢复的账号遗漏工作者。
             if !is_cloud_relay_enabled(&cloud) {
                 *started = false;
@@ -1022,7 +1019,7 @@ fn mipush_cloud_worker_loop(cloud: Arc<MiPushCloud>) {
             }
         }
         let context = {
-            let Ok(session) = crate::host::lock_policy::lock_required(&cloud.account, "云通知账号会话") else { return; };
+            let Ok(session) = cloud.account.lock() else { return; };
             session
                 .data_dir
                 .clone()
@@ -1036,7 +1033,7 @@ fn mipush_cloud_worker_loop(cloud: Arc<MiPushCloud>) {
             tracing::warn!(%err, "MiPush cloud notification session ended; reconnecting in 5s");
         }
         {
-            let Ok(mut session) = crate::host::lock_policy::lock_required(&cloud.account, "云通知账号会话") else { return; };
+            let Ok(mut session) = cloud.account.lock() else { return; };
             if session.generation == generation {
                 session.stream = None;
             }

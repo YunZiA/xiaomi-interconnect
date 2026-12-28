@@ -1,9 +1,8 @@
 use super::{
     client::{ClientBackend, ClipboardApi},
-    AppClient, AppResult, ClipboardItemView, ClipboardState, HistoryFilter, HistoryQuery,
-    HistoryRead,
+    AppResult, ClipboardItemView, ClipboardState, HistoryFilter, HistoryQuery, HistoryRead,
 };
-use crate::ipc::protocol::{RpcRequest, RpcResponse};
+use crate::ipc::protocol::clipboard_rpc;
 
 /// 单页剪贴板历史经 JSON 序列化后的累计体积预算（16 MiB），
 /// 计入控制字符 `\u00XX`（6 倍膨胀）与全部字段开销，保证跨进程单帧体积远低于 IPC 64 MiB 上限。
@@ -58,12 +57,14 @@ impl ClipboardApi<'_> {
     /// 先筛选轻量字段，搜索时只为位图候选和动态来源命中项分批补齐正文。
     pub(crate) fn history_page(&self, read: HistoryRead) -> AppResult<ClipboardState> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_blocking(RpcRequest::ClipboardHistoryPage(read))? {
-                RpcResponse::ClipboardState(page) => Ok(page),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_blocking(clipboard_rpc::HistoryPage { read });
         }
-        let mut page = ClipboardState { history: Vec::new().into(), history_more: false };
+        let mut page = ClipboardState {
+            history: Vec::new().into(),
+            history_more: false,
+            history_clearable_count: 0,
+            history_has_favorites: false,
+        };
         let (filter, search, ascending) = match &read.query {
             HistoryQuery::Clipboard { filter, search, ascending } => (*filter, search.trim(), *ascending),
             HistoryQuery::Device { .. } => (HistoryFilter::All, "", false),
@@ -80,6 +81,18 @@ impl ClipboardApi<'_> {
         } else {
             runtime.clipboard_headers(0, usize::MAX)?
         };
+        // 超过单页上限或翻页续读时，基于轻量头统计全库非收藏记录总数与收藏存在标志。
+        let all_headers;
+        let stat_headers = if !unfiltered
+            || (read.offset == 0 && read.after.is_none() && headers.len() <= read.limit)
+        {
+            headers.as_slice()
+        } else {
+            all_headers = runtime.clipboard_headers(0, usize::MAX)?;
+            all_headers.as_slice()
+        };
+        page.history_clearable_count = stat_headers.iter().filter(|r| !r.is_favorite).count();
+        page.history_has_favorites = stat_headers.iter().any(|r| r.is_favorite);
         if ascending {
             headers.reverse();
         }
@@ -159,10 +172,7 @@ impl ClipboardApi<'_> {
     /// 写入本机剪贴板并抑制监听回环。
     pub(crate) async fn write_text(&self, text: String) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_async(RpcRequest::ClipboardWriteText { text }).await? {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(clipboard_rpc::WriteText { text }).await;
         }
         self.0
             .run(move |rt| Ok(rt.write_clipboard_text(&text)?))
@@ -171,10 +181,7 @@ impl ClipboardApi<'_> {
 
     pub(crate) async fn copy_item(&self, item: ClipboardItemView) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_async(RpcRequest::ClipboardCopyItem { item }).await? {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(clipboard_rpc::CopyItem { item }).await;
         }
         if item.is_image() {
             self.0
@@ -194,10 +201,7 @@ impl ClipboardApi<'_> {
 
     pub(crate) async fn toggle_favorite(&self, id: i64) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_async(RpcRequest::ClipboardToggleFavorite { id }).await? {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(clipboard_rpc::ToggleFavorite { id }).await;
         }
         self.0
             .run(move |rt| {
@@ -209,10 +213,7 @@ impl ClipboardApi<'_> {
 
     pub(crate) async fn delete_record(&self, id: i64) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_async(RpcRequest::ClipboardDeleteRecord { id }).await? {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(clipboard_rpc::DeleteRecord { id }).await;
         }
         self.0
             .run(move |rt| Ok(rt.delete_clipboard_history_record(id)?))
@@ -221,10 +222,7 @@ impl ClipboardApi<'_> {
 
     pub(crate) async fn clear_history(&self) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_async(RpcRequest::ClipboardClearHistory).await? {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(clipboard_rpc::ClearHistory).await;
         }
         self.0
             .run(|rt| {

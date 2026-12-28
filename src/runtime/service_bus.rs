@@ -1,45 +1,44 @@
 //! Runtime 装配层持有当前运行代次的会话端口。
 pub use crate::continuity::session::service_events::*;
-use std::sync::{Arc, Mutex};
+use crate::host::lock_policy::LatchMutex;
+use std::sync::Arc;
 
 #[derive(Default)]
 pub(crate) struct RuntimeServiceBus {
-    current: Mutex<Option<(ServiceEventSink, Arc<XiaomiServiceCommandBus>)>>,
+    current: LatchMutex<Option<(ServiceEventSink, Arc<XiaomiServiceCommandBus>)>>,
     pub(crate) wlan_count: Arc<std::sync::atomic::AtomicU64>,
 }
 impl RuntimeServiceBus {
     pub(crate) fn install(&self, events: ServiceEventSink, commands: Arc<XiaomiServiceCommandBus>) {
-        let mut current = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((old, _)) = current.replace((events, commands)) {
+        if let Some((old, _)) = self.current.with(|slot| slot.replace((events, commands))) {
             old.close();
         }
     }
     pub(crate) fn clear(&self) {
-        if let Some((events, _)) = self
-            .current
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+        if let Some((events, _)) = self.current.with(Option::take) {
             events.close();
         }
     }
     pub(crate) fn events(&self) -> ServiceEventSink {
-        self.current
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|(events, _)| events.clone())
-            .unwrap_or_default()
+        self.current.with(|slot| {
+            slot.as_ref()
+                .map(|(events, _)| events.clone())
+                .unwrap_or_default()
+        })
     }
     /// 原生回调只能向已装配且尚未停止的业务端口交付，不允许以空事件汇返回成功。
     pub(crate) fn active_events(&self) -> Option<ServiceEventSink> {
-        self.current.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
-            .filter(|(_, bus)| !bus.is_stopped()).map(|(events, _)| events.clone())
+        self.current.with(|slot| {
+            slot.as_ref()
+                .filter(|(_, bus)| !bus.is_stopped())
+                .map(|(events, _)| events.clone())
+        })
     }
     pub(crate) fn send(&self, command: XiaomiServiceCommand) -> bool {
-        let current = self.current.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((_, bus)) = current.as_ref() else {
+        let bus = self
+            .current
+            .with(|slot| slot.as_ref().map(|(_, bus)| Arc::clone(bus)));
+        let Some(bus) = bus else {
             return false;
         };
         bus.publish_command(command)

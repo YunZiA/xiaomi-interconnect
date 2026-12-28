@@ -141,12 +141,23 @@ check_absent \
     -U 'crate\s*::\s*(runtime|services|continuity|bluetooth|gpui_app|platform)\s*(::|[;,{])|use\s+crate\s*::\s*\{[^;]*\b(runtime|services|continuity|bluetooth|gpui_app|platform)\b' src/host/
 
 check_absent \
-    "平台层不得依赖 BLE 业务及上层模块" \
-    -U 'crate\s*::\s*(bluetooth|continuity|services|runtime|gpui_app)\s*(::|[;,{])|use\s+crate\s*::\s*\{[^;]*\b(bluetooth|continuity|services|runtime|gpui_app)\b' src/platform/
+    "平台层不得依赖上层协议、业务、Runtime 或 UI" \
+    -U 'crate\s*::\s*(continuity|services|runtime|gpui_app)\s*(::|[;,{])|use\s+crate\s*::\s*\{[^;]*\b(continuity|services|runtime|gpui_app)\b' src/platform/
+
+# 迁移化石防复活门禁：已归档或拆分的旧路径/旧构建号/旧兼容模块不得重新出现
+for fossil in src/proto src/tls.rs src/bluetooth; do
+    if [[ -e "$fossil" ]]; then
+        echo "[门禁失败] 已清理的迁移化石路径不得重新出现: $fossil"
+        echo "$fossil"
+        echo
+        FAILED=1
+    fi
+done
 
 check_absent \
-    "BLE 传输层不得依赖协议、业务、Runtime 或 UI" \
-    -U 'crate\s*::\s*(continuity|services|runtime|gpui_app)\s*(::|[;,{])|use\s+crate\s*::\s*\{[^;]*\b(continuity|services|runtime|gpui_app)\b' src/bluetooth/
+    "src/ 禁止重新引入已退役的 CLIPBOARD_SYNC_BUILD_ID、crate::tls 或 crate::bluetooth 引用" \
+    'CLIPBOARD_SYNC_BUILD_ID|crate::tls\b|crate::bluetooth\b' \
+    src/ --glob '*.rs'
 
 check_absent \
     "不得重新引入进程级全局业务宿主或会话事件/命令总线" \
@@ -193,7 +204,19 @@ check_absent \
 check_absent \
     "libav 解码和 X11 投屏窗口使用可空类型的动态符号查询" \
     'libc::dlsym\(' \
-    src/services/mirror/media/decoder/libav.rs src/services/mirror/wgpu_window/linux.rs
+    src/services/mirror/media/decoder/libav.rs src/services/mirror/audio_sink/avcodec.rs src/services/mirror/wgpu_window/linux.rs
+
+check_absent \
+    "libav 动态解码禁止硬编码跨 FFmpeg 主版本漂移的 HEVC AVCodecID" \
+    'VideoCodec::Hevc\s*=>\s*17[23]\b|AV_CODEC_ID_HEVC' \
+    src/services/mirror/media/decoder/libav.rs
+
+if ! rg -q 'avcodec_find_decoder_by_name' src/services/mirror/media/decoder/libav.rs; then
+    echo "[门禁失败] libav.rs 必须通过 avcodec_find_decoder_by_name 查找 HEVC 解码器以兼容 FFmpeg 4–9"
+    echo "src/services/mirror/media/decoder/libav.rs"
+    echo
+    FAILED=1
+fi
 
 check_absent \
     "Linux uptime 只由 SDK 公共时间模块读取" \
@@ -567,6 +590,505 @@ if actual_checksum != expected_checksum:
         "请使用 scripts/gen_gpui_shaders.sh 重新生成 .cso 并更新 CRATE_CHECKSUM",
         file=sys.stderr,
     )
+    sys.exit(1)
+PY
+then
+    FAILED=1
+fi
+
+# 单网卡并发直连防回退门禁（docs/single_nic_concurrent_direct_plan.md §13.2）
+check_absent \
+    "业务服务层禁止绕过 P2pPolicy/HostAdapter 直接读取切网偏好静态截断 WlanChannelProfile" \
+    '\b(permits_p2p|permits_p2p_for_path|prevent_wifi_switch|allow_cross_network|WifiDirectMode)\b' \
+    src/services/ --glob '*.rs'
+
+check_absent \
+    "SDK Core 禁止直接落盘无线网卡兼容性缓存，须经 HostAdapter 回调持久化" \
+    'wifi_compatibility\.json' \
+    "$CORE_SRC" --glob '*.rs'
+
+if ! python3 - <<'PY'
+import pathlib, re, sys
+
+# 1. 禁止 wifi_self_test 生产代码回退绑定回环地址造假通过。
+st_files = [
+    pathlib.Path("src/runtime/wifi_self_test/mod.rs"),
+    pathlib.Path("src/runtime/wifi_self_test/stage1_static.rs"),
+    pathlib.Path("src/runtime/wifi_self_test/stage2_live_go.rs"),
+]
+prod_part = "\n".join(
+    p.read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0] for p in st_files
+)
+if re.search(r"LOCALHOST|127\.0\.0\.1", prod_part):
+    print("[门禁失败] src/runtime/wifi_self_test/{mod,stage1_static,stage2_live_go}.rs 生产代码禁止回退绑定回环地址", file=sys.stderr)
+    sys.exit(1)
+
+# 2. 校验 strategy.rs 的出站/入站决策函数在生产代码中存在真实调用点，防止退化为死代码。
+neg_text = pathlib.Path("interconnect-sdk/crates/interconnect-core/src/transport/p2p/negotiation.rs").read_text(encoding="utf-8")
+neg_prod = neg_text.split("#[cfg(test)]", 1)[0]
+if "select_outbound_paths(" not in neg_prod or "decide_inbound_protocol_strategy" not in neg_prod:
+    print("[门禁失败] strategy.rs 决策函数必须在 P2pPolicy 生产路径中接入，禁止退化为仅测试代码", file=sys.stderr)
+    sys.exit(1)
+
+# 3. 禁止 session/p2p/handoff.rs 绕过服务级客户端入组校验直接调用裸 p2p_query_response(。
+handoff_prod = pathlib.Path("interconnect-sdk/crates/interconnect-core/src/session/p2p/handoff.rs").read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
+if ".p2p_query_response(" in handoff_prod or "p2p_query_response_for_named_service(" not in handoff_prod:
+    print("[门禁失败] session/p2p/handoff.rs 必须通过 p2p_query_response_for_named_service() 检查客户端入组权限", file=sys.stderr)
+    sys.exit(1)
+
+# 4. 禁止 transport/p2p/association.rs 冻结入组前基线布尔，必须使用分阶段实时网卡关联检查。
+assoc_prod = pathlib.Path("interconnect-sdk/crates/interconnect-core/src/transport/p2p/association.rs").read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
+if "baseline_switches_wifi" in assoc_prod or "live_switches_primary_wifi_before_associate" not in assoc_prod or "live_switches_primary_wifi_after_associate" not in assoc_prod:
+    print("[门禁失败] transport/p2p/association.rs 必须分阶段实时校验网卡关联状态，禁止静态冻结 baseline_switches_wifi", file=sys.stderr)
+    sys.exit(1)
+
+# 5. 校验 wifi_self_test 阶段 2 在调用 driver.host_group( 之前检查 WifiDirectMode::LanOnly。
+stage2_prod = pathlib.Path("src/runtime/wifi_self_test/stage2_live_go.rs").read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
+lan_pos = stage2_prod.find("WifiDirectMode::LanOnly")
+host_pos = stage2_prod.find("driver.host_group(")
+if lan_pos == -1 or host_pos == -1 or lan_pos > host_pos:
+    print("[门禁失败] src/runtime/wifi_self_test/stage2_live_go.rs 必须在调用 driver.host_group() 之前检查 WifiDirectMode::LanOnly", file=sys.stderr)
+    sys.exit(1)
+
+# 6. 校验 Linux activate_staged 与 Windows join_staged 均在写临时配置之后、真正切网（connection up / WlanConnect）之前调用 will_associate()。
+linux_native = pathlib.Path("interconnect-sdk/crates/interconnect-driver-linux/src/wifi_p2p/native.rs").read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
+linux_act_start = linux_native.find("fn activate_staged(")
+linux_act = linux_native[linux_act_start:] if linux_act_start != -1 else ""
+l_add = linux_act.find('"add"')
+l_will = linux_act.find("will_associate()")
+l_up = linux_act.find("connection.activation_attempted = true;")
+if min(l_add, l_will, l_up) == -1 or not (l_add < l_will < l_up):
+    print("[门禁失败] Linux native.rs 必须在 nmcli connection add 之后、connection up 之前调用 will_associate()", file=sys.stderr)
+    sys.exit(1)
+
+win_native = pathlib.Path("interconnect-sdk/crates/interconnect-driver-windows/src/wifi_p2p/native.rs").read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
+win_join_start = win_native.find("pub fn join_staged(")
+win_join = win_native[win_join_start:] if win_join_start != -1 else ""
+w_set = win_join.find("set_profile(")
+w_will = win_join.find("will_associate()")
+w_conn = win_join.find("connect_profile(")
+if min(w_set, w_will, w_conn) == -1 or not (w_set < w_will < w_conn):
+    print("[门禁失败] Windows native.rs 必须在 set_profile() 之后、connect_profile() 之前调用 will_associate()", file=sys.stderr)
+    sys.exit(1)
+PY
+then
+    FAILED=1
+fi
+
+check_absent \
+    "GPUI 与应用接口层禁止手写散落的自检等级与路径字符串匹配，须经 WifiSelfTestGrade/ActiveDiagnosticPath 单源访问" \
+    '"LocalGoVerified"|"lan_wlan"|"ble_gatt"|"wifi_p2p"' \
+    src/gpui_app/ src/application_api/ --glob '*.rs' --glob '!layout_tests.rs' --glob '!diagnostics.rs'
+
+# 内存与唤醒防回退门禁：
+# 1. macOS BLE 驱动结构体必须经由自带 autoreleasepool 析构保护的 SendObj 持有 ObjC 对象；
+# 2. src/runtime/ 禁止在无交互门控的 loop + sleep/interval 中周期调用 probe_ble_adapter / probe_adapter_info。
+check_absent \
+    "macOS BLE 驱动（除 objc_util.rs 外）禁止结构体字段直接持有裸 Retained<，须统一使用 SendObj" \
+    -U 'struct\s+[A-Za-z0-9_]+[^{;]*\{[^}]*\bRetained\s*<|struct\s+[A-Za-z0-9_]+[^;{]*\([^)]*\bRetained\s*<' \
+    "$MACOS_DRIVER_SRC/ble/" --glob '*.rs' --glob '!objc_util.rs'
+
+check_absent \
+    "src/runtime/ 除 driver_factory.rs 外禁止直接调用底层 probe_adapter_info" \
+    '\bprobe_adapter_info\b' \
+    src/runtime/ --glob '*.rs' --glob '!driver_factory.rs'
+
+check_absent \
+    "src/runtime/ 除 driver_factory.rs 与 ble_inbound/mod.rs 外禁止调用 probe_ble_adapter" \
+    '\bprobe_ble_adapter\b' \
+    src/runtime/ --glob '*.rs' --glob '!driver_factory.rs' --glob '!**/ble_inbound/mod.rs'
+
+if ! python3 - <<'PY'
+import pathlib, re, sys
+
+path = pathlib.Path("src/runtime/sync/ble_inbound/mod.rs")
+text = path.read_text(encoding="utf-8")
+m = re.search(r"fn\s+spawn_adapter_info_refresher\b.*?(?=\n    pub\(crate\)\s+fn\s+start_ble_discovery\b)", text, re.S)
+if not m:
+    print("[门禁失败] 未找到 spawn_adapter_info_refresher 定义", file=sys.stderr)
+    sys.exit(1)
+body = m.group(0)
+if "subscribe_ble_adapter_info" not in body:
+    print("[门禁失败] macOS 适配器刷新器必须使用 subscribe_ble_adapter_info 事件流，禁止轮询重建", file=sys.stderr)
+    sys.exit(1)
+if "probe_ble_adapter" in body:
+    has_loop_sleep = ("loop" in body) and ("sleep(" in body or "interval(" in body)
+    has_interactive_gate = "subscribe_interactive_clients" in body and "wait_for(" in body
+    if has_loop_sleep and not has_interactive_gate:
+        print("[门禁失败] src/runtime/ 禁止在无交互门控的 loop + sleep/interval 中周期调用 probe_ble_adapter", file=sys.stderr)
+        sys.exit(1)
+PY
+then
+    FAILED=1
+fi
+
+# 多语言（i18n）单源与防漂移门禁
+check_absent \
+    "src/i18n/ 必须保持零上层依赖，禁止引用 gpui/runtime/services/application_api/daemon/ipc 等模块" \
+    -U '\b(crate|super)\s*::\s*(gpui_app|runtime|services|application_api|continuity|bluetooth|platform|daemon|ipc)\b|\bgpui\s*::' \
+    src/i18n/ --glob '*.rs'
+
+check_absent \
+    "除控制中心通用设置页外，src/gpui_app/views/ 禁止直接修改语言偏好" \
+    '\bset_language_preference\s*\(' \
+    src/gpui_app/views/ --glob '*.rs' --glob '!**/control_center/general.rs' --glob '!**/*_tests.rs' --glob '!**/tests.rs'
+
+if ! python3 - <<'PY'
+import pathlib, re, sys
+
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+TR_CALL_RE = re.compile(
+    r'\btr\s*\(\s*"((?:\\.|[^"\\])*)"\s*,\s*"((?:\\.|[^"\\])*)"\s*,?\s*\)',
+    re.S,
+)
+TEXT_INPUT_ZH_RE = re.compile(r'TextInput::new\s*\(\s*cx\s*,\s*"[^"]*[\u4e00-\u9fff]')
+
+scan_targets = [
+    pathlib.Path("src/gpui_app"),
+    pathlib.Path("src/daemon/tray.rs"),
+    pathlib.Path("src/host/notify.rs"),
+    pathlib.Path("src/host/notify"),
+    pathlib.Path("src/application_api/error.rs"),
+    pathlib.Path("src/application_api/settings.rs"),
+]
+
+files = []
+for target in scan_targets:
+    if target.is_file():
+        files.append(target)
+    elif target.is_dir():
+        files.extend(sorted(target.rglob("*.rs")))
+
+errors = []
+for path in files:
+    rel = path.as_posix()
+    if rel.endswith("_tests.rs") or rel.endswith("/tests.rs") or rel.endswith("test_support.rs"):
+        continue
+    text = path.read_text(encoding="utf-8")
+    # 仅检查生产代码部分（截断 #[cfg(test)] / #[cfg(all(test...))] 之后）
+    split_match = re.search(r'^\s*#\[cfg\((?:all\()?\s*test\b', text, re.M)
+    prod = text[: split_match.start()] if split_match else text
+
+    # 1. 禁止 TextInput::new(cx, "<中文>")，必须改用 TextInput::new_localized
+    for m in TEXT_INPUT_ZH_RE.finditer(prod):
+        line = prod.count("\n", 0, m.start()) + 1
+        errors.append(f"{rel}:{line}: TextInput 占位文案含中文，请使用 TextInput::new_localized")
+
+    # 2. 校验 tr("zh", "en") 第二参数非空且不含中文
+    for m in TR_CALL_RE.finditer(prod):
+        en = m.group(2)
+        if not en.strip() or CJK_RE.search(en):
+            line = prod.count("\n", 0, m.start()) + 1
+            errors.append(f"{rel}:{line}: tr() 英文参数为空或包含中文: {en!r}")
+
+if errors:
+    print("[门禁失败] 多语言静态防漂移检查未通过：", file=sys.stderr)
+    for err in errors[:30]:
+        print("  " + err, file=sys.stderr)
+    sys.exit(1)
+PY
+then
+    FAILED=1
+fi
+
+# Wave 2 架构防回退双静态门禁：
+# 门禁 A：application_api 与 runtime/control_plane 单向边界
+check_absent \
+    "application_api 禁止反向依赖 control_plane" \
+    '\bcontrol_plane\b' \
+    src/application_api/ --glob '*.rs'
+
+for retired_cp in \
+    src/runtime/control_plane/clipboard_api.rs \
+    src/runtime/control_plane/config_account_api.rs \
+    src/runtime/control_plane/mirror_api.rs \
+    src/runtime/control_plane/mishare_api.rs; do
+    if [[ -e "$retired_cp" ]]; then
+        echo "[门禁失败] 已收口至 application_api 的旧控制面文件不得重新出现: $retired_cp"
+        echo "$retired_cp"
+        echo
+        FAILED=1
+    fi
+done
+
+# 门禁 B：生产代码语义锁防回退（退役 sync_lock，禁止裸锁 unwrap 与毒化偷取 into_inner）
+if [[ -e "src/runtime/sync_lock.rs" ]]; then
+    echo "[门禁失败] 已退役的 src/runtime/sync_lock.rs 不得重新出现"
+    echo "src/runtime/sync_lock.rs"
+    echo
+    FAILED=1
+fi
+
+if ! python3 - <<'PY'
+import pathlib, re, sys
+
+MOD_TEST_RE = re.compile(
+    r'^\s*#\[cfg\((?:all\()?\s*test\b[^\n]*\]\s*(?:\n\s*#\[[^\]]*\]\s*)*\n\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+',
+    re.M,
+)
+SYNC_LOCK_RE = re.compile(r'\b(sync_lock|lock_or_recover|read_or_recover|write_or_recover)\b')
+LOCK_UNWRAP_RE = re.compile(r'\.(lock|read|write)\(\)\s*\.unwrap\(')
+POISON_STEAL_RE = re.compile(
+    r'poisoned\.into_inner\(|unwrap_or_else\s*\([^)]*into_inner\(|Err\s*\([^)]*\)\s*=>[^;{}]*into_inner\('
+)
+
+DRIVER_PREFIXES = (
+    "interconnect-sdk/crates/interconnect-driver-linux/",
+    "interconnect-sdk/crates/interconnect-driver-windows/",
+    "interconnect-sdk/crates/interconnect-driver-macos/",
+)
+LOCK_POLICY_FILE = "interconnect-sdk/crates/interconnect-core/src/util/lock_policy.rs"
+
+errors = []
+for root in (pathlib.Path("src"), pathlib.Path("interconnect-sdk/crates")):
+    if not root.exists():
+        continue
+    for path in sorted(root.rglob("*.rs")):
+        rel = path.as_posix()
+        if (
+            rel.endswith("_tests.rs")
+            or rel.endswith("/tests.rs")
+            or rel.endswith("test_support.rs")
+            or "/tests/" in rel
+        ):
+            continue
+        text = path.read_text(encoding="utf-8")
+        # 仅检查生产代码部分（截断 #[cfg(test)] / #[cfg(all(test...))] 测试模块之后）
+        split_match = MOD_TEST_RE.search(text)
+        prod = text[: split_match.start()] if split_match else text
+
+        for m in SYNC_LOCK_RE.finditer(prod):
+            line = prod.count("\n", 0, m.start()) + 1
+            errors.append(f"{rel}:{line}: 生产代码禁止重新引入已退役的 {m.group(0)}")
+
+        if rel == LOCK_POLICY_FILE or rel.startswith(DRIVER_PREFIXES):
+            continue
+
+        for m in LOCK_UNWRAP_RE.finditer(prod):
+            line = prod.count("\n", 0, m.start()) + 1
+            errors.append(f"{rel}:{line}: 生产代码禁止裸锁 {m.group(0)!r}，请改用 lock_policy 语义锁原语")
+
+        for m in POISON_STEAL_RE.finditer(prod):
+            line = prod.count("\n", 0, m.start()) + 1
+            errors.append(f"{rel}:{line}: 生产代码禁止吞毒偷取锁值 ({m.group(0)!r})，请改用 lock_policy 语义锁原语")
+
+if errors:
+    print("[门禁失败] 生产代码语义锁防回退检查未通过：", file=sys.stderr)
+    for err in errors[:50]:
+        print("  " + err, file=sys.stderr)
+    sys.exit(1)
+PY
+then
+    FAILED=1
+fi
+
+# Wave 3.3 FFI 硬门禁防回退校验：
+# 1. 校验 6 个根文件均声明 #![deny(unsafe_op_in_unsafe_fn)] 与 #![deny(clippy::undocumented_unsafe_blocks)]；
+# 2. 跨平台扫描全仓（含 macOS 宿主未编译的 linux/windows cfg 代码块）中每处 unsafe { 与 unsafe impl，
+#    强制紧邻上方存在含中文说明的 // SAFETY: 不变量注释。
+for ffi_root in \
+    "$CORE_SRC/lib.rs" \
+    "$LINUX_DRIVER_SRC/lib.rs" \
+    "$WINDOWS_DRIVER_SRC/lib.rs" \
+    "$MACOS_DRIVER_SRC/lib.rs" \
+    "src/main.rs" \
+    "src/services/mirror/mod.rs"; do
+    if [[ ! -f "$ffi_root" ]]; then
+        echo "[门禁失败] 缺少 FFI 硬门禁根文件: $ffi_root"
+        echo "$ffi_root"
+        echo
+        FAILED=1
+        continue
+    fi
+    if ! rg -q '^\s*#!\[deny\(unsafe_op_in_unsafe_fn\)\]' "$ffi_root" \
+        || ! rg -q '^\s*#!\[deny\(clippy::undocumented_unsafe_blocks\)\]' "$ffi_root"; then
+        echo "[门禁失败] $ffi_root 必须同时声明 #![deny(unsafe_op_in_unsafe_fn)] 与 #![deny(clippy::undocumented_unsafe_blocks)]"
+        echo "$ffi_root"
+        echo
+        FAILED=1
+    fi
+done
+
+if ! python3 - <<'PY'
+import pathlib, re, sys
+
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+UNSAFE_SITE_RE = re.compile(r"\bunsafe\s*(?:\{|impl\b)")
+
+
+def strip_rust_comments_and_strings(src: str) -> str:
+    """将 Rust 注释与字符串/字符字面量替换为空格，严格保留换行符以保持行号不变。"""
+    out = []
+    n = len(src)
+    i = 0
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        # 行注释
+        if ch == "/" and nxt == "/":
+            out.append("  ")
+            i += 2
+            while i < n and src[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        # 块注释（支持 Rust 嵌套块注释）
+        if ch == "/" and nxt == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                elif src[i] == "\n":
+                    out.append("\n")
+                    i += 1
+                else:
+                    out.append(" ")
+                    i += 1
+            continue
+        # 原始字符串字面量: r"...", r#"..."#, br#"..."#, cr#"..."#
+        raw_prefix = 0
+        if ch == "r":
+            raw_prefix = 1
+        elif ch in ("b", "c") and nxt == "r":
+            raw_prefix = 2
+        if raw_prefix:
+            j = i + raw_prefix
+            hashes = 0
+            while j < n and src[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and src[j] == '"':
+                out.append(" " * (j - i + 1))
+                i = j + 1
+                closing = '"' + ("#" * hashes)
+                while i < n:
+                    if src.startswith(closing, i):
+                        out.append(" " * len(closing))
+                        i += len(closing)
+                        break
+                    out.append("\n" if src[i] == "\n" else " ")
+                    i += 1
+                continue
+        # 普通字符串 / 字节字符串 / C 字符串
+        if ch == '"' or (ch in ("b", "c") and nxt == '"'):
+            step = 2 if ch in ("b", "c") else 1
+            out.append(" " * step)
+            i += step
+            while i < n:
+                c = src[i]
+                if c == "\\" and i + 1 < n:
+                    out.append(" ")
+                    out.append("\n" if src[i + 1] == "\n" else " ")
+                    i += 2
+                elif c == '"':
+                    out.append(" ")
+                    i += 1
+                    break
+                else:
+                    out.append("\n" if c == "\n" else " ")
+                    i += 1
+            continue
+        # 字符 / 字节字符字面量（排除生命周期 'a）
+        if ch == "'" or (ch == "b" and nxt == "'"):
+            start_q = i + (1 if ch == "b" else 0)
+            if start_q + 2 < n and src[start_q + 1] == "\\":
+                end_q = start_q + 3
+                while end_q < n and end_q <= start_q + 10 and src[end_q] != "'" and src[end_q] != "\n":
+                    end_q += 1
+                if end_q < n and src[end_q] == "'":
+                    out.append(" " * (end_q - i + 1))
+                    i = end_q + 1
+                    continue
+            elif start_q + 2 < n and src[start_q + 2] == "'" and src[start_q + 1] != "\n":
+                out.append(" " * (start_q + 3 - i))
+                i = start_q + 3
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def has_chinese_safety_comment_above(lines: list[str], target_idx: int) -> bool:
+    """校验 target_idx（0-indexed）上方紧邻处是否存在含中文说明的 `// SAFETY:` 注释。"""
+    j = target_idx - 1
+    comment_block: list[str] = []
+    skipped_expr_lines = 0
+    in_attr_brackets = 0
+    scanned = 0
+    while j >= 0 and scanned < 20:
+        scanned += 1
+        s = lines[j].strip()
+        if s.startswith("//"):
+            comment_block.append(s)
+            j -= 1
+            continue
+        if comment_block:
+            # 已收集完一个紧邻注释块，检查其中是否包含带中文的 SAFETY: 说明
+            ordered = list(reversed(comment_block))
+            joined = "\n".join(ordered)
+            idx = joined.find("SAFETY:")
+            if idx != -1 and CJK_RE.search(joined[idx:]):
+                return True
+            comment_block.clear()
+            # 若该注释块不含 SAFETY:，仅当上方紧邻属性时允许继续上溯
+            if not s.startswith("#[") and in_attr_brackets == 0:
+                return False
+        if not s:
+            return False
+        if in_attr_brackets > 0 or s.startswith("#[") or s.endswith("]"):
+            # 跳过单行或多行属性（如 #[cfg(...)] / #[allow(...)]）
+            in_attr_brackets += s.count("]") - s.count("[")
+            if in_attr_brackets < 0:
+                in_attr_brackets = 0
+            j -= 1
+            continue
+        if skipped_expr_lines < 2 and not s.endswith((";", "{", "}")):
+            skipped_expr_lines += 1
+            j -= 1
+            continue
+        return False
+
+    if comment_block:
+        ordered = list(reversed(comment_block))
+        joined = "\n".join(ordered)
+        idx = joined.find("SAFETY:")
+        if idx != -1 and CJK_RE.search(joined[idx:]):
+            return True
+    return False
+
+
+errors = []
+for root in (pathlib.Path("src"), pathlib.Path("interconnect-sdk/crates")):
+    if not root.exists():
+        continue
+    for path in sorted(root.rglob("*.rs")):
+        rel = path.as_posix()
+        text = path.read_text(encoding="utf-8")
+        if "unsafe" not in text:
+            continue
+        stripped = strip_rust_comments_and_strings(text)
+        lines = text.splitlines()
+        for m in UNSAFE_SITE_RE.finditer(stripped):
+            line_no = stripped.count("\n", 0, m.start()) + 1
+            if not has_chinese_safety_comment_above(lines, line_no - 1):
+                errors.append(
+                    f"{rel}:{line_no}: `{m.group(0).strip()}` 紧邻上方缺少含中文说明的 `// SAFETY:` 不变量注释"
+                )
+
+if errors:
+    print("[门禁失败] Wave 3.3 FFI 中文 `// SAFETY:` 静态门禁检查未通过：", file=sys.stderr)
+    for err in errors[:50]:
+        print("  " + err, file=sys.stderr)
+    if len(errors) > 50:
+        print(f"  ... 共 {len(errors)} 处未达标", file=sys.stderr)
     sys.exit(1)
 PY
 then

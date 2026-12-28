@@ -1,7 +1,6 @@
 //! BLE 专用业务线路共享的账号身份及会话密钥装配；不拥有平台连接或业务状态机。
 
 use super::{Runtime, load_peer_d2d_key, select_freshest_d2d};
-use crate::runtime::sync_lock::MutexExt;
 use interconnect_core::sdk::host_adapter::HostAdapter;
 use interconnect_core::sdk::protocol::{
     auth::d2d_cipher::DirectionalD2dKeys,
@@ -24,7 +23,16 @@ impl Runtime {
     }
 
     pub(super) fn prepare_ble_credentials(&self, device_id: Option<&str>, peer_did: Option<&str>) -> BleBusinessCredentials {
-        let live = device_id.and_then(|id| self.transport.ble_learned_d2d.lock_or_recover().get(&id.trim().to_ascii_uppercase()).copied());
+        let live = device_id.and_then(|id| {
+            self.transport
+                .current_generation()?
+                .peers
+                .read()
+                .ok()?
+                .ble_learned_d2d
+                .get(&id.trim().to_ascii_uppercase())
+                .copied()
+        });
         let disk = peer_did.and_then(|did| load_peer_d2d_key(&self.identity_data_dir(), did));
         let d2d = select_freshest_d2d(live, disk);
         let (identity, local_cred, local_device_info) = match self.ble_local_credentials() {

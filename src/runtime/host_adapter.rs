@@ -6,22 +6,34 @@ use crate::continuity::{
     sdk::host_adapter::*,
 };
 use crate::host::config::AppConfig;
-use crate::host::device_profile::{
-    permits_p2p_for_path, requires_network_switch_confirmation, DeviceMode, TransferPreferences,
-};
+use crate::host::device_profile::{DeviceMode, NetworkAdvancedSettings, WifiDirectMode};
 use crate::services::file_transfer::FileTransferEngine;
-use crate::host::lock_policy::lock_required;
+use crate::host::lock_policy::CriticalMutex;
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, Mutex};
-use interconnect_core::driver_api::wifi_p2p::WifiP2pDriver;
+use std::path::PathBuf;
+use std::sync::Arc;
+use interconnect_core::driver_api::wifi_p2p::{
+    AdapterCompatibilityRecord, P2pAction, WifiP2pDriver,
+};
+
+const PCMANAGER_TRANSFER_SERVICE: &str = "pcmanager:miLyraShareTransfer";
+
+fn direct_mode_permits_action(mode: WifiDirectMode, switches_primary_wifi: bool) -> bool {
+    match mode {
+        WifiDirectMode::LanOnly => false,
+        WifiDirectMode::ConcurrentOnly => !switches_primary_wifi,
+        WifiDirectMode::AllowSwitch => true,
+    }
+}
 
 pub(super) struct ApplicationHostAdapter {
-    state: Mutex<HostSnapshot>,
+    state: CriticalMutex<HostSnapshot>,
     // 不读取中毒的身份快照；隔离快照永久撤销账号及能力声明，版本号使旧代次失效。
     quarantined: HostSnapshot,
     enrolled: std::sync::atomic::AtomicBool,
-    bluetooth_identity: crate::bluetooth::local_identity::LocalBluetoothIdentity,
+    bluetooth_identity: crate::platform::bluetooth_identity::LocalBluetoothIdentity,
     wifi: Arc<dyn WifiP2pDriver>,
+    compatibility_cache_path: PathBuf,
     transfer: Option<(Arc<super::configuration::Configuration>, std::sync::Weak<FileTransferEngine>)>,
 }
 
@@ -68,10 +80,14 @@ impl ApplicationHostAdapter {
         quarantined.local_device.capabilities.mdns_extensions.clear();
         Self {
             enrolled: std::sync::atomic::AtomicBool::new(false),
-            state: Mutex::new(initial),
+            state: CriticalMutex::new(initial, "宿主身份快照"),
             quarantined,
             bluetooth_identity: Default::default(),
             wifi,
+            compatibility_cache_path: config
+                .data_dir
+                .join("hardware")
+                .join("wifi_compatibility.json"),
             transfer: None,
         }
     }
@@ -86,7 +102,7 @@ impl ApplicationHostAdapter {
     }
 
     pub(super) fn update_config(&self, config: &AppConfig) -> anyhow::Result<()> {
-        let mut state = lock_required(&self.state, "宿主身份快照")?;
+        let mut state = self.state.lock()?;
         let mut next = local_descriptor(config, state.local_device.local_ble_short_id);
         if config.device_mode == DeviceMode::MacBook {
             if next.device_type == state.local_device.device_type {
@@ -123,7 +139,7 @@ impl ApplicationHostAdapter {
     /// 账号授权上下文更换后，旧快照中的认证代次立即失效。
     pub(super) fn replace_account(&self, user_id: Option<&str>) -> anyhow::Result<()> {
         self.enrolled.store(false, std::sync::atomic::Ordering::Release);
-        let mut state = lock_required(&self.state, "宿主身份快照")?;
+        let mut state = self.state.lock()?;
         if state.local_device.device_type == DeviceMode::MacBook.device_type() {
             Self::unbind_macbook(&mut state.local_device);
         }
@@ -137,7 +153,7 @@ impl ApplicationHostAdapter {
     }
 
     pub(super) fn bind_profile(&self, profile: &crate::continuity::identity::profile::LinuxDeviceProfile) -> anyhow::Result<()> {
-        let mut state = lock_required(&self.state, "宿主身份快照")?;
+        let mut state = self.state.lock()?;
         if state.local_device.device_type == DeviceMode::MacBook.device_type() {
             state.local_device.device_id = profile.did().to_owned();
         }
@@ -151,7 +167,7 @@ impl ApplicationHostAdapter {
 
     /// 证书引导成功后，已有证书材料及信任密钥可能已换代，旧任务须重新读取。
     pub(super) fn identity_ready(&self, short_id: Option<ShortDeviceId>) -> anyhow::Result<()> {
-        let mut state = lock_required(&self.state, "宿主身份快照")?;
+        let mut state = self.state.lock()?;
         if let Some(short_id) = short_id { state.local_device.local_ble_short_id = short_id; }
         state.revision += 1;
         state.identity_revision += 1;
@@ -163,26 +179,82 @@ impl ApplicationHostAdapter {
         !self.state.is_poisoned() && self.enrolled.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// 判断当前 P2P 升级是否会打断本机主 Wi-Fi 连接。
-    /// 支持独立虚拟网卡 Autonomous GO 或无线接口未连接时返回 `false`；
-    /// 已连接且需切网或无法探测状态时按保守策略视为会切换主 Wi-Fi。
+    /// 按具体物理动作判断当前 P2P 动作是否会打断本机主 Wi-Fi 连接。
+    pub(crate) fn p2p_switches_primary_wifi_for(&self, action: P2pAction) -> bool {
+        self.wifi.switches_primary_wifi_for(action)
+    }
+
+    /// 兼容旧调用的驱动级切网判定。
     pub(crate) fn p2p_switches_primary_wifi(&self) -> bool {
         self.wifi.switches_primary_wifi()
     }
 }
 
 impl HostAdapter for ApplicationHostAdapter {
+    fn wifi_direct_mode(&self) -> WifiDirectMode {
+        self.transfer
+            .as_ref()
+            .and_then(|(settings, _)| {
+                settings
+                    .read()
+                    .ok()
+                    .map(|config| config.network_direct.wifi_direct_mode(config.device_mode))
+            })
+            .unwrap_or(WifiDirectMode::ConcurrentOnly)
+    }
+
+    fn network_advanced_settings(&self) -> NetworkAdvancedSettings {
+        self.transfer
+            .as_ref()
+            .and_then(|(settings, _)| {
+                settings
+                    .read()
+                    .ok()
+                    .map(|config| config.network_direct.network_advanced(config.device_mode))
+            })
+            .unwrap_or_default()
+    }
+
     fn allow_p2p_upgrade(&self, service: &str, peer_on_lan: bool) -> bool {
+        self.allow_p2p_action(service, peer_on_lan, P2pAction::HostAutonomousGo)
+            || self.allow_p2p_action(service, peer_on_lan, P2pAction::JoinConcurrentGc)
+            || self.allow_p2p_action(service, peer_on_lan, P2pAction::JoinLegacySwitchSta)
+    }
+
+    fn allow_explicit_direct_send(&self, service: &str, identity_revision: u64) -> bool {
+        let Some((settings, _)) = &self.transfer else { return false };
+        let Ok(config) = settings.read() else { return false };
+        // 仅授权本身份电脑发往手机的互传线路，投屏、入站和服务别名不能借用。
+        config.cross_device_flow_enabled
+            && config.network_direct.wifi_direct_mode(config.device_mode) != WifiDirectMode::LanOnly
+            && service == config.device_mode.mishare().target
+            && self.state.lock().is_ok_and(|state| {
+                state.identity_revision == identity_revision && state.account.is_some()
+                    && state.local_device.device_type == config.device_mode.device_type()
+            })
+    }
+
+    fn allow_p2p_action(&self, service: &str, peer_on_lan: bool, action: P2pAction) -> bool {
+        let switches_primary_wifi = self.p2p_switches_primary_wifi_for(action);
+        self.allow_p2p_action_with_impact(service, peer_on_lan, action, switches_primary_wifi)
+    }
+
+    fn allow_p2p_action_with_impact(
+        &self,
+        service: &str,
+        peer_on_lan: bool,
+        _action: P2pAction,
+        switches_primary_wifi: bool,
+    ) -> bool {
         use crate::services::mirror::protocol::{
             MIRROR_CAR_CAST_SERVICE_ID, MIRROR_CAST_FULL_SERVICE_NAME, MIRROR_CAST_PACKAGE,
             MIRROR_CAST_SERVICE_ID,
         };
-        let switches_primary_wifi = self.p2p_switches_primary_wifi();
         if matches!(
             service.rsplit(':').next(),
             Some(MIRROR_CAST_SERVICE_ID | MIRROR_CAR_CAST_SERVICE_ID)
         ) {
-            // 投屏与文件互传共用同一份网络与切网偏好；仅小米电脑身份的规范 cast 线路可按策略协商 P2P。
+            // 仅小米电脑身份的规范 cast 线路可按单源直连策略协商 P2P。
             let local = self.snapshot().local_device;
             let advertised = service == MIRROR_CAST_FULL_SERVICE_NAME
                 && local.device_type == DeviceMode::XiaomiPc.device_type()
@@ -197,11 +269,14 @@ impl HostAdapter for ApplicationHostAdapter {
                 return !peer_on_lan;
             };
             let Ok(config) = settings.read() else { return false };
-            let preferences = config.transfer_settings.get(config.device_mode);
+            let direct_mode = config.network_direct.wifi_direct_mode(config.device_mode);
+            let advanced = config.network_direct.network_advanced(config.device_mode);
+            // 同网 com.xiaomi.mirror:cast 在 LanOnly 或 prefer_lan_when_concurrent 时拒绝 P2P 升级，
+            // 以便回复 52020 并由桌面端触发反向 WLAN (128) 接管。
             return config.cross_device_flow_enabled
                 && config.mirror_relay_enabled
-                && permits_p2p_for_path(preferences, switches_primary_wifi)
-                && !(peer_on_lan && preferences.prefer_lan)
+                && direct_mode_permits_action(direct_mode, switches_primary_wifi)
+                && !(peer_on_lan && advanced.prefer_lan_when_concurrent)
                 && local.device_type == config.device_mode.device_type();
         }
         if !is_file_transfer(service) {
@@ -211,65 +286,95 @@ impl HostAdapter for ApplicationHostAdapter {
         }
         let Some((settings, _)) = &self.transfer else { return false };
         let Ok(config) = settings.read() else { return false };
-        let preferences = config.transfer_settings.get(config.device_mode);
-        config.cross_device_flow_enabled
-            && permits_p2p_for_path(preferences, switches_primary_wifi)
-            && !(peer_on_lan && preferences.prefer_lan)
-            && self.snapshot().local_device.device_type == config.device_mode.device_type()
-    }
-
-    fn allow_p2p_client_join(&self) -> bool {
-        use interconnect_core::driver_api::wifi_p2p::WifiConnectionState;
-        // Windows 虚拟建组失败后会走物理网卡入组，此时不能沿用建组时的免切网判断。
-        let Some((settings, _)) = &self.transfer else { return true };
-        let protected = {
-            let Ok(config) = settings.read() else { return false };
-            config.transfer_settings.get(config.device_mode).prevent_wifi_switch
-        };
-        !protected || !self.wifi.capabilities().host_autonomous_go || self.wifi.local_wifi_info()
-            .is_some_and(|info| info.state == WifiConnectionState::Disconnected)
+        let direct_mode = config.network_direct.wifi_direct_mode(config.device_mode);
+        let advanced = config.network_direct.network_advanced(config.device_mode);
+        if !config.cross_device_flow_enabled
+            || !direct_mode_permits_action(direct_mode, switches_primary_wifi)
+            || self.snapshot().local_device.device_type != config.device_mode.device_type()
+        {
+            return false;
+        }
+        // §5.4：小米电脑入站 pcmanager:miLyraShareTransfer 在手机侧无 52020 WLAN 回退分支；
+        // ConcurrentOnly 下即使同网也允许无损 HostAutonomousGo/JoinConcurrentGc，但严禁 JoinLegacySwitchSta。
+        if service == PCMANAGER_TRANSFER_SERVICE && config.device_mode == DeviceMode::XiaomiPc {
+            return true;
+        }
+        !(peer_on_lan && advanced.prefer_lan_when_concurrent)
     }
 
     fn authorize_p2p_join(&self, service: &str, active: &dyn Fn() -> bool) -> bool {
+        let action = if !self.p2p_switches_primary_wifi_for(P2pAction::HostAutonomousGo) {
+            P2pAction::HostAutonomousGo
+        } else if !self.p2p_switches_primary_wifi_for(P2pAction::JoinConcurrentGc) {
+            P2pAction::JoinConcurrentGc
+        } else {
+            P2pAction::JoinLegacySwitchSta
+        };
+        self.authorize_p2p_action(service, action, active)
+    }
+
+    fn authorize_p2p_action(
+        &self,
+        service: &str,
+        action: P2pAction,
+        active: &dyn Fn() -> bool,
+    ) -> bool {
+        let switches_primary_wifi = self.p2p_switches_primary_wifi_for(action);
+        self.authorize_p2p_action_with_impact(service, action, switches_primary_wifi, active)
+    }
+
+    fn authorize_p2p_action_with_impact(
+        &self,
+        service: &str,
+        _action: P2pAction,
+        switches_primary_wifi: bool,
+        active: &dyn Fn() -> bool,
+    ) -> bool {
         use crate::services::mirror::protocol::MIRROR_CAST_FULL_SERVICE_NAME;
         let is_cast = service == MIRROR_CAST_FULL_SERVICE_NAME;
         if !is_cast && !is_file_transfer(service) {
             return false;
         }
-        let Some((settings, transfer)) = &self.transfer else {
+        let Some((settings, _transfer)) = &self.transfer else {
             return is_cast && active();
         };
         let revision = self.snapshot().identity_revision;
-        let switches_primary_wifi = self.p2p_switches_primary_wifi();
-        let (permitted, needs_prompt) = {
+        let permitted = {
             let Ok(config) = settings.read() else { return false };
-            let explicit = config.transfer_settings.explicit(config.device_mode);
-            let preferences =
-                explicit.unwrap_or_else(|| TransferPreferences::defaults(config.device_mode));
-            let p2p_allowed = permits_p2p_for_path(preferences, switches_primary_wifi);
-            let allowed = if is_cast {
+            let direct_mode = config.network_direct.wifi_direct_mode(config.device_mode);
+            let p2p_allowed = direct_mode_permits_action(direct_mode, switches_primary_wifi);
+            if is_cast {
                 config.device_mode == DeviceMode::XiaomiPc
                     && config.cross_device_flow_enabled
                     && config.mirror_relay_enabled
                     && p2p_allowed
             } else {
                 config.cross_device_flow_enabled && p2p_allowed
-            };
-            let prompt = requires_network_switch_confirmation(
-                config.device_mode,
-                explicit,
-                switches_primary_wifi,
-            );
-            (allowed, prompt)
+            }
         };
         if !permitted {
             return false;
         }
-        let current = || active() && self.snapshot().identity_revision == revision;
-        if !needs_prompt {
-            return current();
+        active() && self.snapshot().identity_revision == revision
+    }
+
+    fn load_wifi_compatibility_records(&self) -> Vec<AdapterCompatibilityRecord> {
+        std::fs::read(&self.compatibility_cache_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_wifi_compatibility_records(&self, records: &[AdapterCompatibilityRecord]) {
+        if let Some(parent) = self.compatibility_cache_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
         }
-        transfer.upgrade().is_some_and(|engine| engine.confirm_network_switch(current))
+        if let Ok(bytes) = serde_json::to_vec_pretty(records) {
+            if let Err(err) = crate::host::atomic_file::write(&self.compatibility_cache_path, &bytes)
+            {
+                tracing::warn!(%err, "保存无线网卡兼容性脱敏缓存失败");
+            }
+        }
     }
 
     fn local_os_type(&self, device: &LocalDeviceDescriptor) -> i32 {

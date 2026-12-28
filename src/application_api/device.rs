@@ -1,5 +1,5 @@
-use super::{client::DeviceApi, AppClient, AppResult, CloudPeerOptions, DeviceInfo, DeviceState};
-use crate::ipc::protocol::{RpcRequest, RpcResponse};
+use super::{client::DeviceApi, AppResult, CloudPeerOptions, DeviceInfo, DeviceState};
+use crate::ipc::protocol::device_rpc;
 use crate::runtime::sync_state::SyncState;
 
 impl DeviceApi<'_> {
@@ -8,10 +8,9 @@ impl DeviceApi<'_> {
         &self, target: String, change: Option<(String, Option<String>)>,
     ) -> AppResult<CloudPeerOptions> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_async(RpcRequest::DeviceCloudPeers { target, change }).await? {
-                RpcResponse::CloudPeerOptions(options) => Ok(options),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc
+                .call_async(device_rpc::CloudPeers { target, change })
+                .await;
         }
         let runtime = self.0.active_runtime()?.clone();
         let trace = crate::host::logging::Trace::background(crate::host::logging::Operation::Device);
@@ -24,10 +23,7 @@ impl DeviceApi<'_> {
     /// 只等待刷新请求提交，设备出现由订阅通知。
     pub(crate) async fn refresh(&self) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_async(RpcRequest::DeviceRefresh).await? {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(device_rpc::Refresh).await;
         }
         self.0
             .run(|runtime| {
@@ -39,9 +35,9 @@ impl DeviceApi<'_> {
 
     pub(crate) fn snapshot(&self) -> DeviceState {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_blocking(RpcRequest::DeviceSnapshot) {
-                Ok(RpcResponse::DeviceState(state)) => state,
-                _ => DeviceState {
+            return ipc
+                .call_blocking(device_rpc::Snapshot)
+                .unwrap_or_else(|_| DeviceState {
                     service_running: false,
                     transport_ready: false,
                     local_monitor_running: false,
@@ -58,8 +54,7 @@ impl DeviceApi<'_> {
                     ble: Default::default(),
                     p2p: Default::default(),
                     firewall: Default::default(),
-                },
-            };
+                });
         }
         let runtime = self
             .0

@@ -40,19 +40,19 @@ enum ServiceBadgeState {
 fn status_pill(state: ServiceBadgeState, palette: ThemePalette) -> Div {
     let (label, bg, fg, dot) = match state {
         ServiceBadgeState::Running => (
-            "运行中",
+            crate::i18n::tr("运行中", "Running"),
             palette.connected_bg,
             palette.connected,
             palette.connected,
         ),
         ServiceBadgeState::Paused => (
-            "已暂停",
+            crate::i18n::tr("已暂停", "Paused"),
             palette.subtle_btn_bg,
             palette.text_secondary,
             palette.offline_dot,
         ),
         ServiceBadgeState::Stopped => (
-            "未运行",
+            crate::i18n::tr("未运行", "Stopped"),
             palette.subtle_btn_bg,
             palette.text_muted,
             palette.offline_dot,
@@ -120,8 +120,8 @@ impl ControlCenterModal {
             .child(
                 card_action_button(
                     "ctrl-shutdown-daemon-btn",
-                    "停止并退出",
-                    "确认退出",
+                    crate::i18n::tr("停止并退出", "Stop and Quit"),
+                    crate::i18n::tr("确认退出", "Confirm Quit"),
                     quit_confirming,
                     palette,
                 )
@@ -194,7 +194,7 @@ impl ControlCenterModal {
                                     .line_height(px(22.0))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(palette.text_primary)
-                                    .child("小米互联"),
+                                    .child(crate::i18n::common::app_name()),
                             )
                             .child(
                                 div()
@@ -237,7 +237,13 @@ impl ControlCenterModal {
                         if let Err(err) = client.updater().set_channel(ch).await {
                             let _ = this.update(cx, |this, cx| {
                                 this.pending_update_check = None;
-                                this.show_toast(format!("切换更新通道失败：{err}"), cx);
+                                let msg = match crate::i18n::current_locale() {
+                                    crate::i18n::Locale::ZhCn => format!("切换更新通道失败：{err}"),
+                                    crate::i18n::Locale::EnUs => {
+                                        format!("Failed to switch update channel: {err}")
+                                    }
+                                };
+                                this.show_toast(msg, cx);
                             });
                         }
                     })
@@ -250,7 +256,10 @@ impl ControlCenterModal {
             .w_full()
             .flex()
             .flex_col()
-            .child(ui_section_label("软件更新", palette))
+            .child(ui_section_label(
+                crate::i18n::tr("软件更新", "Software Update"),
+                palette,
+            ))
             .child(
                 card(palette)
                     .child(self.render_check_update_row(updater, palette, cx))
@@ -276,7 +285,7 @@ impl ControlCenterModal {
                                         div()
                                             .text_size(px(FONT_BODY_LG))
                                             .text_color(palette.text_primary)
-                                            .child("更新通道"),
+                                            .child(crate::i18n::tr("更新通道", "Update Channel")),
                                     )
                                     .when(updater.installed_is_dev_source, |col| {
                                         col.child(
@@ -284,7 +293,10 @@ impl ControlCenterModal {
                                                 .truncate()
                                                 .text_size(px(FONT_CAPTION))
                                                 .text_color(palette.text_secondary)
-                                                .child("当前为本地开发构建"),
+                                                .child(crate::i18n::tr(
+                                                    "当前为本地开发构建",
+                                                    "Local development build",
+                                                )),
                                         )
                                     }),
                             )
@@ -301,7 +313,7 @@ impl ControlCenterModal {
                     )
                     .child(ui_switch_row(
                         "ctrl-auto-check-update-switch",
-                        "自动检查更新",
+                        crate::i18n::tr("自动检查更新", "Automatically Check for Updates"),
                         None,
                         auto_check,
                         false,
@@ -312,7 +324,15 @@ impl ControlCenterModal {
                             cx.spawn(async move |this, cx| {
                                 if let Err(err) = client.updater().set_auto_check(next).await {
                                     let _ = this.update(cx, |this, cx| {
-                                        this.show_toast(format!("保存自动检查设置失败：{err}"), cx);
+                                        let msg = match crate::i18n::current_locale() {
+                                            crate::i18n::Locale::ZhCn => {
+                                                format!("保存自动检查设置失败：{err}")
+                                            }
+                                            crate::i18n::Locale::EnUs => {
+                                                format!("Failed to save auto-check setting: {err}")
+                                            }
+                                        };
+                                        this.show_toast(msg, cx);
                                     });
                                 }
                             })
@@ -321,7 +341,7 @@ impl ControlCenterModal {
                     ))
                     .child(ui_switch_row(
                         "ctrl-auto-download-update-switch",
-                        "后台自动下载更新",
+                        crate::i18n::tr("后台自动下载更新", "Download Updates in Background"),
                         None,
                         auto_download,
                         true,
@@ -332,10 +352,17 @@ impl ControlCenterModal {
                             cx.spawn(async move |this, cx| {
                                 if let Err(err) = client.updater().set_auto_download(next).await {
                                     let _ = this.update(cx, |this, cx| {
-                                        this.show_toast(
-                                            format!("保存自动下载设置失败：{err}"),
-                                            cx,
-                                        );
+                                        let msg = match crate::i18n::current_locale() {
+                                            crate::i18n::Locale::ZhCn => {
+                                                format!("保存自动下载设置失败：{err}")
+                                            }
+                                            crate::i18n::Locale::EnUs => {
+                                                format!(
+                                                    "Failed to save auto-download setting: {err}"
+                                                )
+                                            }
+                                        };
+                                        this.show_toast(msg, cx);
                                     });
                                 }
                             })
@@ -367,7 +394,11 @@ impl ControlCenterModal {
             if let Err(err) = client.updater().check_now().await {
                 let _ = this.update(cx, |this, cx| {
                     this.pending_update_check = None;
-                    this.show_toast(format!("发起检查更新失败：{err}"), cx);
+                    let msg = match crate::i18n::current_locale() {
+                        crate::i18n::Locale::ZhCn => format!("发起检查更新失败：{err}"),
+                        crate::i18n::Locale::EnUs => format!("Failed to check for updates: {err}"),
+                    };
+                    this.show_toast(msg, cx);
                 });
             }
         })
@@ -383,17 +414,41 @@ impl ControlCenterModal {
     ) -> Stateful<Div> {
         let checking = matches!(updater.phase, UpdaterPhase::Checking);
         let (status_text, status_color) = match &updater.phase {
-            UpdaterPhase::Checking => ("正在检查…", palette.text_secondary),
-            UpdaterPhase::UpToDate => ("当前已是最新版本", palette.connected),
-            UpdaterPhase::NoPublishedRelease => ("当前通道暂无发布版本", palette.text_secondary),
-            UpdaterPhase::Error { .. } => ("重试", palette.text_secondary),
+            UpdaterPhase::Checking => (
+                crate::i18n::tr("正在检查…", "Checking…"),
+                palette.text_secondary,
+            ),
+            UpdaterPhase::UpToDate => (
+                crate::i18n::tr("当前已是最新版本", "Up to date"),
+                palette.connected,
+            ),
+            UpdaterPhase::NoPublishedRelease => (
+                crate::i18n::tr("当前通道暂无发布版本", "No release on this channel"),
+                palette.text_secondary,
+            ),
+            UpdaterPhase::Error { .. } => (
+                crate::i18n::tr("重试", "Retry"),
+                palette.text_secondary,
+            ),
             UpdaterPhase::Idle => ("", palette.text_secondary),
             UpdaterPhase::Available(target) => match target.availability {
-                UpdateAvailabilityKind::Upgrade => ("查看新版本", palette.accent),
-                UpdateAvailabilityKind::ChannelRollback => ("可切回正式版", palette.accent),
+                UpdateAvailabilityKind::Upgrade => (
+                    crate::i18n::tr("查看新版本", "View Update"),
+                    palette.accent,
+                ),
+                UpdateAvailabilityKind::ChannelRollback => (
+                    crate::i18n::tr("可切回正式版", "Switch to Stable"),
+                    palette.accent,
+                ),
             },
-            UpdaterPhase::Downloading { .. } => ("查看下载进度", palette.accent),
-            UpdaterPhase::ReadyToInstall { .. } => ("更新已就绪", palette.accent),
+            UpdaterPhase::Downloading { .. } => (
+                crate::i18n::tr("查看下载进度", "View Progress"),
+                palette.accent,
+            ),
+            UpdaterPhase::ReadyToInstall { .. } => (
+                crate::i18n::tr("更新已就绪", "Ready to Install"),
+                palette.accent,
+            ),
         };
         let error_info = match &updater.phase {
             UpdaterPhase::Error {
@@ -436,9 +491,13 @@ impl ControlCenterModal {
                         div()
                             .text_size(px(FONT_BODY_LG))
                             .text_color(palette.text_primary)
-                            .child("检查更新"),
+                            .child(crate::i18n::tr("检查更新", "Check for Updates")),
                     )
                     .when_some(error_info, |col, (message, fallback_url)| {
+                        let err_line = match crate::i18n::current_locale() {
+                            crate::i18n::Locale::ZhCn => format!("更新失败：{message}"),
+                            crate::i18n::Locale::EnUs => format!("Update failed: {message}"),
+                        };
                         col.child(
                             div()
                                 .flex()
@@ -446,11 +505,7 @@ impl ControlCenterModal {
                                 .flex_wrap()
                                 .gap_1p5()
                                 .text_size(px(FONT_CAPTION))
-                                .child(
-                                    div()
-                                        .text_color(palette.danger)
-                                        .child(format!("更新失败：{message}")),
-                                )
+                                .child(div().text_color(palette.danger).child(err_line))
                                 .child(
                                     div()
                                         .id("ctrl-open-releases-error")
@@ -464,7 +519,7 @@ impl ControlCenterModal {
                                             cx.stop_propagation();
                                             SystemApi::open_external_url(&fallback_url);
                                         })
-                                        .child("打开发布页"),
+                                        .child(crate::i18n::tr("打开发布页", "Open Releases")),
                                 ),
                         )
                     }),
@@ -481,7 +536,7 @@ impl ControlCenterModal {
                             cx.stop_propagation();
                             this.check_for_updates(cx);
                         }))
-                        .child("重新检查"),
+                        .child(crate::i18n::tr("重新检查", "Recheck")),
                 )
             })
             .child(
@@ -519,14 +574,17 @@ impl ControlCenterModal {
             .w_full()
             .flex()
             .flex_col()
-            .child(ui_section_label("项目", palette))
+            .child(ui_section_label(
+                crate::i18n::tr("项目", "Project"),
+                palette,
+            ))
             .child(
                 card(palette)
                     .child(Self::about_action_row(
                         "about-version-row",
                         "about-version-group",
                         "about-version-copy",
-                        "当前版本",
+                        crate::i18n::tr("当前版本", "Version"),
                         version_value,
                         "icons/copy.svg",
                         false,
@@ -534,7 +592,7 @@ impl ControlCenterModal {
                         cx.listener(move |this, _, _, cx| {
                             this.services.copy_text_with_toast(
                                 version_to_copy.clone(),
-                                "已复制版本信息",
+                                crate::i18n::tr("已复制版本信息", "Version copied"),
                                 cx,
                             );
                         }),
@@ -543,7 +601,7 @@ impl ControlCenterModal {
                         "about-changelog-row",
                         "about-changelog-group",
                         "about-changelog-link",
-                        "更新日志",
+                        crate::i18n::tr("更新日志", "Changelog"),
                         String::new(),
                         "icons/chevron_right.svg",
                         false,
@@ -554,7 +612,7 @@ impl ControlCenterModal {
                         "about-repo-row",
                         "about-repo-group",
                         "about-repo-link",
-                        "开源仓库",
+                        crate::i18n::tr("开源仓库", "Repository"),
                         PROJECT_REPO_DISPLAY.to_owned(),
                         "icons/chevron_right.svg",
                         false,
@@ -565,7 +623,7 @@ impl ControlCenterModal {
                         "about-license-row",
                         "about-license-group",
                         "about-license-link",
-                        "开源协议",
+                        crate::i18n::tr("开源协议", "License"),
                         PROJECT_LICENSE_NAME.to_owned(),
                         "icons/chevron_right.svg",
                         false,
@@ -576,7 +634,7 @@ impl ControlCenterModal {
                         "about-author-row",
                         "about-author-group",
                         "about-author-link",
-                        "作者",
+                        crate::i18n::tr("作者", "Author"),
                         PROJECT_AUTHOR_NAME.to_owned(),
                         "icons/chevron_right.svg",
                         false,
@@ -587,7 +645,7 @@ impl ControlCenterModal {
                         "about-contributors-row",
                         "about-contributors-group",
                         "about-contributors-link",
-                        "贡献者",
+                        crate::i18n::tr("贡献者", "Contributors"),
                         String::new(),
                         "icons/chevron_right.svg",
                         true,

@@ -11,6 +11,9 @@ use std::{
 };
 use uuid::Uuid;
 
+mod connect_error;
+mod controller;
+pub(super) use connect_error::ConnectError;
 mod local;
 mod local_binding;
 mod remote;

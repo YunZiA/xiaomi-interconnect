@@ -1,27 +1,33 @@
 //! 二维码卡片：深浅主题均保持纯白高对比度底色，占位与遮罩态保持卡片与提示行位置不变。
 
-use gpui::{div, img, prelude::*, px, Context, ObjectFit};
+use gpui::{div, img, prelude::*, px, Context, ObjectFit, Window};
 
 use super::{LoginView, QrUiState};
 use crate::gpui_app::components::tokens::{FONT_CAPTION, RADIUS_LOGIN_CARD};
-use crate::gpui_app::components::{ui_button, ui_icon_button, ButtonSize, ButtonVariant};
+use crate::gpui_app::components::{
+    ui_button, ui_icon_button, ButtonSize, ButtonVariant, FocusableControlExt, IconButtonExt,
+};
 use crate::gpui_app::theme::ThemePalette;
+use crate::i18n::tr;
 
 impl LoginView {
     pub(super) fn render_qr(
         &self,
         palette: ThemePalette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (image, notice) = match &self.qr_state {
             QrUiState::Loading => (None, None),
             QrUiState::Ready { image } => (Some(image), None),
-            QrUiState::Expired { image } => {
-                (image.as_ref(), Some(("二维码已过期", palette.warning)))
-            }
-            QrUiState::Cancelled { image } => {
-                (image.as_ref(), Some(("扫码已取消", palette.text_secondary)))
-            }
+            QrUiState::Expired { image } => (
+                image.as_ref(),
+                Some((tr("二维码已过期", "QR code expired"), palette.warning)),
+            ),
+            QrUiState::Cancelled { image } => (
+                image.as_ref(),
+                Some((tr("扫码已取消", "QR sign-in cancelled"), palette.text_secondary)),
+            ),
             QrUiState::Failed { image, message } => {
                 (image.as_ref(), Some((message.as_str(), palette.danger)))
             }
@@ -79,10 +85,11 @@ impl LoginView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(
+                        .child({
+                            let weak = cx.weak_entity();
                             ui_button(
                                 "qr-overlay-refresh-btn",
-                                "刷新",
+                                tr("刷新", "Refresh"),
                                 ButtonVariant::Primary,
                                 ButtonSize::Lg,
                                 palette,
@@ -90,8 +97,17 @@ impl LoginView {
                             .debug_selector(|| "qr-overlay-refresh-btn".into())
                             .rounded_full()
                             .px_4()
-                            .on_click(cx.listener(|this, _, _, cx| this.start_qr_login(cx))),
-                        ),
+                            .focusable_control(
+                                &self.qr_refresh_focus,
+                                1,
+                                palette.accent,
+                                window,
+                                move |_, cx| {
+                                    let _ = weak.update(cx, |this, cx| this.start_qr_login(cx));
+                                },
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.start_qr_login(cx)))
+                        }),
                 )
             })
             .when(matches!(self.qr_state, QrUiState::Loading), |card| {
@@ -99,7 +115,7 @@ impl LoginView {
                     div()
                         .text_size(px(FONT_CAPTION))
                         .text_color(palette.login_subtle)
-                        .child("加载中…"),
+                        .child(tr("加载中…", "Loading…")),
                 )
             });
 
@@ -119,17 +135,29 @@ impl LoginView {
                 .text_color(color)
                 .child(message.to_string())
         } else if image.is_some() {
-            hint.child("小米手机扫码").child(
-                ui_icon_button(
-                    "qr-refresh-btn",
-                    "icons/refresh.svg",
-                    palette.text_muted,
-                    palette,
+            let weak = cx.weak_entity();
+            hint.child(tr("小米手机扫码", "Scan with your Xiaomi phone"))
+                .child(
+                    ui_icon_button(
+                        "qr-refresh-btn",
+                        "icons/refresh.svg",
+                        palette.text_muted,
+                        palette,
+                    )
+                    .with_hint(tr("刷新二维码", "Refresh QR code"), palette)
+                    .debug_selector(|| "qr-refresh-btn".into())
+                    .rounded_full()
+                    .focusable_control(
+                        &self.qr_refresh_focus,
+                        1,
+                        palette.accent,
+                        window,
+                        move |_, cx| {
+                            let _ = weak.update(cx, |this, cx| this.start_qr_login(cx));
+                        },
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.start_qr_login(cx))),
                 )
-                .debug_selector(|| "qr-refresh-btn".into())
-                .rounded_full()
-                .on_click(cx.listener(|this, _, _, cx| this.start_qr_login(cx))),
-            )
         } else {
             hint
         };

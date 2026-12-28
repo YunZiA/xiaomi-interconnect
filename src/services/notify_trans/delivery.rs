@@ -52,11 +52,7 @@ impl NotifyTransService {
     ) -> Option<NotificationHistoryItem> {
         if !self.is_relay_enabled()
             || message.is_media_playback()
-            || !self
-                .recent
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remember(peer_id, message, Instant::now())
+            || !self.recent.lock().remember(peer_id, message, Instant::now())
         {
             return None;
         }
@@ -68,7 +64,7 @@ impl NotifyTransService {
         if self.accept_notification(peer_id, message).is_none() {
             return;
         }
-        let sink = self.sink.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let sink = self.sink.with(|slot| slot.clone());
         if let Some(sink) = sink {
             sink.on_notification(peer_id, message);
         }

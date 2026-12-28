@@ -1,7 +1,8 @@
 //! 全屏媒体预览与信息面板。
 
 use super::super::{
-    format_bytes, format_duration_sec, format_official_date_group, format_timestamp_ms, icon_svg,
+    display_album_name, format_bytes, format_duration_sec, format_official_date_group,
+    format_timestamp_ms, icon_svg,
 };
 use super::{CloudGalleryView, PageLayout};
 use crate::application_api::{CloudMediaView, SystemApi};
@@ -11,8 +12,8 @@ use crate::gpui_app::components::tokens::{
 use crate::gpui_app::components::{
     ui_button, ui_kv_row, ui_popover_backdrop, ui_popover_surface, ButtonSize, ButtonVariant,
 };
-use crate::gpui_app::store::Confirmable;
 use crate::gpui_app::theme::ThemePalette;
+use crate::i18n::{current_locale, tr, Locale};
 use chrono::{Local, TimeZone, Timelike};
 use gpui::{
     div, img, point, prelude::*, px, BoxShadow, Context, InteractiveElement, IntoElement,
@@ -50,18 +51,16 @@ impl CloudGalleryView {
         let dl_media_cta = media.clone();
         let del_id = media.file_id.clone();
         let del_tag = media.tag.clone();
-        let purge_id = media.file_id.clone();
-        let purge_tag = media.tag.clone();
+        let purge_media = media.clone();
         let rec_id = media.file_id.clone();
         let rec_tag = media.tag.clone();
-        let purge_confirm_key = format!("media_purge:{del_id}");
-        let purge_confirming = self.confirm.as_deref() == Some(purge_confirm_key.as_str());
 
         let preview_path = media
             .local_download_path
             .clone()
             .filter(|p| p.is_file() && !is_video)
-            .or_else(|| media.local_thumb_path.clone());
+            .map(gpui::ImageSource::from)
+            .or_else(|| self.thumbnail(&media, cx));
 
         let nav_circle_bg = palette.nav_circle_bg;
 
@@ -86,7 +85,7 @@ impl CloudGalleryView {
                             .child(
                                 ui_button(
                                     "lightbox-back-button",
-                                    "返回",
+                                    tr("返回", "Back"),
                                     ButtonVariant::Subtle,
                                     ButtonSize::Sm,
                                     palette,
@@ -129,7 +128,7 @@ impl CloudGalleryView {
                             .child(
                                 ui_button(
                                     "lightbox-action-info",
-                                    "信息",
+                                    tr("信息", "Info"),
                                     ButtonVariant::Subtle,
                                     ButtonSize::Sm,
                                     palette,
@@ -147,9 +146,9 @@ impl CloudGalleryView {
                                     ui_button(
                                         "lightbox-action-download",
                                         if is_downloading {
-                                            "下载中…"
+                                            tr("下载中…", "Downloading…")
                                         } else {
-                                            "下载"
+                                            tr("下载", "Download")
                                         },
                                         ButtonVariant::Subtle,
                                         ButtonSize::Sm,
@@ -167,7 +166,7 @@ impl CloudGalleryView {
                                 .child(
                                     ui_button(
                                         "lightbox-action-delete",
-                                        "删除",
+                                        tr("删除", "Delete"),
                                         ButtonVariant::DangerTint,
                                         ButtonSize::Sm,
                                         palette,
@@ -191,7 +190,7 @@ impl CloudGalleryView {
                                 row.child(
                                     ui_button(
                                         "lightbox-action-recover",
-                                        "还原",
+                                        tr("还原", "Restore"),
                                         ButtonVariant::AccentTint,
                                         ButtonSize::Sm,
                                         palette,
@@ -213,27 +212,22 @@ impl CloudGalleryView {
                                 .child(
                                     ui_button(
                                         "lightbox-action-purge",
-                                        if purge_confirming {
-                                            "确认永久删除"
-                                        } else {
-                                            "永久删除"
-                                        },
+                                        tr("永久删除", "Delete Permanently"),
                                         ButtonVariant::DangerTint,
                                         ButtonSize::Sm,
                                         palette,
                                     )
+                                    .debug_selector(|| "lightbox-action-purge".into())
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation()
                                     })
                                     .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            if this.request_confirm(purge_confirm_key.clone(), cx) {
-                                                this.purge_cloud_media(
-                                                    purge_id.clone(),
-                                                    purge_tag.clone(),
-                                                    cx,
-                                                );
-                                            }
+                                        move |this, _, window, cx| {
+                                            this.open_purge_dialog(
+                                                purge_media.clone(),
+                                                window,
+                                                cx,
+                                            );
                                         },
                                     )),
                                 )
@@ -262,9 +256,15 @@ impl CloudGalleryView {
                             .text_size(px(FONT_BODY_LG))
                             .text_color(palette.text_muted)
                             .child(if is_video {
-                                "云端视频文件（下载到本地后即可调用系统播放器播放）"
+                                tr(
+                                    "云端视频文件（下载到本地后即可调用系统播放器播放）",
+                                    "Cloud video (download locally to play in your system player)",
+                                )
                             } else {
-                                "点击右上角「下载」即可获取完整高清原图到本地预览"
+                                tr(
+                                    "点击右上角「下载」即可获取完整高清原图到本地预览",
+                                    "Click Download in the top right to save and preview the full-resolution image",
+                                )
                             })
                             .into_any_element()
                     })
@@ -293,15 +293,21 @@ impl CloudGalleryView {
                                     div()
                                         .text_size(px(FONT_BODY_SM))
                                         .text_color(palette.text_secondary)
-                                        .child(format!(
-                                            "视频时长 {}",
-                                            format_duration_sec(media.duration)
-                                        )),
+                                        .child(match current_locale() {
+                                            Locale::ZhCn => format!(
+                                                "视频时长 {}",
+                                                format_duration_sec(media.duration)
+                                            ),
+                                            Locale::EnUs => format!(
+                                                "Duration {}",
+                                                format_duration_sec(media.duration)
+                                            ),
+                                        }),
                                 )
                                 .child(if let Some(video_path) = open_video {
                                     ui_button(
                                         "lightbox-video-open-btn",
-                                        "使用系统播放器打开",
+                                        tr("使用系统播放器打开", "Open in System Player"),
                                         ButtonVariant::Primary,
                                         ButtonSize::Sm,
                                         palette,
@@ -310,7 +316,15 @@ impl CloudGalleryView {
                                         if let Err(err) =
                                             SystemApi::open_local_path(&video_path)
                                         {
-                                            this.show_toast(format!("打开视频失败：{err}"), cx);
+                                            this.show_toast(
+                                                match current_locale() {
+                                                    Locale::ZhCn => format!("打开视频失败：{err}"),
+                                                    Locale::EnUs => {
+                                                        format!("Failed to open video: {err}")
+                                                    }
+                                                },
+                                                cx,
+                                            );
                                         }
                                     }))
                                     .into_any_element()
@@ -318,9 +332,9 @@ impl CloudGalleryView {
                                     ui_button(
                                         "lightbox-video-dl-btn",
                                         if is_downloading {
-                                            "正在下载视频…"
+                                            tr("正在下载视频…", "Downloading video…")
                                         } else {
-                                            "下载视频到本地"
+                                            tr("下载视频到本地", "Download Video")
                                         },
                                         ButtonVariant::Primary,
                                         ButtonSize::Sm,
@@ -414,27 +428,37 @@ impl CloudGalleryView {
                                     .text_size(px(18.0))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(palette.text_primary)
-                                    .child("信息"),
+                                    .child(tr("信息", "Info")),
                             )
-                            .child(ui_kv_row("名称", &media.file_name, palette, false))
                             .child(ui_kv_row(
-                                "拍摄时间",
+                                tr("名称", "Name"),
+                                &media.file_name,
+                                palette,
+                                false,
+                            ))
+                            .child(ui_kv_row(
+                                tr("拍摄时间", "Captured"),
                                 &format_timestamp_ms(media.date_taken),
                                 palette,
                                 false,
                             ))
                             .child(ui_kv_row(
-                                "文件大小",
+                                tr("文件大小", "File Size"),
                                 &format_bytes(media.size),
                                 palette,
                                 false,
                             ))
-                            .child(ui_kv_row("所属相册", &media.album_name, palette, true))
+                            .child(ui_kv_row(
+                                tr("所属相册", "Album"),
+                                display_album_name(&media.album_name),
+                                palette,
+                                true,
+                            ))
                             .child(
                                 div().pt_2().w_full().child(
                                     ui_button(
                                         "lightbox-info-ok-btn",
-                                        "知道了",
+                                        tr("知道了", "OK"),
                                         ButtonVariant::Primary,
                                         ButtonSize::Lg,
                                         palette,

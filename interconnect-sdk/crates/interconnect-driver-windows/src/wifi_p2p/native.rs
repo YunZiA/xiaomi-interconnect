@@ -45,8 +45,6 @@ use windows::Win32::NetworkManagement::WiFi::{
 };
 use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
 
-mod channel;
-pub(super) use channel::hosted_channel;
 use super::P2pSessionToken;
 use interconnect_core::driver_api::wifi_p2p::{
     P2pBackend, P2pCapabilities, P2pJoinConfig, P2pJoinError, P2pJoinResult, P2pStatus,
@@ -79,6 +77,7 @@ pub fn probe() -> P2pStatus {
     let interfaces = match enumerate_interfaces(handle) {
         Ok(list) => list,
         Err(err) => {
+            // SAFETY: `handle` 由上方 `open_handle()` 打开并独占，错误退出前关闭一次。
             unsafe {
                 let _ = WlanCloseHandle(handle, None);
             }
@@ -109,6 +108,7 @@ pub fn probe() -> P2pStatus {
             },
         },
     };
+    // SAFETY: `handle` 由本函数打开并独占，探测已结束，此处关闭一次。
     unsafe {
         let _ = WlanCloseHandle(handle, None);
     }
@@ -116,11 +116,35 @@ pub fn probe() -> P2pStatus {
 }
 
 /// 按平台入组参数加入 GO 组；成功返回本机 P2P IPv4 与清理守卫，失败返回带分类的错误。
+///
+/// `suppress_background_scan` 为 `true` 时，诊断扫描窗口跳过主动 `WlanScan`（仅读缓存列表），
+/// 避免投屏播放期触发单网卡离信道卡顿。
+#[allow(dead_code)]
 pub fn join(
     cfg: &P2pJoinConfig,
     stop: &StopToken,
+    suppress_background_scan: bool,
+) -> anyhow::Result<(Ipv4Addr, String, P2pWlanGuard)> {
+    join_staged(cfg, stop, suppress_background_scan, None, &|| true, &|| true)
+}
+
+/// 分阶段入组：在扫描窗口和即将写 profile / 调用 `WlanConnect` 前实时复核网卡关联状态与许可，
+/// 防止扫描期间用户刚连上其他 Wi-Fi 被 5 秒状态缓存掩盖或误切网。
+pub fn join_staged(
+    cfg: &P2pJoinConfig,
+    stop: &StopToken,
+    suppress_background_scan: bool,
+    wifi_state_cache: Option<&Mutex<Option<(Instant, WifiConnectionState)>>>,
+    active: &dyn Fn() -> bool,
+    will_associate: &dyn Fn() -> bool,
 ) -> anyhow::Result<(Ipv4Addr, String, P2pWlanGuard)> {
     stop.check()?;
+    if !active() {
+        return Err(join_error(
+            P2pJoinResult::Aborted,
+            "Wi-Fi 入组许可已撤销",
+        ));
+    }
     let ssid = cfg.ssid.trim().to_owned();
     if ssid.is_empty() {
         return Err(join_error(
@@ -180,15 +204,31 @@ pub fn join(
         )
     })?;
     guard.guid = interface.guid;
-    guard.previous_profile =
-        current_state(handle, &guard.guid).and_then(|(state, _, _, _, profile)| {
-            (state == wlan_interface_state_connected && !profile.is_empty()).then_some(profile)
+    let initial_connection =
+        current_state(handle, &guard.guid).and_then(|(state, current_ssid, _, _, profile)| {
+            (state == wlan_interface_state_connected).then_some((current_ssid, profile))
         });
+    guard.previous_profile = initial_connection
+        .as_ref()
+        .and_then(|(_, profile)| (!profile.is_empty()).then(|| profile.clone()));
     debug!(interface = %interface.description, "Selected WLAN interface for P2P join");
 
     // 1) 扫描窗口：只用于诊断与失败分类，profile 本身可以连隐藏 SSID。
-    let saw_ssid = survey_network(&guard, &ssid, remaining(deadline, SURVEY_BUDGET), stop);
+    let saw_ssid = survey_network(
+        &guard,
+        &ssid,
+        remaining(deadline, SURVEY_BUDGET),
+        stop,
+        suppress_background_scan,
+        active,
+    );
     stop.check()?;
+    if !active() {
+        return Err(join_error(
+            P2pJoinResult::Aborted,
+            "扫描期间检测到直连许可已撤销",
+        ));
+    }
     debug!(%ssid, saw_ssid, "Wi-Fi Direct SSID survey finished");
 
     // 2) 写 profile 并关联：先 WPA2PSK/AES，失败再用 WPAPSK/TKIP 试一次。
@@ -202,6 +242,12 @@ pub fn join(
     let mut connected = false;
     for (index, security) in attempts.iter().enumerate() {
         stop.check()?;
+        if !active() {
+            return Err(join_error(
+                P2pJoinResult::Aborted,
+                "入组期间直连许可已撤销",
+            ));
+        }
         let budget = remaining(deadline, CONNECT_BUDGET);
         if budget.is_zero() {
             last_error = format!("join budget {JOIN_BUDGET:?} exhausted before associating");
@@ -215,6 +261,45 @@ pub fn join(
         }
         guard.profile_written = true;
         stop.check()?;
+        // 真正调用 WlanConnect 切网前清空 5 秒状态缓存并实时重读当前网卡关联状态，
+        // 封死扫描与 WlanSetProfile 期间用户刚连上自身 Wi-Fi 的检查空窗。
+        if let Some(cache) = wifi_state_cache {
+            if let Ok(mut slot) = cache.lock() {
+                *slot = None;
+            }
+        }
+        let fresh_connected =
+            current_state(handle, &guard.guid).and_then(|(state, current_ssid, _, _, profile)| {
+                (state == wlan_interface_state_connected).then_some((current_ssid, profile))
+            });
+        if should_abort_before_wlan_connect(
+            &ssid,
+            &profile_name,
+            initial_connection
+                .as_ref()
+                .map(|(s, p)| (s.as_str(), p.as_str())),
+            fresh_connected
+                .as_ref()
+                .map(|(s, p)| (s.as_str(), p.as_str())),
+        ) {
+            return Err(join_error(
+                P2pJoinResult::Aborted,
+                "关联前检测到用户已连接新的 Wi-Fi 网络，已中止切网",
+            ));
+        }
+        if !guard.association_attempted {
+            if let Some((_, ref fresh_profile)) = fresh_connected {
+                if !fresh_profile.is_empty() && fresh_profile != &profile_name {
+                    guard.previous_profile = Some(fresh_profile.clone());
+                }
+            }
+        }
+        if !will_associate() {
+            return Err(join_error(
+                P2pJoinResult::Aborted,
+                "入组关联前检测到网络状态变更或直连许可已撤销",
+            ));
+        }
         if let Err(err) = connect_profile(&guard, &guard.profile) {
             last_error = format!("WlanConnect failed: {err:#}");
             warn!(%ssid, ?security, error = %last_error, "WlanConnect rejected the P2P profile");
@@ -255,8 +340,14 @@ pub fn join(
     //    或手机在 `kcp_server` / `local_ip` 里声明的那个 /24），别把别的网卡地址当成功。
     let expected_subnet = declared_subnet(cfg);
     let dhcp_budget = remaining(deadline, DHCP_BUDGET);
-    let local_ip = wait_for_p2p_ipv4(dhcp_budget, &guard.guid, expected_subnet, stop);
+    let local_ip = wait_for_p2p_ipv4(dhcp_budget, &guard.guid, expected_subnet, stop, active);
     stop.check()?;
+    if !active() {
+        return Err(join_error(
+            P2pJoinResult::Aborted,
+            "等待 P2P 地址期间直连许可已撤销",
+        ));
+    }
     let local_ip = local_ip.ok_or_else(|| {
         join_error(
             P2pJoinResult::NoDhcpLease,
@@ -302,6 +393,7 @@ pub fn wlan_connection_state(
                 })
             })
             .ok();
+        // SAFETY: `handle` 由本闭包通过 `open_handle()` 打开并独占，枚举完成后关闭一次。
         unsafe {
             let _ = WlanCloseHandle(handle, None);
         }
@@ -316,6 +408,82 @@ pub fn wlan_connection_state(
         *cached = Some((Instant::now(), connected));
     }
     connected
+}
+
+/// 绕过 5 秒状态缓存实时读取将用于 P2P 入组的物理无线接口连接状态与当前关联 SSID，
+/// 并顺带刷新共享缓存，防止后续读端继续看到陈旧状态。
+pub fn live_wlan_association(
+    cached: &Mutex<Option<(Instant, WifiConnectionState)>>,
+) -> (WifiConnectionState, Option<String>, Option<String>) {
+    let queried = (|| -> Option<(WifiConnectionState, WifiConnectionState, Option<String>, Option<String>)> {
+        let handle = open_handle().ok()?;
+        let result = enumerate_interfaces(handle).ok().map(|interfaces| {
+            let any_connected = interfaces.iter().any(|interface| {
+                interface.ready
+                    && interface.connected
+                    && !is_virtual_interface(&interface.description)
+            });
+            let overall = if any_connected {
+                WifiConnectionState::Connected
+            } else {
+                WifiConnectionState::Disconnected
+            };
+            match pick_interface(&interfaces) {
+                None => (overall, overall, None, None),
+                Some(picked) => {
+                    let guid_str = guid_to_string(&picked.guid);
+                    if !picked.connected {
+                        (
+                            overall,
+                            WifiConnectionState::Disconnected,
+                            None,
+                            Some(guid_str),
+                        )
+                    } else {
+                        let ssid = current_state(handle, &picked.guid).and_then(
+                            |(state, current_ssid, _, _, profile)| {
+                                if state != wlan_interface_state_connected {
+                                    return None;
+                                }
+                                let token = if !current_ssid.trim().is_empty() {
+                                    current_ssid.trim().to_owned()
+                                } else {
+                                    profile.trim().to_owned()
+                                };
+                                (!token.is_empty()).then_some(token)
+                            },
+                        );
+                        (
+                            overall,
+                            WifiConnectionState::Connected,
+                            ssid,
+                            Some(guid_str),
+                        )
+                    }
+                }
+            }
+        });
+        // SAFETY: `handle` 由本闭包通过 `open_handle()` 打开并独占，查询完成后关闭一次。
+        unsafe {
+            let _ = WlanCloseHandle(handle, None);
+        }
+        result
+    })();
+
+    match queried {
+        Some((overall, picked_state, ssid, guid)) => {
+            if let Ok(mut slot) = cached.lock() {
+                *slot = Some((Instant::now(), overall));
+            }
+            (picked_state, ssid, guid)
+        }
+        None => {
+            if let Ok(mut slot) = cached.lock() {
+                *slot = Some((Instant::now(), WifiConnectionState::Unknown));
+            }
+            (WifiConnectionState::Unknown, None, None)
+        }
+    }
 }
 
 /// 返回本机无线网卡 MAC（大写冒号分隔）与当前工作频率（MHz）；读取失败回退为空串与 0。
@@ -356,6 +524,7 @@ fn compute_wifi_mac_and_freq() -> (String, u32) {
     let frequency = cochannel
         .and_then(|interface| bss_frequency_mhz(handle, &interface.guid))
         .unwrap_or(0);
+    // SAFETY: `handle` 由本函数通过 `open_handle()` 打开并独占，所有查询已结束，此处关闭一次。
     unsafe {
         let _ = WlanCloseHandle(handle, None);
     }
@@ -363,12 +532,13 @@ fn compute_wifi_mac_and_freq() -> (String, u32) {
 }
 
 /// 按当前连接的 BSSID 从 WLAN BSS 列表读取中心频率；接口未连接或 API 无匹配时返回 `None`。
-fn bss_frequency_mhz(handle: HANDLE, guid: &GUID) -> Option<u32> {
+pub(super) fn bss_frequency_mhz(handle: HANDLE, guid: &GUID) -> Option<u32> {
     let (state, _, bssid, security_enabled, _) = current_state(handle, guid)?;
     if state != wlan_interface_state_connected || bssid == [0; 6] {
         return None;
     }
     let mut list: *mut WLAN_BSS_LIST = std::ptr::null_mut();
+    // SAFETY: `handle` 与 `guid` 在调用期间有效，`&mut list` 为有效输出指针；非空列表由下方 `WlanFreeMemory` 释放。
     let code = unsafe {
         WlanGetNetworkBssList(
             handle,
@@ -382,18 +552,23 @@ fn bss_frequency_mhz(handle: HANDLE, guid: &GUID) -> Option<u32> {
     };
     if code != ERROR_SUCCESS.0 || list.is_null() {
         if !list.is_null() {
+            // SAFETY: `list` 由 `WlanGetNetworkBssList` 分配且非空，异常路径释放一次防泄漏。
             unsafe { WlanFreeMemory(list as *const core::ffi::c_void) };
         }
         return None;
     }
+    // SAFETY: 已确认返回 `ERROR_SUCCESS` 且 `list` 非空，指向有效对齐的 `WLAN_BSS_LIST`。
     let count = unsafe { (*list).dwNumberOfItems } as usize;
+    // SAFETY: `list` 有效且非空，获取变长数组首元素指针用于按 `dwNumberOfItems` 边界遍历。
     let entries = unsafe { (*list).wlanBssEntries.as_ptr() };
     let frequency = (0..count)
         .find_map(|index| {
+            // SAFETY: `index < dwNumberOfItems`，`entries.add(index)` 位于 `wlanapi` 分配的 `WLAN_BSS_LIST` 有效范围内。
             let entry = unsafe { &*entries.add(index) };
             (entry.dot11Bssid == bssid).then_some(entry.ulChCenterFrequency)
         })
         .and_then(frequency_mhz_from_khz);
+    // SAFETY: `list` 由本次 `WlanGetNetworkBssList` 分配，此前所有借用已结束，此处仅释放一次。
     unsafe { WlanFreeMemory(list as *const core::ffi::c_void) };
     frequency
 }
@@ -409,10 +584,11 @@ fn frequency_mhz_from_khz(frequency_khz: u32) -> Option<u32> {
 // ---------------------------------------------------------------------------
 
 /// 打开 WLAN API 客户端句柄；系统 WLAN 服务不可用时返回错误。
-fn open_handle() -> anyhow::Result<HANDLE> {
+pub(super) fn open_handle() -> anyhow::Result<HANDLE> {
     let mut negotiated = 0u32;
     let mut handle = HANDLE::default();
     // 2 = 客户端支持的最高版本（Windows Vista+）。
+    // SAFETY: `&mut negotiated` 与 `&mut handle` 为有效栈变量输出指针；调用方负责最终调用 `WlanCloseHandle` 关闭返回的句柄。
     let code = unsafe { WlanOpenHandle(2, None, &mut negotiated, &mut handle) };
     if code != ERROR_SUCCESS.0 {
         bail!("WLAN API 不可用（WlanOpenHandle code {code}）");
@@ -422,20 +598,21 @@ fn open_handle() -> anyhow::Result<HANDLE> {
 
 #[derive(Debug, Clone)]
 /// WLAN API 枚举到的接口及其当前连接状态。
-struct WlanInterface {
+pub(super) struct WlanInterface {
     /// 标识此 WLAN 接口的 Windows GUID。
-    guid: GUID,
+    pub(super) guid: GUID,
     /// 系统报告的网卡描述。
-    description: String,
+    pub(super) description: String,
     /// 接口当前是否已连接网络。
-    connected: bool,
+    pub(super) connected: bool,
     /// 接口是否就绪；`false` 表示驱动未就绪或接口被禁用。
-    ready: bool,
+    pub(super) ready: bool,
 }
 
 /// 枚举 WLAN 接口；API 调用失败时返回错误，空指针列表表示没有接口。
-fn enumerate_interfaces(handle: HANDLE) -> anyhow::Result<Vec<WlanInterface>> {
+pub(super) fn enumerate_interfaces(handle: HANDLE) -> anyhow::Result<Vec<WlanInterface>> {
     let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+    // SAFETY: `handle` 由调用方保证有效，`&mut list` 为有效输出指针；成功分配的列表在函数末尾释放。
     let code = unsafe { WlanEnumInterfaces(handle, None, &mut list) };
     if code != ERROR_SUCCESS.0 {
         bail!("WlanEnumInterfaces code {code}");
@@ -443,10 +620,13 @@ fn enumerate_interfaces(handle: HANDLE) -> anyhow::Result<Vec<WlanInterface>> {
     if list.is_null() {
         return Ok(Vec::new());
     }
+    // SAFETY: 已确认返回 `ERROR_SUCCESS` 且 `list` 非空，指向有效对齐的 `WLAN_INTERFACE_INFO_LIST`。
     let count = unsafe { (*list).dwNumberOfItems } as usize;
+    // SAFETY: `list` 有效且非空，获取变长数组 `InterfaceInfo` 的首元素指针用于按 `count` 遍历。
     let base = unsafe { (*list).InterfaceInfo.as_ptr() };
     let mut interfaces = Vec::with_capacity(count);
     for index in 0..count {
+        // SAFETY: `index < dwNumberOfItems`，`base.add(index)` 位于 `WlanEnumInterfaces` 分配的合法范围内。
         let info = unsafe { &*base.add(index) };
         interfaces.push(WlanInterface {
             guid: info.InterfaceGuid,
@@ -455,13 +635,14 @@ fn enumerate_interfaces(handle: HANDLE) -> anyhow::Result<Vec<WlanInterface>> {
             ready: info.isState != wlan_interface_state_not_ready,
         });
     }
+    // SAFETY: `list` 由本次 `WlanEnumInterfaces` 分配，所有借用已结束，此处仅释放一次。
     unsafe { WlanFreeMemory(list as *const core::ffi::c_void) };
     Ok(interfaces)
 }
 
 /// 选一张真实无线网卡：排除虚拟适配器与未就绪网卡，优先空闲接口；无候选时返回 `None`。
 /// 空闲接口可避免把原 AP 的主网卡摘下。
-fn pick_interface(interfaces: &[WlanInterface]) -> Option<WlanInterface> {
+pub(super) fn pick_interface(interfaces: &[WlanInterface]) -> Option<WlanInterface> {
     let usable: Vec<&WlanInterface> = interfaces
         .iter()
         .filter(|interface| interface.ready && !is_virtual_interface(&interface.description))
@@ -476,7 +657,7 @@ fn pick_interface(interfaces: &[WlanInterface]) -> Option<WlanInterface> {
 }
 
 /// 根据网卡描述判断它是否为虚拟或 Wi-Fi Direct 虚拟接口。
-fn is_virtual_interface(description: &str) -> bool {
+pub(super) fn is_virtual_interface(description: &str) -> bool {
     let lower = description.to_ascii_lowercase();
     lower.contains("wi-fi direct")
         || lower.contains("virtual")
@@ -485,14 +666,33 @@ fn is_virtual_interface(description: &str) -> bool {
 }
 
 /// 扫描窗口：轮询 `WlanScan` + 可用网络列表，返回是否见过目标 SSID。
-fn survey_network(guard: &P2pWlanGuard, ssid: &str, budget: Duration, stop: &StopToken) -> bool {
+///
+/// 当 `suppress_background_scan` 为 `true` 时，跳过主动 `WlanScan`，仅读取系统缓存的可用网络列表。
+fn survey_network(
+    guard: &P2pWlanGuard,
+    ssid: &str,
+    budget: Duration,
+    stop: &StopToken,
+    suppress_background_scan: bool,
+    active: &dyn Fn() -> bool,
+) -> bool {
+    if !active() {
+        return false;
+    }
+    if suppress_background_scan {
+        debug!(ssid, "Background Wi-Fi scan suppressed; checking cached network list only");
+        return available_networks(guard)
+            .ok()
+            .is_some_and(|networks| networks.iter().any(|network| network.0 == ssid));
+    }
     let deadline = Instant::now() + budget;
     let mut saw = false;
-    while Instant::now() < deadline && !stop.is_stopped() {
+    while Instant::now() < deadline && !stop.is_stopped() && active() {
+        // SAFETY: `guard.handle` 与 `&guard.guid` 在守卫借用期内有效，`WlanScan` 为异步触发调用不持有指针借用。
         unsafe {
             let _ = WlanScan(guard.handle, &guard.guid, None, None, None);
         }
-        if !wait_or_stop(stop, remaining(deadline, Duration::from_millis(700))) {
+        if !wait_or_stop(stop, remaining(deadline, Duration::from_millis(700))) || !active() {
             break;
         }
         if let Ok(networks) = available_networks(guard) {
@@ -514,6 +714,7 @@ fn survey_network(guard: &P2pWlanGuard, ssid: &str, budget: Duration, stop: &Sto
 /// 查询指定接口可见的网络，返回 `(SSID, 是否可连接, 不可连接原因)`；API 失败时返回错误。
 fn available_networks(guard: &P2pWlanGuard) -> anyhow::Result<Vec<(String, bool, u32)>> {
     let mut list: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
+    // SAFETY: `guard.handle` 与 `&guard.guid` 在守卫借用期内有效，`&mut list` 为有效输出指针；非空列表在下方释放。
     let code = unsafe {
         WlanGetAvailableNetworkList(
             guard.handle,
@@ -526,11 +727,14 @@ fn available_networks(guard: &P2pWlanGuard) -> anyhow::Result<Vec<(String, bool,
     if code != ERROR_SUCCESS.0 || list.is_null() {
         bail!("WlanGetAvailableNetworkList code {code}");
     }
+    // SAFETY: 已确认返回 `ERROR_SUCCESS` 且 `list` 非空，指向有效对齐的 `WLAN_AVAILABLE_NETWORK_LIST`。
     let count = unsafe { (*list).dwNumberOfItems } as usize;
     // `Network` 是长度为 1 的定长数组，按指针步进读取第 N 项。
+    // SAFETY: `list` 有效且非空，获取变长数组 `Network` 首元素指针用于按 `count` 遍历。
     let base = unsafe { (*list).Network.as_ptr() };
     let mut networks = Vec::with_capacity(count);
     for index in 0..count {
+        // SAFETY: `index < dwNumberOfItems`，`base.add(index)` 位于 `WlanGetAvailableNetworkList` 分配的合法范围内。
         let network = unsafe { &*base.add(index) };
         networks.push((
             ssid_to_string(&network.dot11Ssid),
@@ -538,6 +742,7 @@ fn available_networks(guard: &P2pWlanGuard) -> anyhow::Result<Vec<(String, bool,
             network.wlanNotConnectableReason,
         ));
     }
+    // SAFETY: `list` 由本次 `WlanGetAvailableNetworkList` 分配，所有借用已结束，此处仅释放一次。
     unsafe { WlanFreeMemory(list as *const core::ffi::c_void) };
     Ok(networks)
 }
@@ -601,6 +806,7 @@ fn profile_xml(profile_name: &str, ssid: &str, pwd: &str, security: Security) ->
 fn set_profile(guard: &P2pWlanGuard, xml: &str) -> anyhow::Result<()> {
     let xml = HSTRING::from(xml);
     let mut reason = 0u32;
+    // SAFETY: `guard.handle`、`&guard.guid`、`&xml` 与 `&mut reason` 在同步调用期间均有效。
     let code = unsafe {
         WlanSetProfile(
             guard.handle,
@@ -629,6 +835,7 @@ fn connect_profile(guard: &P2pWlanGuard, profile: &HSTRING) -> anyhow::Result<()
         dot11BssType: dot11_BSS_type_infrastructure,
         dwFlags: 0,
     };
+    // SAFETY: `guard.handle`、`&guard.guid` 与 `parameters`（引用当前存活的 `profile`）在 `WlanConnect` 同步返回前均有效。
     let code = unsafe { WlanConnect(guard.handle, &guard.guid, &parameters, None) };
     if code != ERROR_SUCCESS.0 {
         bail!("WlanConnect code {code}");
@@ -679,12 +886,13 @@ fn wait_associated(
 }
 
 /// 查询当前 WLAN 接口状态、SSID、BSSID、安全标记与 profile 名；API 查询失败时返回 `None`。
-fn current_state(
+pub(super) fn current_state(
     handle: HANDLE,
     guid: &GUID,
 ) -> Option<(WLAN_INTERFACE_STATE, String, [u8; 6], bool, String)> {
     let mut size = 0u32;
     let mut data: *mut core::ffi::c_void = std::ptr::null_mut();
+    // SAFETY: `handle` 与 `guid` 在调用期间有效，`size` 与 `data` 为有效输出指针；非空结果在下方释放。
     let code = unsafe {
         WlanQueryInterface(
             handle,
@@ -700,10 +908,12 @@ fn current_state(
         u32::try_from(std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>()).unwrap_or(u32::MAX);
     if code != ERROR_SUCCESS.0 || data.is_null() || size < expected {
         if !data.is_null() {
+            // SAFETY: `data` 由 `WlanQueryInterface` 分配且非空，异常路径释放一次防泄漏。
             unsafe { WlanFreeMemory(data) };
         }
         return None;
     }
+    // SAFETY: 已确认返回 `ERROR_SUCCESS`、`data` 非空且 `size >= size_of::<WLAN_CONNECTION_ATTRIBUTES>()`，按结构体只读解引用合法。
     let attributes = unsafe { &*(data as *const WLAN_CONNECTION_ATTRIBUTES) };
     let result = (
         attributes.isState,
@@ -712,17 +922,20 @@ fn current_state(
         attributes.wlanSecurityAttributes.bSecurityEnabled.as_bool(),
         wide_to_string(&attributes.strProfileName),
     );
+    // SAFETY: `data` 由本次 `WlanQueryInterface` 分配，此前对 `attributes` 的借用已结束，此处仅释放一次。
     unsafe { WlanFreeMemory(data) };
     Some(result)
 }
 
 /// 将 WLAN 接口 GUID 转换为 IP Helper 使用的接口 LUID；Windows 转换失败时返回 `None`。
-fn interface_luid_value(guid: &GUID) -> Option<u64> {
+pub(super) fn interface_luid_value(guid: &GUID) -> Option<u64> {
     let mut luid = NET_LUID_LH::default();
+    // SAFETY: `guid` 与 `&mut luid` 均为有效已初始化指针。
     let code = unsafe { ConvertInterfaceGuidToLuid(guid, &mut luid) };
     if code != ERROR_SUCCESS {
         return None;
     }
+    // SAFETY: `ConvertInterfaceGuidToLuid` 已成功写入 `luid`，按 64 位整数视图读取 `Value` 合法。
     Some(unsafe { luid.Value })
 }
 
@@ -732,14 +945,15 @@ fn wait_for_p2p_ipv4(
     interface_guid: &GUID,
     expected_subnet: Option<[u8; 3]>,
     stop: &StopToken,
+    active: &dyn Fn() -> bool,
 ) -> Option<Ipv4Addr> {
-    if budget.is_zero() {
+    if budget.is_zero() || !active() {
         return None;
     }
     let interface_luid = interface_luid_value(interface_guid)?;
     let deadline = Instant::now() + budget;
     loop {
-        if stop.is_stopped() {
+        if stop.is_stopped() || !active() {
             return None;
         }
         if let Some(address) = find_p2p_ipv4(interface_luid, expected_subnet) {
@@ -818,6 +1032,7 @@ pub(super) fn adapter_addresses() -> anyhow::Result<Vec<AdapterAddress>> {
     const ERROR_BUFFER_OVERFLOW: u32 = 111;
     let flags = GET_ADAPTERS_ADDRESSES_FLAGS(GAA_FLAG_SKIP_ANYCAST.0 | GAA_FLAG_SKIP_MULTICAST.0);
     let mut size = 0u32;
+    // SAFETY: 首段探测传入 `None` 缓冲区仅获取所需字节数，`&mut size` 为有效栈变量输出指针。
     let first = unsafe { GetAdaptersAddresses(AF_UNSPEC, flags, None, None, &mut size) };
     // 111 = ERROR_BUFFER_OVERFLOW（第一次探测尺寸的正常返回）。
     if first != ERROR_BUFFER_OVERFLOW && first != ERROR_SUCCESS.0 {
@@ -832,6 +1047,7 @@ pub(super) fn adapter_addresses() -> anyhow::Result<Vec<AdapterAddress>> {
     let mut words = vec![0u64; (size as usize).div_ceil(8)];
     for attempt in 0..2 {
         size = u32::try_from(words.len() * 8).unwrap_or(u32::MAX);
+        // SAFETY: `words` 满足 8 字节对齐（满足 `IP_ADAPTER_ADDRESSES_LH` 对齐要求）且独占可写，字节容量与 `size` 一致。
         let code = unsafe {
             GetAdaptersAddresses(
                 AF_UNSPEC,
@@ -855,29 +1071,43 @@ pub(super) fn adapter_addresses() -> anyhow::Result<Vec<AdapterAddress>> {
     let mut adapters = Vec::new();
     let mut current = words.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
     while !current.is_null() {
+        // SAFETY: `current` 非空且指向 `GetAdaptersAddresses` 写入到 `words` 缓冲区内的有效链表节点，在 `words` 存活期只读有效。
         let adapter = unsafe { &*current };
         let mut ipv4 = Vec::new();
         let mut unicast = adapter.FirstUnicastAddress;
         while !unicast.is_null() {
+            // SAFETY: `unicast` 非空且指向 `words` 缓冲区内的有效单播地址链表节点。
             let entry = unsafe { &*unicast };
             let sockaddr = entry.Address.lpSockaddr;
-            if !sockaddr.is_null() && unsafe { (*sockaddr).sa_family } == AF_INET {
-                let sin = unsafe { &*(sockaddr as *const SOCKADDR_IN) };
-                let bytes = unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes();
-                let ip = Ipv4Addr::from(bytes);
-                if !ip.is_loopback() {
-                    ipv4.push(ip);
+            if !sockaddr.is_null() {
+                // SAFETY: 已确认 `sockaddr` 非空且位于 `words` 缓冲区内，读取 `SOCKADDR` 首字段 `sa_family` 合法。
+                let family = unsafe { (*sockaddr).sa_family };
+                if family == AF_INET {
+                    // SAFETY: 已验证地址族为 `AF_INET`，按 `SOCKADDR_IN` 只读解引用合法。
+                    let sin = unsafe { &*(sockaddr as *const SOCKADDR_IN) };
+                    // SAFETY: `IN_ADDR_0` 联合体按 32 位 `S_addr` 视图读取 IPv4 地址合法。
+                    let bytes = unsafe { sin.sin_addr.S_un.S_addr }.to_ne_bytes();
+                    let ip = Ipv4Addr::from(bytes);
+                    if !ip.is_loopback() {
+                        ipv4.push(ip);
+                    }
                 }
             }
             unicast = entry.Next;
         }
+        // SAFETY: `NET_LUID_LH` 联合体中 `Value` 为 64 位整数视图，`adapter` 已由 `GetAdaptersAddresses` 初始化。
+        let interface_luid = unsafe { adapter.Luid.Value };
+        // SAFETY: `adapter.FriendlyName` 为 `GetAdaptersAddresses` 写入到 `words` 缓冲区内的以 NUL 结尾的 UTF-16 字符串指针。
+        let friendly_name = unsafe { adapter.FriendlyName.to_string() }.unwrap_or_default();
+        // SAFETY: `adapter.Description` 为 `GetAdaptersAddresses` 写入到 `words` 缓冲区内的以 NUL 结尾的 UTF-16 字符串指针。
+        let description = unsafe { adapter.Description.to_string() }.unwrap_or_default();
         adapters.push(AdapterAddress {
-            interface_luid: unsafe { adapter.Luid.Value },
+            interface_luid,
             is_wireless: adapter.IfType == IF_TYPE_IEEE80211,
             is_up: adapter.OperStatus == IfOperStatusUp,
             if_type: adapter.IfType,
-            friendly_name: unsafe { adapter.FriendlyName.to_string() }.unwrap_or_default(),
-            description: unsafe { adapter.Description.to_string() }.unwrap_or_default(),
+            friendly_name,
+            description,
             mac: format_mac(&adapter.PhysicalAddress, adapter.PhysicalAddressLength),
             ipv4,
         });
@@ -937,6 +1167,29 @@ pub struct P2pWlanGuard {
 
 impl P2pJoinGuard for P2pWlanGuard {}
 
+/// 判断在调用 `WlanConnect` 前是否观测到网卡刚连上了非目标的新用户 Wi-Fi：
+/// - 入组开始时网卡空闲（`initial == None`），关联前已变为连接其他网络；
+/// - 入组开始时连在旧网络 A，扫描或写 profile 期间用户切换到了另一网络 B（`!= target_ssid` 且 `!= owned_profile`）。
+fn should_abort_before_wlan_connect(
+    target_ssid: &str,
+    owned_profile: &str,
+    initial: Option<(&str, &str)>,
+    current: Option<(&str, &str)>,
+) -> bool {
+    let Some((cur_ssid, cur_profile)) = current else {
+        return false;
+    };
+    if (!target_ssid.is_empty() && cur_ssid == target_ssid)
+        || (!owned_profile.is_empty() && cur_profile == owned_profile)
+    {
+        return false;
+    }
+    match initial {
+        None => true,
+        Some((init_ssid, init_profile)) => cur_ssid != init_ssid && cur_profile != init_profile,
+    }
+}
+
 /// 只有仍在本次临时关联或尚无已连接 profile 时清理关联并恢复原网络。
 fn should_cancel_association(
     attempted: bool,
@@ -960,6 +1213,7 @@ impl Drop for P2pWlanGuard {
                 current_profile.as_deref(),
                 &owned_profile,
             );
+            // SAFETY: `self.handle`、`&self.guid` 与 `&self.profile` 在 `Drop` 期间有效，且句柄尚未关闭。
             unsafe {
                 if cancel {
                     let _ = WlanDisconnect(self.handle, &self.guid, None);
@@ -976,6 +1230,7 @@ impl Drop for P2pWlanGuard {
             }
             info!(ssid = %self.ssid, "Left the phone's Wi-Fi Direct group and removed the temporary profile");
         }
+        // SAFETY: `self.handle` 由 `P2pWlanGuard` 独占所有权且仅在 `Drop` 末尾关闭一次。
         unsafe {
             let _ = WlanCloseHandle(self.handle, None);
         }
@@ -1375,6 +1630,45 @@ mod tests {
             true,
             Some("fixture-other"),
             "fixture-temp"
+        ));
+    }
+
+    #[test]
+    fn pre_connect_recheck_aborts_on_newly_connected_or_switched_user_wifi() {
+        // 初始空闲、关联前仍空闲：允许继续进入 will_associate()
+        assert!(!should_abort_before_wlan_connect(
+            "DIRECT-fixture",
+            "xiaomi-p2p-gc-1",
+            None,
+            None,
+        ));
+        // 初始空闲、写 profile 期间用户连上了家庭 Wi-Fi：必须在 WlanConnect 前中止
+        assert!(should_abort_before_wlan_connect(
+            "DIRECT-fixture",
+            "xiaomi-p2p-gc-1",
+            None,
+            Some(("fixture-home", "fixture-home")),
+        ));
+        // 初始连在旧网 A、关联前仍连在旧网 A（例如 AllowSwitch 授权切网）：不误中止
+        assert!(!should_abort_before_wlan_connect(
+            "DIRECT-fixture",
+            "xiaomi-p2p-gc-1",
+            Some(("fixture-old", "fixture-old")),
+            Some(("fixture-old", "fixture-old")),
+        ));
+        // 初始连在旧网 A、写 profile 期间用户主动切到新网 B：必须在 WlanConnect 前中止
+        assert!(should_abort_before_wlan_connect(
+            "DIRECT-fixture",
+            "xiaomi-p2p-gc-1",
+            Some(("fixture-old", "fixture-old")),
+            Some(("fixture-new", "fixture-new")),
+        ));
+        // 已连上目标 GO：不中止
+        assert!(!should_abort_before_wlan_connect(
+            "DIRECT-fixture",
+            "xiaomi-p2p-gc-1",
+            None,
+            Some(("DIRECT-fixture", "xiaomi-p2p-gc-1")),
         ));
     }
 

@@ -10,10 +10,11 @@
 //! - 音频投射动作驱动 [`AudioCastReceiver`]（TCP PCM 接收端，尚未接入实际播放后端）。
 //! - Linux 端对 `upgrade-pkg` / `check-pkgs` 返回 `UNSUPPORTED`。
 
+use crate::host::lock_policy::{CacheMutex, LatchMutex};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
@@ -131,9 +132,9 @@ pub trait MirrorCastBridge: Send + Sync {
 pub struct AudioCastReceiver {
     listen_port: u16,
     active: Arc<AtomicBool>,
-    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    task: LatchMutex<Option<tokio::task::JoinHandle<()>>>,
     /// 每收到一段 PCM 分片时触发的附加回调（用于测试或 UI 电平表）。
-    chunk_hook: Mutex<Option<Arc<dyn Fn(&[u8]) + Send + Sync>>>,
+    chunk_hook: LatchMutex<Option<Arc<dyn Fn(&[u8]) + Send + Sync>>>,
 }
 
 impl AudioCastReceiver {
@@ -141,8 +142,8 @@ impl AudioCastReceiver {
         Self {
             listen_port,
             active: Arc::new(AtomicBool::new(false)),
-            task: Mutex::new(None),
-            chunk_hook: Mutex::new(None),
+            task: LatchMutex::new(None),
+            chunk_hook: LatchMutex::new(None),
         }
     }
 
@@ -163,7 +164,7 @@ impl AudioCastReceiver {
         let port = listener.local_addr()?.port();
         self.active.store(true, Ordering::Release);
         let active = Arc::clone(&self.active);
-        let hook = self.chunk_hook.lock().unwrap().clone();
+        let hook = self.chunk_hook.with(|slot| slot.clone());
         let handle = tokio::spawn(async move {
             loop {
                 if !active.load(Ordering::Acquire) {
@@ -194,7 +195,7 @@ impl AudioCastReceiver {
                 }
             }
         });
-        *self.task.lock().unwrap() = Some(handle);
+        self.task.with(|slot| *slot = Some(handle));
         info!(port, "audio cast receiver listening");
         Ok(port)
     }
@@ -202,7 +203,7 @@ impl AudioCastReceiver {
     /// 停止接收任务（通过 abort 释放监听套接字）。
     pub fn stop(&self) {
         self.active.store(false, Ordering::Release);
-        if let Some(t) = self.task.lock().unwrap().take() {
+        if let Some(t) = self.task.with(|slot| slot.take()) {
             t.abort();
         }
         info!("audio cast receiver stopped");
@@ -245,12 +246,12 @@ fn build_result(
 ///
 /// 入站请求的 `type` 字段用于选择具体动作；未处理的 URN 上游返回 `null`，此处不入队结果。
 pub struct AiotActionService {
-    mirror: Mutex<Option<Arc<dyn MirrorCastBridge>>>,
+    mirror: LatchMutex<Option<Arc<dyn MirrorCastBridge>>>,
     audio: Arc<AudioCastReceiver>,
     scanning_audio: AtomicBool,
-    audio_devices: Mutex<Vec<AiActionDevice>>,
+    audio_devices: CacheMutex<Vec<AiActionDevice>>,
     outbound_tx: mpsc::UnboundedSender<AiActionResult>,
-    outbound_rx: Mutex<mpsc::UnboundedReceiver<AiActionResult>>,
+    outbound_rx: LatchMutex<mpsc::UnboundedReceiver<AiActionResult>>,
 }
 
 impl Default for AiotActionService {
@@ -263,28 +264,29 @@ impl AiotActionService {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
         Self {
-            mirror: Mutex::new(None),
+            mirror: LatchMutex::new(None),
             audio: Arc::new(AudioCastReceiver::new(0)),
             scanning_audio: AtomicBool::new(false),
-            audio_devices: Mutex::new(Vec::new()),
+            audio_devices: CacheMutex::new_default("AIoT 音频设备缓存"),
             outbound_tx: tx,
-            outbound_rx: Mutex::new(rx),
+            outbound_rx: LatchMutex::new(rx),
         }
     }
 
     /// 注入镜像投屏桥接实例（[`CastSessionBridge`]）。
     pub fn set_mirror_bridge(&self, bridge: Arc<dyn MirrorCastBridge>) {
-        *self.mirror.lock().unwrap() = Some(bridge);
+        self.mirror.with(|slot| *slot = Some(bridge));
     }
 
     /// 取出待回传至 `callback_uri` 的所有动作结果。
     pub fn drain_results(&self) -> Vec<AiActionResult> {
-        let mut out = Vec::new();
-        let mut rx = self.outbound_rx.lock().unwrap();
-        while let Ok(r) = rx.try_recv() {
-            out.push(r);
-        }
-        out
+        self.outbound_rx.with(|rx| {
+            let mut out = Vec::new();
+            while let Ok(r) = rx.try_recv() {
+                out.push(r);
+            }
+            out
+        })
     }
 
     fn emit(&self, request: &AiActionRequest, st: ActionStatus, devices: Option<Vec<AiActionDevice>>) {
@@ -361,7 +363,7 @@ impl AiotActionService {
     }
 
     fn mirror_bridge(&self) -> Option<Arc<dyn MirrorCastBridge>> {
-        self.mirror.lock().unwrap().clone()
+        self.mirror.with(|slot| slot.clone())
     }
 
     fn handle_start_mirror(&self, req: &AiActionRequest) -> Result<()> {
@@ -428,7 +430,7 @@ impl AiotActionService {
             self.emit(req, status::SUCCESS, None);
             return Ok(());
         }
-        if self.audio_devices.lock().unwrap().is_empty() {
+        if self.audio_devices.lock().is_empty() {
             // 上游 Provider 在尚未发现 MiPlay 音频目标前返回 FAIL_NO_DEVICES。
             self.emit(req, status::FAIL_NO_DEVICES, Some(Vec::new()));
             return Ok(());
@@ -465,7 +467,7 @@ impl AiotActionService {
 
     fn handle_scan_audio(&self, req: &AiActionRequest) -> Result<()> {
         self.scanning_audio.store(true, Ordering::Release);
-        let devices = self.audio_devices.lock().unwrap().clone();
+        let devices = self.audio_devices.lock().clone();
         if devices.is_empty() {
             self.emit(req, status::FAIL_NO_DEVICES, Some(Vec::new()));
         } else {
@@ -496,14 +498,14 @@ impl InterconnectService for AiotActionService {
 /// （扫描结果需由外部发现层填充 `devices`）。
 pub struct CastSessionBridge {
     pub session: Arc<crate::services::mirror::session::CastSession>,
-    pub devices: std::sync::RwLock<Vec<AiActionDevice>>,
+    pub devices: CacheMutex<Vec<AiActionDevice>>,
 }
 
 impl CastSessionBridge {
     pub fn new(session: Arc<crate::services::mirror::session::CastSession>) -> Self {
         Self {
             session,
-            devices: std::sync::RwLock::new(Vec::new()),
+            devices: CacheMutex::new_default("投屏扫描设备缓存"),
         }
     }
 }
@@ -530,7 +532,7 @@ impl MirrorCastBridge for CastSessionBridge {
     }
 
     fn discovered_devices(&self) -> Vec<AiActionDevice> {
-        self.devices.read().unwrap().clone()
+        self.devices.lock().clone()
     }
 }
 

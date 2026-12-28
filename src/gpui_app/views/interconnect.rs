@@ -1,18 +1,21 @@
 //! 设备互联首页以本机为中心展示连接，快捷操作跟随可拖动的设备。
 
+use crate::application_api::{AppSnapshot, DeviceMode};
 use crate::gpui_app::assets::embedded_image_source;
 use crate::gpui_app::components::tokens::{FONT_CAPTION, RADIUS_CARD_SM};
 use crate::gpui_app::components::{
     reset_scroll, ui_button, ui_empty_state_card, ui_icon_button, ButtonSize, ButtonVariant,
+    IconButtonExt,
 };
 use crate::gpui_app::store::{ConfirmGuard, ViewServices};
 use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::page::{impl_page_services, PageEvent, WorkspacePage};
 use crate::gpui_app::views::page_layout::PageLayout;
 use crate::gpui_app::workspace::{ControlTab, SidebarNavItem};
+use crate::i18n::{current_locale, tr, Locale};
 use gpui::{
-    div, img, prelude::*, px, relative, App, Context, IntoElement, ObjectFit, ParentElement,
-    Render, Role, StatefulInteractiveElement, Styled, StyledImage, Window,
+    div, img, prelude::*, px, relative, App, Context, FocusHandle, IntoElement, ObjectFit,
+    ParentElement, Render, StatefulInteractiveElement, Styled, StyledImage, Window,
 };
 
 mod actions;
@@ -35,6 +38,8 @@ pub(crate) struct InterconnectView {
     recent_apps_sync: recent_apps::RecentAppsSync,
     device_refresh_in_flight: bool,
     cloud_peer: cloud_peer::Selection,
+    device_info_focus: FocusHandle,
+    cloud_peer_focus: FocusHandle,
 }
 impl_page_services!(InterconnectView);
 impl InterconnectView {
@@ -62,6 +67,8 @@ impl InterconnectView {
             recent_apps_sync: Default::default(),
             device_refresh_in_flight: false,
             cloud_peer: Default::default(),
+            device_info_focus: cx.focus_handle(),
+            cloud_peer_focus: cx.focus_handle(),
         }
     }
     pub(crate) fn show_detail(&mut self, id: String, cx: &mut Context<Self>) {
@@ -145,12 +152,14 @@ impl InterconnectView {
                 },
                 palette,
             )
-            .role(Role::Button)
-            .aria_label(if self.device_refresh_in_flight {
-                "正在刷新设备状态"
-            } else {
-                "刷新设备状态"
-            })
+            .with_hint(
+                if self.device_refresh_in_flight {
+                    tr("正在刷新设备状态", "Refreshing device status")
+                } else {
+                    tr("刷新设备状态", "Refresh device status")
+                },
+                palette,
+            )
             .when(self.device_refresh_in_flight, |button| button.opacity(0.68))
             .on_click(cx.listener(|this, _, _, cx| this.request_device_refresh(cx))),
         );
@@ -175,7 +184,16 @@ impl InterconnectView {
                                         palette.text_muted
                                     },
                                 ))
-                                .child(format!("已连接 {connected} 台设备")),
+                                .child(match current_locale() {
+                                    Locale::ZhCn => format!("已连接 {connected} 台设备"),
+                                    Locale::EnUs => {
+                                        if connected == 1 {
+                                            "1 device connected".into()
+                                        } else {
+                                            format!("{connected} devices connected")
+                                        }
+                                    }
+                                }),
                         )
                     })
                     .child(
@@ -185,7 +203,7 @@ impl InterconnectView {
                                 bar.child(
                                     ui_button(
                                         "reset-device-layout",
-                                        "恢复布局",
+                                        tr("恢复布局", "Reset Layout"),
                                         ButtonVariant::Ghost,
                                         ButtonSize::Sm,
                                         palette,
@@ -220,16 +238,7 @@ impl InterconnectView {
                         el.child(self.device_hub(&snapshot, selected, scale_factor, palette, cx))
                     })
                     .when(empty && snapshot.cross_device_flow_enabled, |el| {
-                        el.child(
-                            ui_empty_state_card(
-                                "未发现设备",
-                                "请确认登录同一小米账号并开启蓝牙与 Wi-Fi",
-                                true,
-                                palette,
-                            )
-                            .py_4()
-                            .bg(palette.bg_canvas),
-                        )
+                        el.child(self.empty_discovery_notice(&snapshot, palette, cx))
                     }),
             );
         div()
@@ -259,9 +268,9 @@ impl InterconnectView {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let (label, variant) = if empty {
-            ("前往开启", ButtonVariant::AccentTint)
+            (tr("前往开启", "Enable"), ButtonVariant::AccentTint)
         } else {
-            ("设置", ButtonVariant::Subtle)
+            (tr("设置", "Settings"), ButtonVariant::Subtle)
         };
         let settings = ui_button(
             "find-dev-open-flow-settings-btn",
@@ -278,8 +287,11 @@ impl InterconnectView {
         }));
         if empty {
             return ui_empty_state_card(
-                "跨设备流转已关闭",
-                "开启后自动发现同账号设备并保持后台连接",
+                tr("跨设备流转已关闭", "Cross-Device Continuity Is Off"),
+                tr(
+                    "开启后自动发现同账号设备并保持后台连接",
+                    "Turn on to automatically discover devices on the same account and stay connected in the background",
+                ),
                 false,
                 palette,
             )
@@ -300,8 +312,161 @@ impl InterconnectView {
                     .min_w_0()
                     .text_size(px(FONT_CAPTION))
                     .text_color(palette.warning)
-                    .child("跨设备流转已关闭，本地设备发现与互联服务已暂停"),
+                    .child(tr(
+                        "跨设备流转已关闭，本地设备发现与互联服务已暂停",
+                        "Cross-device continuity is off; local discovery and interconnect services are paused",
+                    )),
             )
             .child(settings)
+    }
+
+    /// 结合蓝牙开关、证书状态、MacBook 扫码能力和防火墙探测展示可执行的设备发现空状态。
+    fn empty_discovery_notice(
+        &self,
+        snapshot: &AppSnapshot,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let can_qr_add = snapshot.logged_in
+            && snapshot.cross_device_flow_enabled
+            && snapshot.device_profile.mode == DeviceMode::MacBook
+            && snapshot.device_profile.identity_ready;
+        let firewall_blocked = snapshot.firewall.needs_remediation();
+
+        let qr_btn = |variant: ButtonVariant| {
+            ui_button(
+                "find-dev-empty-qr-btn",
+                tr("扫码添加设备", "Add Device via QR"),
+                variant,
+                ButtonSize::Sm,
+                palette,
+            )
+            .debug_selector(|| "find-dev-empty-qr-btn".into())
+            .on_click(cx.listener(|_, _, window, cx| {
+                cx.emit(PageEvent::OpenJoinCode(window.window_handle()));
+            }))
+        };
+        let diag_btn = |variant: ButtonVariant| {
+            ui_button(
+                "find-dev-empty-diag-btn",
+                tr("连接诊断", "Connection Diagnostics"),
+                variant,
+                ButtonSize::Sm,
+                palette,
+            )
+            .debug_selector(|| "find-dev-empty-diag-btn".into())
+            .on_click(cx.listener(|_, _, window, cx| {
+                cx.emit(PageEvent::OpenControl(
+                    ControlTab::Diagnostics,
+                    window.window_handle(),
+                ));
+            }))
+        };
+
+        let (title, subtitle, actions) = if snapshot.ble.radio_on == Some(false) {
+            let mut row = div().pt_3().flex().items_center().justify_center().gap_2();
+            if can_qr_add {
+                row = row
+                    .child(qr_btn(ButtonVariant::Primary))
+                    .child(diag_btn(ButtonVariant::Subtle));
+            } else {
+                row = row.child(diag_btn(ButtonVariant::AccentTint));
+            }
+            (
+                tr("蓝牙未开启", "Bluetooth Is Off"),
+                tr(
+                    "设备发现依赖蓝牙广播，请在系统设置中开启蓝牙后重试",
+                    "Device discovery requires Bluetooth. Turn on Bluetooth in system settings and try again.",
+                ),
+                row,
+            )
+        } else if !snapshot.device_profile.identity_ready {
+            let cert_btn = ui_button(
+                "find-dev-empty-cert-btn",
+                tr("前往处理证书", "Fix Certificate"),
+                ButtonVariant::AccentTint,
+                ButtonSize::Sm,
+                palette,
+            )
+            .debug_selector(|| "find-dev-empty-cert-btn".into())
+            .on_click(cx.listener(|_, _, window, cx| {
+                cx.emit(PageEvent::OpenControl(
+                    ControlTab::Interconnect,
+                    window.window_handle(),
+                ));
+            }));
+            (
+                tr("本机互联证书未就绪", "Device Certificate Not Ready"),
+                tr(
+                    "完成本机身份配置或导入有效证书后即可发现同账号设备",
+                    "Complete device identity setup or import a valid certificate to discover devices on the same account.",
+                ),
+                div()
+                    .pt_3()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(cert_btn)
+                    .child(diag_btn(ButtonVariant::Subtle)),
+            )
+        } else if can_qr_add {
+            let desc = if firewall_blocked {
+                tr(
+                    "系统防火墙可能拦截了局域网连接，可扫码添加设备或打开连接诊断放行",
+                    "System firewall may be blocking LAN connections. Scan a QR code to add a device or open Connection Diagnostics.",
+                )
+            } else {
+                tr(
+                    "可扫码添加同账号设备，或确认设备已开启蓝牙与 Wi-Fi",
+                    "Scan a QR code to add a device on the same account, or make sure Bluetooth and Wi-Fi are enabled.",
+                )
+            };
+            (
+                tr("未发现设备", "No Devices Found"),
+                desc,
+                div()
+                    .pt_3()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(qr_btn(ButtonVariant::Primary))
+                    .child(diag_btn(ButtonVariant::Subtle)),
+            )
+        } else {
+            let (t, d) = if firewall_blocked {
+                (
+                    tr("防火墙可能阻拦了设备发现", "Firewall May Be Blocking Discovery"),
+                    tr(
+                        "当前网络配置文件未放行入站连接，请前往连接诊断检查并一键放行",
+                        "Inbound connections are blocked by the firewall. Open Connection Diagnostics to inspect and allow access.",
+                    ),
+                )
+            } else {
+                (
+                    tr("未发现设备", "No Devices Found"),
+                    tr(
+                        "请确认登录同一小米账号并开启蓝牙与 Wi-Fi，也可打开连接诊断排查",
+                        "Make sure your devices are signed into the same Xiaomi Account with Bluetooth and Wi-Fi enabled, or open Connection Diagnostics.",
+                    ),
+                )
+            };
+            (
+                t,
+                d,
+                div()
+                    .pt_3()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(diag_btn(ButtonVariant::AccentTint)),
+            )
+        };
+
+        ui_empty_state_card(title, subtitle, true, palette)
+            .py_4()
+            .bg(palette.bg_canvas)
+            .child(actions)
     }
 }

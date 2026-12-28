@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::ipc::IpcClient;
-use crate::ipc::protocol::{ClientRole, RpcRequest};
+use crate::ipc::protocol::{system_rpc, ClientRole};
 
 const UPGRADE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const UPGRADE_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -35,7 +35,7 @@ pub(crate) fn try_connect_or_upgrade(data_dir: &Path, activate_ui: bool) -> Prob
     let local_build = crate::runtime::runtime_build_id();
     if ipc.server_build_id() == local_build {
         if activate_ui {
-            let _ = ipc.request_blocking(RpcRequest::ActivateUi);
+            let _ = ipc.call_blocking(system_rpc::ActivateUi);
         }
         return ProbeOutcome::HandledByExisting;
     }
@@ -46,7 +46,7 @@ pub(crate) fn try_connect_or_upgrade(data_dir: &Path, activate_ui: bool) -> Prob
         old_pid = ipc.server_pid(),
         "检测到旧版本后台守护进程，请求优雅退出后接管"
     );
-    let _ = ipc.request_blocking(RpcRequest::SystemShutdown);
+    let _ = ipc.call_blocking(system_rpc::SystemShutdown);
     drop(ipc);
 
     let deadline = Instant::now() + UPGRADE_WAIT_TIMEOUT;
@@ -99,17 +99,21 @@ fn probe_legacy_instance(data_dir: &Path, activate_ui: bool) -> bool {
         let _ = data_dir;
         let legacy_mutex = HSTRING::from("Local\\com.xiaomi.interconnect.ui");
         // 只读探测旧版命名互斥锁，避免抢占或创建旧版锁句柄。
+        // SAFETY: `&legacy_mutex` 为有效以 NUL 结尾的 UTF-16 `HSTRING`，成功返回的句柄在下方立即关闭。
         let Ok(mutex) =
             (unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &legacy_mutex) })
         else {
             return false;
         };
+        // SAFETY: `mutex` 由上方 `OpenMutexW` 成功返回并独占，此处仅关闭一次。
         unsafe {
             let _ = CloseHandle(mutex);
         }
         if activate_ui {
             let activate_event = HSTRING::from("Local\\com.xiaomi.interconnect.activate");
+            // SAFETY: `&activate_event` 为有效以 NUL 结尾的 UTF-16 `HSTRING`，成功返回的句柄在下方触发后立即关闭。
             if let Ok(event) = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, &activate_event) } {
+                // SAFETY: `event` 为本次 `OpenEventW` 成功返回的有效事件句柄，触发后仅关闭一次。
                 unsafe {
                     let _ = SetEvent(event);
                     let _ = CloseHandle(event);
@@ -141,6 +145,7 @@ pub(crate) struct DaemonLockGuard {
 impl Drop for DaemonLockGuard {
     fn drop(&mut self) {
         if !self.handle.is_invalid() {
+            // SAFETY: `self.handle` 由 `DaemonLockGuard` 独占所有权且已判非无效，仅在 `Drop` 中关闭一次。
             unsafe {
                 let _ = windows::Win32::Foundation::CloseHandle(self.handle);
             }
@@ -190,6 +195,7 @@ pub(crate) fn try_acquire_daemon_lock(data_dir: &Path) -> io::Result<Option<Daem
             .truncate(false)
             .open(&lock_path)?;
 
+        // SAFETY: `file` 在当前作用域有效，传入其有效文件描述符执行非阻塞排他文件锁 `flock`。
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc == 0 {
             return Ok(Some(DaemonLockGuard { _file: file }));
@@ -212,9 +218,12 @@ pub(crate) fn try_acquire_daemon_lock(data_dir: &Path) -> io::Result<Option<Daem
         let canonical = std::fs::canonicalize(data_dir)?;
         let mutex_name = windows_daemon_mutex_name(&canonical);
 
+        // SAFETY: 互斥锁名称为有效 UTF-16 `HSTRING`；成功返回的句柄若已存在则立即关闭，否则交由 `DaemonLockGuard` RAII 管理。
         let handle = unsafe { CreateMutexW(None, true, &HSTRING::from(mutex_name)) }
             .map_err(|err| io::Error::other(format!("创建 Windows 后台单实例互斥锁失败: {err}")))?;
+        // SAFETY: `GetLastError` 紧跟 `CreateMutexW` 在同一线程查询线程局部错误码，无指针依赖。
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            // SAFETY: `handle` 为本次 `CreateMutexW` 打开的已有互斥锁句柄，此处仅关闭一次。
             unsafe {
                 let _ = CloseHandle(handle);
             }

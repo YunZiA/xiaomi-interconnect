@@ -186,8 +186,25 @@ impl FileTransferEngine {
                     ensure!(reader.read(&mut [0])? == 0 && reader.finalize_hex() == meta.sha256_hash,
                         "发送过程中文件内容已发生变化，已中止提交（SHA-256 或长度与声明不一致）");
                 }
+                let encoded = cipher.encode(stream_id, offset, &data)?;
+                if n > 0 {
+                    if let Some(coordinator) = self.rate_coordinator() {
+                        let delay = coordinator.acquire_outbound_budget(encoded.len());
+                        if !delay.is_zero() {
+                            let wait_until = Instant::now() + delay;
+                            while Instant::now() < wait_until {
+                                ensure!(active(), "互传发送已取消");
+                                let _ = stream.pump_keepalive();
+                                let slice = wait_until
+                                    .saturating_duration_since(Instant::now())
+                                    .min(Duration::from_millis(5));
+                                std::thread::sleep(slice);
+                            }
+                        }
+                    }
+                }
                 // 保持单流有序，额外连接保留到本次控制会话完成。
-                write_data(stream, &mut sockets[0], &cipher.encode(stream_id, offset, &data)?, active)?;
+                write_data(stream, &mut sockets[0], &encoded, active)?;
                 if n == 0 { break; }
                 offset += n as i64;
                 if offset == meta.file_size || last.elapsed() >= Duration::from_millis(50) {

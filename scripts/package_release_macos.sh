@@ -113,7 +113,7 @@ GIT_REVISION="source"
 if git -C "$ROOT_DIR" rev-parse --short=12 HEAD >/dev/null 2>&1; then
     GIT_REVISION="$(git -C "$ROOT_DIR" rev-parse --short=12 HEAD)"
 fi
-BUILD_ID="${CLIPBOARD_SYNC_BUILD_ID:-${PACKAGE_VERSION}+${GIT_REVISION}.$(date -u +%Y%m%d%H%M%S)}"
+BUILD_ID="${INTERCONNECT_BUILD_ID:-${CLIPBOARD_SYNC_BUILD_ID:-${PACKAGE_VERSION}+${GIT_REVISION}.$(date -u +%Y%m%d%H%M%S)}}"
 
 if [[ -z "$BIN_PATH" ]]; then
     if [[ "$ARCH" == "$HOST_ARCH" ]]; then
@@ -129,10 +129,10 @@ fi
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
     echo "构建 macOS Release 二进制 (${TARGET_TRIPLE})..."
     if [[ "$ARCH" == "$HOST_ARCH" ]]; then
-        CLIPBOARD_SYNC_BUILD_ID="$BUILD_ID" \
+        INTERCONNECT_BUILD_ID="$BUILD_ID" \
             cargo build --release --bin "$BINARY_NAME" --manifest-path "$ROOT_DIR/Cargo.toml"
     else
-        CLIPBOARD_SYNC_BUILD_ID="$BUILD_ID" \
+        INTERCONNECT_BUILD_ID="$BUILD_ID" \
             cargo build --release --bin "$BINARY_NAME" --target "$TARGET_TRIPLE" --manifest-path "$ROOT_DIR/Cargo.toml"
     fi
 fi
@@ -246,7 +246,7 @@ if [[ -n "$ICON_NAME_ENTRY" ]]; then
 fi
 
 # 宿主 App 与 FinderSync 扩展的 CFBundleShortVersionString / CFBundleVersion 保持纯数字主版本号，
-# 避免 macOS pluginkit 因预发布后缀拒绝注册扩展；通道与构建标识写入产物名和 CLIPBOARD_SYNC_BUILD_ID。
+# 避免 macOS pluginkit 因预发布后缀拒绝注册扩展；通道与构建标识写入产物名和 INTERCONNECT_BUILD_ID。
 cat > "$APP_DIR/Contents/Info.plist" <<PLIST_EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -255,9 +255,11 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST_EOF
     <key>CFBundleIdentifier</key>
     <string>com.xiaomi.interconnect</string>
     <key>CFBundleName</key>
-    <string>小米互联</string>
+    <string>Xiaomi Interconnect</string>
     <key>CFBundleDisplayName</key>
-    <string>小米互联</string>
+    <string>Xiaomi Interconnect</string>
+    <key>CFBundleAllowMixedLocalizations</key>
+    <true/>
     <key>CFBundleExecutable</key>
     <string>${BINARY_NAME}</string>
     <key>CFBundleIconFile</key>
@@ -301,6 +303,26 @@ ${ICON_NAME_PLIST}    <key>CFBundlePackageType</key>
 </plist>
 PLIST_EOF
 
+# 生成主应用包的中英文 InfoPlist.strings，使应用名称与系统权限提示随 macOS 系统语言切换。
+mkdir -p "$RESOURCES_DIR/zh-Hans.lproj" "$RESOURCES_DIR/en.lproj"
+cat > "$RESOURCES_DIR/zh-Hans.lproj/InfoPlist.strings" <<'STRINGS_EOF'
+"CFBundleName" = "小米互联";
+"CFBundleDisplayName" = "小米互联";
+"NSLocalNetworkUsageDescription" = "小米互联需要访问本地网络以发现并连接同一局域网内的小米设备，实现剪贴板同步、文件互传、应用接力与投屏。";
+"NSBluetoothAlwaysUsageDescription" = "小米互联需要使用蓝牙进行附近小米设备的发现、低功耗唤醒与安全配对握手。";
+"NSLocationUsageDescription" = "允许小米互联识别手机的临时 Wi-Fi 网络，用于直连投屏和互传。应用不会读取你的位置坐标。";
+"NSLocationWhenInUseUsageDescription" = "允许小米互联识别手机的临时 Wi-Fi 网络，用于直连投屏和互传。应用不会读取你的位置坐标。";
+STRINGS_EOF
+
+cat > "$RESOURCES_DIR/en.lproj/InfoPlist.strings" <<'STRINGS_EOF'
+"CFBundleName" = "Xiaomi Interconnect";
+"CFBundleDisplayName" = "Xiaomi Interconnect";
+"NSLocalNetworkUsageDescription" = "Xiaomi Interconnect needs local network access to discover and connect to Xiaomi devices on the same LAN for clipboard sync, MiShare, app handoff, and screen mirroring.";
+"NSBluetoothAlwaysUsageDescription" = "Xiaomi Interconnect uses Bluetooth to discover nearby Xiaomi devices, wake them over BLE, and complete secure pairing.";
+"NSLocationUsageDescription" = "Allow Xiaomi Interconnect to identify temporary phone Wi-Fi networks for direct mirroring and file transfer. Your location coordinates are not read.";
+"NSLocationWhenInUseUsageDescription" = "Allow Xiaomi Interconnect to identify temporary phone Wi-Fi networks for direct mirroring and file transfer. Your location coordinates are not read.";
+STRINGS_EOF
+
 APPEX_DIR=""
 if [[ -f "$FINDER_SYNC_SWIFT" || -f "$FINDER_SYNC_PLIST_IN" || -f "$FINDER_SYNC_ENTITLEMENTS" ]]; then
     if [[ ! -f "$FINDER_SYNC_SWIFT" || ! -f "$FINDER_SYNC_PLIST_IN" || ! -f "$FINDER_SYNC_ENTITLEMENTS" ]]; then
@@ -337,6 +359,15 @@ if [[ -f "$FINDER_SYNC_SWIFT" || -f "$FINDER_SYNC_PLIST_IN" || -f "$FINDER_SYNC_
     chmod +x "$APPEX_DIR/Contents/MacOS/$FINDER_SYNC_BIN_NAME"
 
     sed "s/@VERSION@/${VERSION}/g" "$FINDER_SYNC_PLIST_IN" > "$APPEX_DIR/Contents/Info.plist"
+    mkdir -p "$APPEX_DIR/Contents/Resources/zh-Hans.lproj" "$APPEX_DIR/Contents/Resources/en.lproj"
+    cat > "$APPEX_DIR/Contents/Resources/zh-Hans.lproj/InfoPlist.strings" <<'STRINGS_EOF'
+"CFBundleName" = "小米互联";
+"CFBundleDisplayName" = "小米互联";
+STRINGS_EOF
+    cat > "$APPEX_DIR/Contents/Resources/en.lproj/InfoPlist.strings" <<'STRINGS_EOF'
+"CFBundleName" = "Xiaomi Interconnect";
+"CFBundleDisplayName" = "Xiaomi Interconnect";
+STRINGS_EOF
     if [[ -f "$RESOURCES_DIR/${ICON_NAME}.icns" ]]; then
         cp "$RESOURCES_DIR/${ICON_NAME}.icns" "$APPEX_DIR/Contents/Resources/${ICON_NAME}.icns"
     elif [[ -f "$RESOURCES_DIR/AppIcon.png" ]]; then

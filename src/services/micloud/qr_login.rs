@@ -236,7 +236,7 @@ struct Phase1StsMeta {
 }
 
 fn build_qr_client() -> Result<reqwest::Client, PassportLoginError> {
-    crate::tls::client_builder()
+    crate::host::tls::client_builder()
         .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .build()

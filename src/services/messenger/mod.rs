@@ -8,10 +8,11 @@
 //! 出站报文缓存在内部队列中（全局队列与按对端分桶队列），由传输适配器通过
 //! `drain_outbound()` / `drain_outbound_for()` 取出并经由对端通道发送。
 
+use crate::host::lock_policy::LatchMutex;
 use anyhow::{bail, Context, Result};
 use prost::Message;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 pub(crate) mod channel_adapter;
 use tracing::warn;
 
@@ -181,11 +182,11 @@ pub trait CategoryHandler: Send + Sync {
 /// 其他业务可通过 [`MessengerService::with_service_name`] 覆写。
 pub struct MessengerService {
     service_name: &'static str,
-    local_device_id: std::sync::RwLock<String>,
-    handlers: Mutex<HashMap<String, Arc<dyn CategoryHandler>>>,
-    pending_requests: Mutex<HashMap<i32, String>>,
-    outbound: Mutex<std::collections::VecDeque<Vec<u8>>>,
-    outbound_by_peer: Mutex<HashMap<String, std::collections::VecDeque<Vec<u8>>>>,
+    local_device_id: LatchMutex<String>,
+    handlers: LatchMutex<HashMap<String, Arc<dyn CategoryHandler>>>,
+    pending_requests: LatchMutex<HashMap<i32, String>>,
+    outbound: LatchMutex<std::collections::VecDeque<Vec<u8>>>,
+    outbound_by_peer: LatchMutex<HashMap<String, std::collections::VecDeque<Vec<u8>>>>,
 }
 
 impl Default for MessengerService {
@@ -207,32 +208,34 @@ impl MessengerService {
     ) -> Self {
         Self {
             service_name,
-            local_device_id: std::sync::RwLock::new(local_device_id.into()),
-            handlers: Mutex::new(HashMap::new()),
-            pending_requests: Mutex::new(HashMap::new()),
-            outbound: Default::default(),
-            outbound_by_peer: Default::default(),
+            local_device_id: LatchMutex::new(local_device_id.into()),
+            handlers: LatchMutex::new(HashMap::new()),
+            pending_requests: LatchMutex::new(HashMap::new()),
+            outbound: LatchMutex::default(),
+            outbound_by_peer: LatchMutex::default(),
         }
     }
 
     /// 保留分类处理器，清除旧身份下的请求和已编码的消息。
     pub(crate) fn replace_local_id(&self, id: &str) {
-        self.pending_requests.lock().unwrap().clear();
-        self.outbound.lock().unwrap().clear();
-        self.outbound_by_peer.lock().unwrap().clear();
-        *self.local_device_id.write().unwrap() = id.to_owned();
+        self.pending_requests.with(|pending| pending.clear());
+        self.outbound.with(|outbound| outbound.clear());
+        self.outbound_by_peer.with(|by_peer| by_peer.clear());
+        self.local_device_id.with(|local| *local = id.to_owned());
     }
 
     /// 将一条单向 `MESSAGE` 帧加入全局出站队列（对应 `sendMessage`）。
     pub fn send_message(&self, category: &str, content: &[u8]) -> Result<()> {
-        let packet = Packet::message(category, &self.local_device_id.read().unwrap(), content.to_vec());
+        let local_id = self.local_device_id.with(|id| id.clone());
+        let packet = Packet::message(category, &local_id, content.to_vec());
         packet.validate()?;
-        self.outbound.lock().unwrap().push_back(packet.encode_to_vec());
+        self.outbound.with(|outbound| outbound.push_back(packet.encode_to_vec()));
         Ok(())
     }
 
     pub fn send_message_for(&self, peer: &str, category: &str, content: &[u8]) -> Result<()> {
-        let packet = Packet::message(category, &self.local_device_id.read().unwrap(), content.to_vec());
+        let local_id = self.local_device_id.with(|id| id.clone());
+        let packet = Packet::message(category, &local_id, content.to_vec());
         packet.validate()?;
         self.enqueue_for(peer, packet.encode_to_vec());
         Ok(())
@@ -240,17 +243,23 @@ impl MessengerService {
 
     fn enqueue_for(&self, peer: &str, bytes: Vec<u8>) {
         let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
-        self.outbound_by_peer.lock().unwrap().entry(peer).or_default().push_back(bytes);
+        self.outbound_by_peer.with(|queues| {
+            queues.entry(peer).or_default().push_back(bytes);
+        });
     }
 
     pub fn drain_outbound_for(&self, peer: &str) -> Vec<Vec<u8>> {
         let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
-        self.outbound_by_peer.lock().unwrap().remove(&peer).map_or_else(Vec::new, |queue| queue.into_iter().collect())
+        self.outbound_by_peer.with(|queues| {
+            queues
+                .remove(&peer)
+                .map_or_else(Vec::new, |queue| queue.into_iter().collect())
+        })
     }
 
     /// 取出待写入对端通道的已编码全局出站报文。
     pub fn drain_outbound(&self) -> Vec<Vec<u8>> {
-        self.outbound.lock().unwrap().drain(..).collect()
+        self.outbound.with(|outbound| outbound.drain(..).collect())
     }
 
     /// SDK 队列背压时保留尚未成功投递的原始顺序。
@@ -259,18 +268,20 @@ impl MessengerService {
             return;
         }
         let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
-        let mut queues = self.outbound_by_peer.lock().unwrap();
-        let queue = queues.entry(peer).or_default();
-        for packet in packets.into_iter().rev() {
-            queue.push_front(packet);
-        }
+        self.outbound_by_peer.with(|queues| {
+            let queue = queues.entry(peer).or_default();
+            for packet in packets.into_iter().rev() {
+                queue.push_front(packet);
+            }
+        });
     }
 
     pub(crate) fn requeue_outbound(&self, packets: Vec<Vec<u8>>) {
-        let mut queue = self.outbound.lock().unwrap();
-        for packet in packets.into_iter().rev() {
-            queue.push_front(packet);
-        }
+        self.outbound.with(|queue| {
+            for packet in packets.into_iter().rev() {
+                queue.push_front(packet);
+            }
+        });
     }
 
     /// 会话分派器调用的同步入站处理入口（无异步上下文，对应 `on_payload_received`）。
@@ -288,13 +299,7 @@ impl MessengerService {
     fn dispatch(&self, peer_id: &str, packet: Packet) {
         match packet.r#type {
             packet_type::MESSAGE => {
-                let handler = {
-                    self.handlers
-                        .lock()
-                        .unwrap()
-                        .get(&packet.category)
-                        .cloned()
-                };
+                let handler = self.handlers.with(|handlers| handlers.get(&packet.category).cloned());
                 match handler {
                     Some(h) => h.on_message(&packet.from_device, &packet.content),
                     None => {
@@ -303,13 +308,7 @@ impl MessengerService {
                 }
             }
             packet_type::REQUEST => {
-                let handler = {
-                    self.handlers
-                        .lock()
-                        .unwrap()
-                        .get(&packet.category)
-                        .cloned()
-                };
+                let handler = self.handlers.with(|handlers| handlers.get(&packet.category).cloned());
                 match handler {
                     Some(h) => {
                         let (raw_code, body) =
@@ -319,11 +318,12 @@ impl MessengerService {
                         } else {
                             raw_code
                         };
+                        let local_id = self.local_device_id.with(|id| id.clone());
                         let resp = Packet::response(
                             packet.seq_id,
                             &packet.category,
                             code,
-                            &self.local_device_id.read().unwrap(),
+                            &local_id,
                             body,
                         );
                         self.enqueue_for(peer_id, resp.encode_to_vec());
@@ -336,10 +336,7 @@ impl MessengerService {
             packet_type::RESPONSE => {
                 let known = self
                     .pending_requests
-                    .lock()
-                    .unwrap()
-                    .remove(&packet.seq_id)
-                    .is_some();
+                    .with(|pending| pending.remove(&packet.seq_id).is_some());
                 if !known {
                     warn!(
                         seq = packet.seq_id,

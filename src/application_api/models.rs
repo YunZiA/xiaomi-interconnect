@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use crate::host::storage::ClipboardRecord;
-use crate::runtime::control_plane::snapshot::{
+use crate::runtime::radio_diagnostics::{
     ServiceApiSnapshot, UiNotificationHistoryItem, UiP2pLastJoin, UiP2pSnapshot,
     UiRecentAppSnapshot,
 };
@@ -711,5 +711,33 @@ mod serde_roundtrip_tests {
             }],
         });
         assert_eq!(roundtrip(&relay_update), relay_update);
+    }
+
+    #[test]
+    fn english_locale_localizes_labels_and_keeps_diagnostic_line_stable() {
+        use crate::i18n::{with_test_locale, Locale};
+
+        let p2p = P2pView::from_snapshot(&serde_json::json!({
+            "p2p": {
+                "state": "ready",
+                "backend": "wlanapi",
+                "interface": "WLAN",
+                "advertised_medium": true,
+                "preference": "auto",
+                "wifi_frequency": 5745,
+                "joins": 2,
+                "failures": 1,
+                "last_join": null
+            }
+        }));
+        let zh_diag = p2p.diagnostic_line();
+        with_test_locale(Locale::EnUs, || {
+            assert_eq!(p2p.diagnostic_line(), zh_diag);
+            assert_eq!(p2p.state_label(), "Ready");
+            assert_eq!(p2p.channel_label(), "5 GHz (Ch 149)");
+            assert_eq!(p2p.join_stats_label(), "Attempts 2 / Failed 1");
+            assert_eq!(HistoryFilter::All.label(), "All");
+            assert_eq!(HistoryFilter::Favorites.label(), "Favorites");
+        });
     }
 }

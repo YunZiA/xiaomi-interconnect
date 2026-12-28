@@ -1,7 +1,7 @@
 //! 局域网副身份只有只读证书供应和当前网卡信息，不持有账号令牌或主引擎的业务注册表。
 
 use super::{AccountIdentity, BootstrapPaths, HostAdapter, Runtime, ShortDeviceId, DEVICE_TYPE};
-use crate::runtime::host_adapter::ApplicationHostAdapter;
+use crate::{host::device_profile::WifiDirectMode, runtime::host_adapter::ApplicationHostAdapter};
 use anyhow::{ensure, Context, Result};
 use interconnect_core::sdk::{
     host_adapter::{HostSnapshot, LocalCapabilities, LocalDeviceDescriptor, LocalInterfaceInfo, LocalNetworkIdentity, NetworkInterfaceInfo},
@@ -78,6 +78,7 @@ impl HostAdapter for ReceiverHost {
         peer.short_id != self.primary_id && peer.short_id != self.snapshot.local_device.local_ble_short_id
             && self.primary.snapshot().account == self.snapshot.account
     }
+    fn wifi_direct_mode(&self) -> WifiDirectMode { WifiDirectMode::LanOnly }
     fn allow_p2p_upgrade(&self, _: &str, _: bool) -> bool { false }
     fn authorize_p2p_join(&self, _: &str, _: &dyn Fn() -> bool) -> bool { false }
 }

@@ -2,23 +2,10 @@
 use super::protocol::RpcRequest;
 use crate::{
     application_api::{AppError, AppResult},
-    application_events::commands::{command_names, CommandName},
-    host::logging::{Operation, Reason, Stage, Timer, Trace},
+    host::logging::{Reason, Stage, Timer, Trace},
 };
 
-macro_rules! identify_command {
-    ($($group:ident => [$($name:ident),*]),*) => {
-        fn identity(&self) -> (Operation, CommandName) {
-            match self {
-                $($(Self::$name { .. } => (Operation::$group, CommandName::$name),)*)*
-            }
-        }
-    };
-}
-
 impl RpcRequest {
-    command_names!(identify_command);
-
     pub(super) fn trace(&self, session_id: u128) -> Trace {
         let (operation, command) = self.identity();
         Trace {
@@ -53,6 +40,7 @@ fn classify(error: &AppError) -> Reason {
         AppError::InvalidInput => Reason::InvalidInput,
         AppError::FileAlreadyExists => Reason::AlreadyExists,
         AppError::PreconditionFailed(_) => Reason::InvalidState,
+        AppError::CloudAuthorizationRequired(_) => Reason::Permission,
         AppError::RemoteFileConnectFailed(_) => Reason::Unavailable,
         AppError::Internal(_) => Reason::Internal,
     }

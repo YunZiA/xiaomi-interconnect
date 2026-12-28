@@ -1,8 +1,9 @@
 //! SQLite 本地存储
 
+use crate::host::lock_policy::CriticalMutex;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
-use std::{path::Path, sync::{Mutex, MutexGuard}};
+use std::{path::Path, sync::MutexGuard};
 
 mod search;
 pub(crate) use search::{SearchCandidates, SearchIndex, SearchProbe};
@@ -27,13 +28,13 @@ pub struct ClipboardRecord {
 
 
 pub struct Database {
-    conn: Mutex<Connection>,
+    conn: CriticalMutex<Connection>,
 }
 
 impl Database {
     /// 不从中断的 SQLite 事务中恢复执行；调用者必须重新打开数据库连接。
     fn connection(&self) -> anyhow::Result<MutexGuard<'_, Connection>> {
-        crate::host::lock_policy::lock_required(&self.conn, "SQLite 数据库连接")
+        self.conn.lock()
     }
 
     pub fn open(path: &Path) -> anyhow::Result<Self> {
@@ -56,7 +57,7 @@ impl Database {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         }
         let db = Self {
-            conn: Mutex::new(conn),
+            conn: CriticalMutex::new(conn, "SQLite 数据库连接"),
         };
         db.init()?;
         Ok(db)
@@ -293,7 +294,9 @@ mod poison_tests {
 
     #[test]
     fn pages_keep_favorites_and_order_equal_timestamps_by_id() {
-        let db = Database { conn: Mutex::new(Connection::open_in_memory().unwrap()) };
+        let db = Database {
+            conn: CriticalMutex::new(Connection::open_in_memory().unwrap(), "SQLite 数据库连接"),
+        };
         db.init().unwrap();
         for (created_at_ms, is_favorite) in [(10, false), (11, true), (20, false), (20, false)] {
             db.add_record(&ClipboardRecord {
@@ -315,7 +318,9 @@ mod poison_tests {
 
     #[test]
     fn poisoned_database_connection_rejects_read_and_write() {
-        let db = Database { conn: Mutex::new(Connection::open_in_memory().unwrap()) };
+        let db = Database {
+            conn: CriticalMutex::new(Connection::open_in_memory().unwrap(), "SQLite 数据库连接"),
+        };
         db.init().unwrap();
         db.set_kv("fixture-key", "old").unwrap();
         assert!(catch_unwind(AssertUnwindSafe(|| {

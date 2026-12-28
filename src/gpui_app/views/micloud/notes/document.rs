@@ -6,6 +6,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::{CloudNoteView, CloudNotesView, PageLayout, ThemePalette};
 use crate::gpui_app::components::{scroll_view, FONT_BODY_SM, FONT_TITLE};
 use crate::gpui_app::views::micloud::{format_timestamp_ms, icon_svg};
+use crate::i18n::{current_locale, tr, Locale};
 
 fn character_count(text: &str) -> usize {
     text.graphemes(true)
@@ -22,7 +23,7 @@ impl CloudNotesView {
         palette: ThemePalette,
         cx: &Context<Self>,
     ) -> Div {
-        if self.selected_note_id.is_none() {
+        if !self.editor_available(cx) || self.selected_note_id.is_none() {
             return self.empty_document(palette, cx);
         }
 
@@ -30,13 +31,15 @@ impl CloudNotesView {
         let inset = px(((body_width - 340.0) * 0.11).clamp(8.0, 42.0));
         let count = character_count(&self.note_body_input.read(cx).text());
         let status = if self.note_trash_mode {
-            Some("只读")
+            Some(tr("只读", "Read-only"))
         } else if self.note_saving {
-            Some("保存中…")
+            Some(tr("保存中…", "Saving…"))
+        } else if self.recovered_copy {
+            Some(tr("草稿已恢复，保存为新笔记", "Draft restored. Save as a new note."))
         } else if self.is_dirty(cx) {
-            Some("未保存")
+            Some(tr("未保存", "Unsaved"))
         } else if note.is_some() && self.note_editor_base.is_none() {
-            Some("只读预览")
+            Some(tr("只读预览", "Preview"))
         } else {
             None
         };
@@ -54,7 +57,10 @@ impl CloudNotesView {
                 row.child(format_timestamp_ms(n.modify_date))
                     .child(div().w(px(1.0)).h(px(12.0)).bg(palette.border))
             })
-            .child(format!("{count} 字"))
+            .child(match current_locale() {
+                Locale::ZhCn => format!("{count} 字"),
+                Locale::EnUs => format!("{count} chars"),
+            })
             .when_some(status, |row, label| {
                 row.child(div().text_color(palette.text_secondary).child(label))
             });
@@ -100,7 +106,8 @@ impl CloudNotesView {
     }
 
     fn empty_document(&self, palette: ThemePalette, cx: &Context<Self>) -> Div {
-        let can_create = !self.note_trash_mode && !self.cloud_syncing(cx);
+        let locked = !self.editor_available(cx);
+        let can_create = !locked && !self.note_trash_mode && !self.cloud_syncing(cx);
         div().justify_center().items_center().pb_10().child(
             div()
                 .id("note-empty")
@@ -124,10 +131,14 @@ impl CloudNotesView {
                         palette.text_muted
                     },
                 ))
-                .child(if can_create {
-                    "新建笔记"
+                .child(if locked && self.has_suspended_draft() {
+                    tr("笔记已锁定，草稿暂存在内存中", "Notes locked. Your draft is kept in memory.")
+                } else if locked {
+                    tr("笔记已锁定", "Notes locked")
+                } else if can_create {
+                    tr("新建笔记", "New Note")
                 } else {
-                    "未选择笔记"
+                    tr("未选择笔记", "No Note Selected")
                 }),
         )
     }

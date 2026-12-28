@@ -30,7 +30,7 @@ impl EngineInner {
         fallback_key: Option<[u8; 32]>,
     ) -> Result<()> {
         let (generation, sessions, stop) = {
-            let lifecycle = self.lifecycle.lock().unwrap();
+            let lifecycle = self.lock_lifecycle()?;
             ensure!(lifecycle.state == EngineState::Running, "引擎未运行");
             let run = lifecycle.run.as_ref().expect("运行中存在代次");
             (lifecycle.generation, run.sessions.clone(), run.stop.clone())
@@ -167,7 +167,7 @@ impl EngineInner {
         alive: Option<Arc<AtomicBool>>,
     ) -> Result<()> {
         let (generation, sessions, stop) = {
-            let lifecycle = self.lifecycle.lock().unwrap();
+            let lifecycle = self.lock_lifecycle()?;
             ensure!(lifecycle.state == EngineState::Running, "引擎未运行");
             let run = lifecycle.run.as_ref().expect("运行中存在代次");
             (lifecycle.generation, run.sessions.clone(), run.stop.clone())

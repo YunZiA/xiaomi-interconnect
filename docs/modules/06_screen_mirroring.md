@@ -202,6 +202,14 @@ sequenceDiagram
 后两种流程中电脑提交了消息 1。此次没有可用的资源端口声明，未执行目录查询。
 这组观察仅覆盖上述会话，无法据此判定手机上的远程内容服务开关状态。
 
+### 3.5 单网卡并发保护、禁扫描与物理直连共享
+
+完整规范见[《单网卡并发直连适配实施方案》](../single_nic_concurrent_direct_plan.md)。当前分支已完成以下单网卡投屏稳定性机制的工程落地与离线回归覆盖（多品牌真机 30 分钟连续播放与并发压测仍待阶段 10 验证）：
+
+- **投屏播放期全局禁后台无线扫描（`set_background_scan_suppressed`）**：只要任一设备进入 `CastSessionState::Streaming`，即通过 `WifiP2pDriver::set_background_scan_suppressed(true)` 全局抑制本进程主动发起的后台无线扫描（覆盖 Windows `WlanScan`、Linux `nmcli device wifi rescan` 与 macOS `CoreWLAN` 扫描），消除单无线网卡周期性离信道 50～150 ms 造成的投屏卡顿；全部投屏会话退出播放后自动恢复扫描许可。
+- **投屏优先带宽退让联动**：当用户启用「投屏优先」（`NetworkAdvancedSettings::prioritize_mirror`，默认开启）且存在活跃投屏流时，投屏状态与媒体丢包/重排指标会联动 `TransferRateCoordinator`，即时压低同机正在进行的小米互传（KCP / Express TCP）带宽配额并限制单次突发，保障音视频流低延迟；投屏结束后互传配额平滑恢复。
+- **同对端物理直连共享**：当同一已认证手机已通过虚拟 GO 或并发直连建立物理链路时，妙享投屏与小米互传共享该物理连接地址并由 `P2pPolicy` / `src/runtime/p2p_services.rs` 维护引用计数租约，各自保持独立的加密逻辑通道与会话代次；文件互传结束不会提前撕毁正在进行的投屏链路，直至全部关联业务退出后再统一回收。
+
 ## 4. 媒体解复用、硬件解码与反向触控
 
 ### 4.1 RTP + MPEG-2 TS 解复用 (`rtp_receiver.rs`)
@@ -213,7 +221,7 @@ sequenceDiagram
 
 ### 4.2 跨平台低延迟解码、`wgpu` 渲染与声音流转 (`media/decoder/` / `wgpu_window/` / `audio_sink.rs`)
 - **视频解码器选型**：
-  - **Linux**：运行期通过 `dlopen` 动态加载系统 `libavcodec.so` + `libavutil.so`，启用 `AV_CODEC_FLAG_LOW_DELAY`、`flags2 = +fast` 及零帧缓冲的条带级多线程并行（`thread_type = slice`、`threads = 4`），零子进程管道开销；突发追赶时中间非关键帧仅推进 DPB 参考帧而不重复分配/拷贝 YUV 平面。若未安装对应动态库则自动回退至带 `AUD + 1024B` 即时冲刷填充的 `ffmpeg` 管道。
+  - **Linux**：运行期通过 `dlopen` 动态加载系统 `libavcodec.so` + `libavutil.so`，按 FFmpeg 4–9 的 ABI 版本成对依次尝试 `libavcodec.so.63`–`.58` 与 `libavutil.so.61`–`.56`（其中 H.264 按 `AV_CODEC_ID_H264 (27)` 查找以兼容 `libopenh264`，HEVC 通过 `avcodec_find_decoder_by_name("hevc")` 查找以规避跨主版本的枚举值漂移），启用 `AV_CODEC_FLAG_LOW_DELAY`、`flags2 = +fast` 及零帧缓冲的条带级多线程并行（`thread_type = slice`、`threads = 4`），零子进程管道开销；突发追赶时中间非关键帧仅推进 DPB 参考帧而不重复分配/拷贝 YUV 平面。若未安装对应动态库则自动回退至带 `AUD + 1024B` 即时冲刷填充的 `ffmpeg` 管道。
   - **Windows**：原生调用 Media Foundation `IMFTransform` 硬件/低延迟解码器（设置 `CODECAPI_AVLowLatencyMode`）；不可用时回退至 `ffmpeg`。
 - **帧投递与渲染**：解码线程将每轮批次最新的 `DecodedYuvFrame`（Y/U/V 三平面）写入 `LatestFrameMailbox`，并通过 Linux `eventfd`（配合 `poll(2)` 同时监听 X11 连接文件描述符）或跨平台 `Condvar` 在微秒级唤醒渲染线程，消除固定休眠轮询抖动；`wgpu` 表面优先选用 `PresentMode::Immediate`（次选 `Mailbox`，`desired_maximum_frame_latency = 1`），上传至三张 `R8Unorm` 纹理后由 WGSL 片段着色器按 BT.709 矩阵合成为 RGB 画面，并绘制顶部状态栏与底部 Android 三大金刚键。画面圆角优先读取手机通过 `ProtoScreenConfigurationChanged.rounded_corner_radius`（`ScreenCornerRect`）上报的四角物理半径，按参考分辨率与窗口 `video_rect` 等比缩放（并随横竖屏旋转自动映射四角）后传入 `sd_rounded_box4` 裁剪；若对端未上报有效圆角则回退至按短边 `8.2%` 估算值。
 - **音频流转解码与电脑/手机发声切换 (`audio_sink.rs` + `EVENT_PAD_SOUND_ON = 32`)**：

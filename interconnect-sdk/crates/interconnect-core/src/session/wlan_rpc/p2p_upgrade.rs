@@ -218,9 +218,10 @@ fn covers_peer(iface: &LocalInterface, local: Ipv4Addr, peer: Ipv4Addr) -> bool 
         && (u32::from(local) & mask) == (u32::from(peer) & mask)
 }
 
-/// 当服务声明允许 P2P 升级且策略放行时，决定走本地 Autonomous GO 服务端或客户端入组模式。
+/// 当服务声明允许 P2P 升级且策略放行时，经由单源策略引擎 `strategy.rs` 决定本地建组或客户端入组。
 pub(super) fn decide_inbound_p2p_upgrade(
     profile: &WlanChannelProfile,
+    wire_service: &str,
     p2p: Option<&P2pPolicy>,
     host: Option<&dyn HostAdapter>,
     request: &LogiConnRequestFrame,
@@ -228,6 +229,8 @@ pub(super) fn decide_inbound_p2p_upgrade(
     local_info: &TrustedDeviceInfoFrame,
     auth: &mut AuthenticatedWlan,
 ) -> InboundP2pDecision {
+    use crate::transport::p2p::InboundProtocolVerdict;
+
     if !profile.allow_p2p_upgrade {
         return InboundP2pDecision::None;
     }
@@ -241,23 +244,39 @@ pub(super) fn decide_inbound_p2p_upgrade(
     }
     let interfaces = host.map(HostAdapter::local_interfaces).unwrap_or_default();
     let peer_on_lan = session_peer_on_local_lan(auth.transport(), &interfaces);
-    if !p2p.service_upgrade_allowed(&request.service_name, peer_on_lan)
-        || !p2p.p2p_upgrade_allowed_for_service(true, peer_on_lan)
-    {
+    if !p2p.p2p_upgrade_allowed_for_service(true, peer_on_lan) {
         return InboundP2pDecision::None;
     }
-    if p2p.autonomous_go_supported() && server_query.is_some_and(|q| q.can_be_client) {
-        return InboundP2pDecision::PrepareLocalGo {
-            peer_on_lan,
-            server_query: server_query.cloned(),
-        };
-    }
-    if p2p.driver().capabilities().join_legacy_ap {
-        return InboundP2pDecision::ClientReply(
+    match p2p.decide_inbound_strategy_for_service(
+        u32::try_from(local_info.device_type).unwrap_or(0),
+        wire_service,
+        &request.service_name,
+        peer_on_lan,
+    ) {
+        InboundProtocolVerdict::PrepareLocalGo => {
+            if server_query.is_some_and(|q| q.can_be_client) {
+                InboundP2pDecision::PrepareLocalGo {
+                    peer_on_lan,
+                    server_query: server_query.cloned(),
+                }
+            } else if p2p.allow_client_join_for_service(&request.service_name, peer_on_lan) {
+                InboundP2pDecision::ClientReply(
+                    p2p.build_p2p_upgrade_reply_for_query(server_query, &local_info.ip),
+                )
+            } else {
+                InboundP2pDecision::None
+            }
+        }
+        InboundProtocolVerdict::JoinConcurrentGc
+        | InboundProtocolVerdict::AllowLegacyClientReply => InboundP2pDecision::ClientReply(
             p2p.build_p2p_upgrade_reply_for_query(server_query, &local_info.ip),
-        );
+        ),
+        InboundProtocolVerdict::AcceptWlan
+        | InboundProtocolVerdict::FallbackWlan52020
+        | InboundProtocolVerdict::FallbackWlan52020WithReverseTakeover
+        | InboundProtocolVerdict::RejectGuideLanReceiver
+        | InboundProtocolVerdict::RejectPromptSameLan => InboundP2pDecision::None,
     }
-    InboundP2pDecision::None
 }
 
 /// 在独立后台线程上准备本地 Autonomous GO 组与 KCP 监听端口，避免阻塞 `WlanRpcSession::poll`。
@@ -276,12 +295,12 @@ pub(super) fn spawn_local_p2p_go_prep(
     JoinHandle<()>,
 )> {
     let (tx, rx) = mpsc::channel();
-    let preferred_frequency_mhz = server_query
+    let prep_stop = p2p.register_active_p2p_session(&prep_stop);
+    let peer_freq = server_query
         .as_ref()
         .and_then(|q| q.client_config.as_ref())
         .map(|c| c.frequency)
-        .filter(|&f| f >= 2400)
-        .unwrap_or(0);
+        .filter(|&f| f >= 2400);
     let holder = std::thread::Builder::new()
         .name("xiaomi-p2p-go-prep".into())
         .spawn(move || {
@@ -290,12 +309,20 @@ pub(super) fn spawn_local_p2p_go_prep(
                 PreparedLocalP2pGo,
                 mpsc::Receiver<()>,
             )> {
+                let mut plan = p2p
+                    .plan_go_channel(peer_freq)
+                    .map_err(|reason| anyhow::anyhow!("本地 Autonomous GO 信道规划被拒绝: {reason:?}"))?;
                 let config = P2pHostConfig {
-                    preferred_frequency_mhz,
+                    preferred_frequency_mhz: plan.preferred_frequency_mhz.unwrap_or(0),
+                    readiness_timeout: p2p.effective_readiness_timeout(),
                     ..Default::default()
                 };
                 let hosted =
                     p2p.host_for_service(&service_name, peer_on_lan, &config, &prep_stop)?;
+                // 仅写入系统实测的 GO 工作频率，未观测到时传 None，绝不伪填期望频率。
+                let observed_freq =
+                    (hosted.channel_or_freq >= 2400).then_some(hosted.channel_or_freq);
+                p2p.finalize_go_channel(&mut plan, observed_freq);
                 anyhow::ensure!(
                     !hosted.local_addr.is_unspecified()
                         && !hosted.local_addr.is_link_local()

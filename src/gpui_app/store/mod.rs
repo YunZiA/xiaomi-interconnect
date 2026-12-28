@@ -71,11 +71,32 @@ impl ViewServices {
     pub(crate) fn cloud_syncing(&self, cx: &App) -> bool {
         self.cloud.read(cx).syncing()
     }
-    pub(crate) fn cloud_error(&self, cx: &App) -> Option<String> {
+    pub(crate) fn cloud_error(&self, cx: &App) -> Option<cloud_store::CloudSyncNotice> {
         self.cloud.read(cx).error()
     }
     pub(crate) fn cloud_session(&self, cx: &App) -> CloudSession {
         self.cloud.read(cx).session(cx)
+    }
+
+    /// 迟到结果不能覆盖新授权。只有明确的授权错误才撤下内容，编辑限制由原操作展示。
+    pub(crate) fn accept_cloud_result<T: 'static, R>(
+        &self,
+        session: &CloudSession,
+        result: &crate::application_api::AppResult<R>,
+        cx: &mut Context<T>,
+    ) -> bool {
+        use crate::application_api::{AppError, CloudContentScope};
+        if !session.is_current()
+            || session.content_scope == CloudContentScope::Locked
+            || session.content_scope != self.cloud_snapshot(cx).content_scope()
+        {
+            return false;
+        }
+        if matches!(result, Err(AppError::CloudAuthorizationRequired(_))) {
+            self.cloud.update(cx, |store, cx| store.lock_content(cx));
+            return false;
+        }
+        true
     }
     pub(crate) fn begin_snapshot_command<T: 'static>(
         &self,
@@ -143,7 +164,13 @@ impl ViewServices {
                 self.refresh_now(Domain::Device, cx);
                 self.show_toast(error.to_string(), cx);
             }
-            _ => self.show_toast(format!("{action}失败：{error}"), cx),
+            _ => self.show_toast(
+                match crate::i18n::current_locale() {
+                    crate::i18n::Locale::ZhCn => format!("{action}失败：{error}"),
+                    crate::i18n::Locale::EnUs => format!("{action} failed: {error}"),
+                },
+                cx,
+            ),
         }
     }
     pub(crate) fn set_busy_message<T: 'static>(

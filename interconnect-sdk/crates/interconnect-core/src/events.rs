@@ -9,7 +9,8 @@ pub use crate::domain::metadata::PeerMetadata;
 #[cfg(test)]
 use crate::wire::sync_frame::TrustedDeviceInfoFrame;
 use crate::{service_contract::context::{CloseReason, MediumKind, ChannelLeaseId}, errors::SdkErrorCode};
-use std::sync::{mpsc, Mutex};
+use crate::util::lock_policy::{CacheMutex, LatchMutex};
+use std::sync::mpsc;
 
 /// 引擎对外广播的运行期事件。
 ///
@@ -82,26 +83,35 @@ struct MetadataState {
     peers: Vec<PeerMetadataSnapshot>,
 }
 
-#[derive(Default)]
 pub(super) struct EventBus {
-    subscribers: Mutex<Vec<mpsc::SyncSender<EngineEvent>>>,
-    ready: Mutex<Vec<ReadyEntry>>,
-    metadata: Mutex<MetadataState>,
+    subscribers: LatchMutex<Vec<mpsc::SyncSender<EngineEvent>>>,
+    ready: CacheMutex<Vec<ReadyEntry>>,
+    metadata: CacheMutex<MetadataState>,
+}
+
+impl Default for EventBus {
+    fn default() -> Self {
+        Self {
+            subscribers: LatchMutex::new(Vec::new()),
+            ready: CacheMutex::new(Vec::new(), "引擎就绪通道缓存"),
+            metadata: CacheMutex::new(MetadataState::default(), "引擎对端元数据快照缓存"),
+        }
+    }
 }
 
 impl EventBus {
     pub(super) fn subscribe(&self, capacity: usize) -> mpsc::Receiver<EngineEvent> {
         let (sender, receiver) = mpsc::sync_channel(capacity.max(1));
-        self.subscribers.lock().unwrap().push(sender);
+        self.subscribers.with(|subscribers| subscribers.push(sender));
         receiver
     }
 
     pub(super) fn publish(&self, event: EngineEvent) {
         if let EngineEvent::EngineStateChanged { state: EngineState::Stopped, generation } = &event {
-            self.ready.lock().unwrap().retain(|entry| entry.generation != *generation);
+            self.ready.lock().retain(|entry| entry.generation != *generation);
         }
         if let EngineEvent::EngineStateChanged { state, generation } = &event {
-            let mut metadata = self.metadata.lock().unwrap();
+            let mut metadata = self.metadata.lock();
             if *state == EngineState::Running {
                 if metadata.generation != Some(*generation) {
                     metadata.peers.clear();
@@ -111,6 +121,7 @@ impl EventBus {
                 metadata.generation = None;
                 metadata.peers.clear();
             }
+            drop(metadata);
             self.broadcast(event);
             return;
         }
@@ -118,14 +129,16 @@ impl EventBus {
     }
 
     fn broadcast(&self, event: EngineEvent) {
-        self.subscribers.lock().unwrap().retain(|subscriber| {
-            !matches!(subscriber.try_send(event.clone()), Err(mpsc::TrySendError::Disconnected(_)))
+        self.subscribers.with(|subscribers| {
+            subscribers.retain(|subscriber| {
+                !matches!(subscriber.try_send(event.clone()), Err(mpsc::TrySendError::Disconnected(_)))
+            });
         });
     }
 
     /// 状态先更新再非阻塞投递；过期工作者不能把前一账号或运行代次的元数据带入新快照。
     pub(super) fn peer_metadata_updated(&self, generation: u64, peer: PeerIdentity, medium: MediumKind, metadata: PeerMetadata) {
-        let mut state = self.metadata.lock().unwrap();
+        let mut state = self.metadata.lock();
         if state.generation != Some(generation) { return; }
         let snapshot = PeerMetadataSnapshot { peer: peer.clone(), medium, metadata: metadata.clone() };
         if let Some(entry) = state.peers.iter_mut().find(|entry| entry.peer.cert_did == peer.cert_did && entry.medium == medium) {
@@ -137,13 +150,13 @@ impl EventBus {
     }
 
     pub(super) fn peer_metadata(&self, generation: u64) -> Vec<PeerMetadataSnapshot> {
-        let state = self.metadata.lock().unwrap();
+        let state = self.metadata.lock();
         if state.generation == Some(generation) { state.peers.clone() } else { Vec::new() }
     }
 
     /// 同一设备同一介质可同时存在双向物理会话，只在第一条就绪时发布 Ready。
     pub(super) fn message_center_ready(&self, generation: u64, peer: PeerIdentity, medium: MediumKind) {
-        let mut ready = self.ready.lock().unwrap();
+        let mut ready = self.ready.lock();
         if let Some(entry) = ready.iter_mut().find(|entry| entry.generation == generation
             && entry.peer.medium == medium && entry.peer.peer.cert_did == peer.cert_did) {
             entry.references += 1;
@@ -154,7 +167,7 @@ impl EventBus {
     }
 
     pub(super) fn message_center_closed(&self, generation: u64, peer: &PeerIdentity, medium: MediumKind) {
-        let mut ready = self.ready.lock().unwrap();
+        let mut ready = self.ready.lock();
         let Some(index) = ready.iter().position(|entry| entry.generation == generation
             && entry.peer.medium == medium && entry.peer.peer.cert_did == peer.cert_did) else { return; };
         let entry = &mut ready[index];
@@ -166,7 +179,7 @@ impl EventBus {
     }
 
     pub(super) fn message_center_peers(&self, generation: u64) -> Vec<MessageCenterPeer> {
-        self.ready.lock().unwrap().iter().filter(|entry| entry.generation == generation)
+        self.ready.lock().iter().filter(|entry| entry.generation == generation)
             .map(|entry| entry.peer.clone()).collect()
     }
 }

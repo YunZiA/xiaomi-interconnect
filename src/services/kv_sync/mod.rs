@@ -10,10 +10,11 @@
 
 pub mod proto;
 
+use crate::host::lock_policy::{CriticalMutex, LatchMutex};
 use anyhow::{bail, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tracing::{debug, warn};
 
 use crate::services::{service_mask, InterconnectService};
@@ -166,12 +167,12 @@ impl KvStore {
 
 /// `DistDatabaseService`：增量 KV 同步服务端点。
 pub struct KvSyncService {
-    local_device_id: std::sync::RwLock<String>,
-    store: Arc<Mutex<KvStore>>,
-    listener: Mutex<Option<Arc<dyn KvChangeListener>>>,
-    session_ids: Mutex<HashSet<i64>>,
+    local_device_id: LatchMutex<String>,
+    store: Arc<CriticalMutex<KvStore>>,
+    listener: LatchMutex<Option<Arc<dyn KvChangeListener>>>,
+    session_ids: LatchMutex<HashSet<i64>>,
     session_seed: AtomicI64,
-    outbound: Mutex<HashMap<String, VecDeque<Packet>>>,
+    outbound: LatchMutex<HashMap<String, VecDeque<Packet>>>,
     /// 本地写入的单调版本计数器（对应 `MetaData.maxVersion`）。
     local_version: AtomicI64,
 }
@@ -179,36 +180,38 @@ pub struct KvSyncService {
 impl KvSyncService {
     pub fn new(local_device_id: impl Into<String>) -> Self {
         Self {
-            local_device_id: std::sync::RwLock::new(local_device_id.into()),
-            store: Arc::new(Mutex::new(KvStore::new())),
-            listener: Mutex::new(None),
-            session_ids: Mutex::new(HashSet::new()),
+            local_device_id: LatchMutex::new(local_device_id.into()),
+            store: Arc::new(CriticalMutex::new(KvStore::new(), "键值同步存储")),
+            listener: LatchMutex::new(None),
+            session_ids: LatchMutex::new(HashSet::new()),
             session_seed: AtomicI64::new(1),
-            outbound: Default::default(),
+            outbound: LatchMutex::default(),
             local_version: AtomicI64::new(0),
         }
     }
 
     /// 本地写入归属的设备 ID（对应 `DeviceInfo.deviceId`）。
     pub fn local_device_id(&self) -> String {
-        self.local_device_id.read().unwrap().clone()
+        self.local_device_id.with(|id| id.clone())
     }
 
     /// 旧代次结束后同时撤销条目、水位和未确认的请求，避免向新账号推送历史内容。
     pub(crate) fn replace_local_id(&self, id: &str) {
-        self.session_ids.lock().unwrap().clear();
-        self.outbound.lock().unwrap().clear();
-        *self.store.lock().unwrap() = KvStore::new();
-        *self.local_device_id.write().unwrap() = id.to_owned();
+        self.session_ids.with(|ids| ids.clear());
+        self.outbound.with(|outbound| outbound.clear());
+        self.store.teardown(|store| *store = KvStore::new());
+        self.local_device_id.with(|local| *local = id.to_owned());
     }
 
-    pub fn store(&self) -> Arc<Mutex<KvStore>> {
+    pub fn store(&self) -> Arc<CriticalMutex<KvStore>> {
         Arc::clone(&self.store)
     }
 
     fn enqueue(&self, peer: &str, packet: Packet) {
         let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
-        self.outbound.lock().unwrap().entry(peer).or_default().push_back(packet);
+        self.outbound.with(|outbound| {
+            outbound.entry(peer).or_default().push_back(packet);
+        });
     }
 
     /// 取出待发往指定对端的已编码出站报文。
@@ -218,17 +221,22 @@ impl KvSyncService {
 
     pub(crate) fn take_pending_for(&self, peer: &str) -> Vec<Packet> {
         let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
-        self.outbound.lock().unwrap().remove(&peer).map_or_else(Vec::new, |queue| queue.into_iter().collect())
+        self.outbound.with(|outbound| {
+            outbound
+                .remove(&peer)
+                .map_or_else(Vec::new, |queue| queue.into_iter().collect())
+        })
     }
 
     pub(crate) fn requeue_pending_for(&self, peer: &str, packets: Vec<Packet>) {
         if packets.is_empty() { return; }
         let peer = crate::continuity::netbus::peer::canonical_peer_key(peer);
-        let mut outbound = self.outbound.lock().unwrap();
-        let queue = outbound.entry(peer).or_default();
-        for packet in packets.into_iter().rev() {
-            queue.push_front(packet);
-        }
+        self.outbound.with(|outbound| {
+            let queue = outbound.entry(peer).or_default();
+            for packet in packets.into_iter().rev() {
+                queue.push_front(packet);
+            }
+        });
     }
 
     fn next_session_id(&self) -> i64 {
@@ -238,10 +246,11 @@ impl KvSyncService {
     /// 本地写入并向对端推送（对应 `PutAction` 的 `PUSH` 同步模式）。
     pub fn put_and_push(&self, service_id: &str, remote_device: &str, key: &str, value: Vec<u8>) {
         let version = self.local_version.fetch_add(1, Ordering::Relaxed) + 1;
-        self.store
-            .lock()
-            .unwrap()
-            .put(service_id, &self.local_device_id(), key, value.clone(), version);
+        let Ok(mut store) = self.store.lock() else {
+            return;
+        };
+        store.put(service_id, &self.local_device_id(), key, value.clone(), version);
+        drop(store);
         if remote_device.trim().is_empty() { return; }
         self.push_entries(service_id, remote_device, vec![KvData {
             key: key.to_string(),
@@ -256,7 +265,9 @@ impl KvSyncService {
         let session_id = self.next_session_id();
         let local = self.local_device_id();
         let (remote_max, seq, reset) = {
-            let store = self.store.lock().unwrap();
+            let Ok(store) = self.store.lock() else {
+                return;
+            };
             (
                 store.max_version(service_id, remote_device),
                 store.seq_num(remote_device),
@@ -279,7 +290,9 @@ impl KvSyncService {
             remote_max_version: remote_max,
         };
         let packet = Packet::build(action_type::PUSH_REQUEST, session_id, 0, 0, vec![sync]);
-        self.session_ids.lock().unwrap().insert(session_id);
+        self.session_ids.with(|ids| {
+            ids.insert(session_id);
+        });
         self.enqueue(remote_device, packet);
     }
 
@@ -287,7 +300,9 @@ impl KvSyncService {
     pub fn request_pull(&self, service_id: &str, remote_device: &str) -> i64 {
         let session_id = self.next_session_id();
         let (max_version, seq, reset) = {
-            let store = self.store.lock().unwrap();
+            let Ok(store) = self.store.lock() else {
+                return session_id;
+            };
             (
                 store.max_version(service_id, remote_device),
                 store.seq_num(remote_device),
@@ -306,7 +321,9 @@ impl KvSyncService {
             remote_max_version: 0,
         };
         let packet = Packet::build(action_type::PULL_REQUEST, session_id, 0, 0, vec![sync]);
-        self.session_ids.lock().unwrap().insert(session_id);
+        self.session_ids.with(|ids| {
+            ids.insert(session_id);
+        });
         self.enqueue(remote_device, packet);
         session_id
     }
@@ -315,7 +332,9 @@ impl KvSyncService {
         let local = self.local_device_id();
         // 构造 PULL_RESPONSE，返回比对端 max_version 更新的条目。
         let mut response_rows = Vec::new();
-        let mut store = self.store.lock().unwrap();
+        let Ok(mut store) = self.store.lock() else {
+            return;
+        };
         for req in list {
             let local_max = store.max_version(&req.service_id, &local);
             let data = if req.max_version > local_max {
@@ -353,7 +372,9 @@ impl KvSyncService {
 
     /// 应用单条远端 `SyncData`，返回实际合并变更的条目列表。
     fn merge_sync_row(&self, peer_id: &str, row: &SyncData) -> Vec<KvData> {
-        let mut store = self.store.lock().unwrap();
+        let Ok(mut store) = self.store.lock() else {
+            return Vec::new();
+        };
         let mut merged = Vec::new();
         // reset_count 发生分歧时清空本地对应 (service, peer) 桶。
         if row.reset_count != 0 && row.reset_count != store.reset_count(&row.service_id, peer_id) {
@@ -376,11 +397,11 @@ impl KvSyncService {
     fn handle_push_request(&self, peer_id: &str, _session_id: i64, list: &[SyncData]) {
         let Some(row) = list.first() else { return };
         // 水位线校验：对端视角中的我方 max_version 必须与本端一致。
-        let our_max = self
-            .store
-            .lock()
-            .unwrap()
-            .max_version(&row.service_id, peer_id);
+        let Ok(store) = self.store.lock() else {
+            return;
+        };
+        let our_max = store.max_version(&row.service_id, peer_id);
+        drop(store);
         if row.remote_max_version != our_max {
             debug!(
                 peer_id,
@@ -395,7 +416,7 @@ impl KvSyncService {
         for row in list {
             let merged = self.merge_sync_row(peer_id, row);
             if !merged.is_empty() {
-                if let Some(l) = self.listener.lock().unwrap().as_ref() {
+                if let Some(l) = self.listener.with(|slot| slot.clone()) {
                     l.on_change(&row.service_id, peer_id, &merged);
                 }
             }
@@ -403,11 +424,13 @@ impl KvSyncService {
     }
 
     fn handle_pull_response(&self, peer_id: &str, session_id: i64, list: &[SyncData]) {
-        self.session_ids.lock().unwrap().remove(&session_id);
+        self.session_ids.with(|ids| {
+            ids.remove(&session_id);
+        });
         for row in list {
             let merged = self.merge_sync_row(peer_id, row);
             if !merged.is_empty() {
-                if let Some(l) = self.listener.lock().unwrap().as_ref() {
+                if let Some(l) = self.listener.with(|slot| slot.clone()) {
                     l.on_change(&row.service_id, peer_id, &merged);
                 }
             }
@@ -416,14 +439,16 @@ impl KvSyncService {
 
     fn handle_push_response(&self, session_id: i64) {
         // 我方发送请求的 ACK 确认：直接移除对应挂起会话。
-        self.session_ids.lock().unwrap().remove(&session_id);
+        self.session_ids.with(|ids| {
+            ids.remove(&session_id);
+        });
     }
 
     fn handle_pull_by_keys_request(&self, peer_id: &str, session_id: i64, list: &[SyncData]) {
         let local = self.local_device_id();
         // 对应 `SyncDataController`：按请求键过滤本地条目，并以 `PULL_RESPONSE (2)` 返回。
         let mut response_rows = Vec::new();
-        let Ok(store) = crate::host::lock_policy::lock_required(&self.store, "键值同步存储") else {
+        let Ok(store) = self.store.lock() else {
             return;
         };
         for req in list {
@@ -480,7 +505,9 @@ impl KvSyncService {
                 self.handle_pull_by_keys_request(peer_id, packet.session_id, &packet.sync_data)
             }
             action_type::PULL_BY_KEYS_RESPONSE => {
-                self.session_ids.lock().unwrap().remove(&packet.session_id);
+                self.session_ids.with(|ids| {
+                    ids.remove(&packet.session_id);
+                });
             }
             other => {
                 warn!(other, "unknown kv sync action type");

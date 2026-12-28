@@ -2,11 +2,11 @@
 
 use super::{
     record_meta, record_row, record_text, record_title, ui_file_icon_box, ui_icon_button,
-    FONT_BODY_COMPACT, FONT_CAPTION, RADIUS_MD, RECORD_HEIGHT_PX,
+    IconButtonExt, FONT_BODY_COMPACT, FONT_CAPTION, RADIUS_MD, RECORD_HEIGHT_PX,
 };
 use crate::application_api::ClipboardItemView;
 use crate::gpui_app::{assets::resolve_clipboard_item_icon, theme::ThemePalette};
-use gpui::{div, img, prelude::*, px, Context, IntoElement, MouseButton, Role};
+use gpui::{div, img, prelude::*, px, Context, IntoElement, MouseButton};
 
 /// 设备详情已经限定了来源，仅在跨设备列表中显示来源名称。
 pub(crate) enum ClipboardRowScope {
@@ -48,7 +48,7 @@ pub(crate) fn render_clipboard_row<T: 'static>(
     let meta_text = if single_device || item.source_short.trim().is_empty() {
         item.relative_time()
     } else {
-        format!("{} · {}", item.source_short, item.relative_time())
+        format!("{} · {}", item.localized_source_short(), item.relative_time())
     };
     let row_id = ("res-clip-row", id as usize);
     let preview = item.single_line_preview;
@@ -108,9 +108,13 @@ pub(crate) fn render_clipboard_row<T: 'static>(
             ),
     };
     let (star_icon, star_color, star_label) = if item.is_favorite {
-        ("icons/star_filled.svg", palette.favorite_star, "取消收藏")
+        (
+            "icons/star_filled.svg",
+            palette.favorite_star,
+            crate::i18n::tr("取消收藏", "Remove Favorite"),
+        )
     } else {
-        ("icons/star.svg", meta_color, "收藏")
+        ("icons/star.svg", meta_color, crate::i18n::tr("收藏", "Favorite"))
     };
     row.debug_selector(|| format!("clipboard-row-{id}"))
         .h(scope.row_height())
@@ -128,8 +132,7 @@ pub(crate) fn render_clipboard_row<T: 'static>(
                 .child(
                     ui_icon_button(("fav-star", id as usize), star_icon, star_color, palette)
                         .debug_selector(|| format!("clipboard-favorite-{id}"))
-                        .role(Role::Button)
-                        .aria_label(star_label)
+                        .with_hint(star_label, palette)
                         .when(single_device, |button| button.size(px(24.0)))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -145,8 +148,7 @@ pub(crate) fn render_clipboard_row<T: 'static>(
                         palette,
                     )
                     .debug_selector(|| format!("clipboard-detail-{id}"))
-                    .role(Role::Button)
-                    .aria_label("查看详情")
+                    .with_hint(crate::i18n::tr("查看详情", "View Details"), palette)
                     .when(single_device, |button| button.size(px(24.0)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {

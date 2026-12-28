@@ -86,14 +86,20 @@ fn main() {
     embed_windows_resources();
     log_catalog::generate();
 
+    println!("cargo:rerun-if-env-changed=INTERCONNECT_BUILD_ID");
     println!("cargo:rerun-if-env-changed=CLIPBOARD_SYNC_BUILD_ID");
     println!("cargo:rerun-if-changed=.git/HEAD");
     // 新增或移除资源时也要触发 rust-embed 重新生成文件列表。
     println!("cargo:rerun-if-changed=assets/images");
 
-    let configured = std::env::var("CLIPBOARD_SYNC_BUILD_ID")
+    let configured = std::env::var("INTERCONNECT_BUILD_ID")
         .ok()
-        .filter(|value| !value.is_empty() && value.len() <= 128);
+        .filter(|value| !value.is_empty() && value.len() <= 128)
+        .or_else(|| {
+            std::env::var("CLIPBOARD_SYNC_BUILD_ID")
+                .ok()
+                .filter(|value| !value.is_empty() && value.len() <= 128)
+        });
     let revision = Command::new("git")
         .args(["rev-parse", "--short=12", "HEAD"])
         .current_dir(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default())
@@ -111,5 +117,5 @@ fn main() {
             revision,
         )
     });
-    println!("cargo:rustc-env=CLIPBOARD_SYNC_BUILD_ID={build_id}");
+    println!("cargo:rustc-env=INTERCONNECT_BUILD_ID={build_id}");
 }

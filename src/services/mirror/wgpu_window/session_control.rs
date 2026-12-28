@@ -5,6 +5,7 @@ use crate::services::mirror::protocol::{
     ProtoFinger, ScreenControl,
 };
 
+use crate::host::lock_policy::LatchMutex;
 use crate::services::mirror::{
     protocol::MirrorCastChannelService, session::CastSession, signaling::MiPlaySignalingService,
     window_ipc::{CornerRadiiSpec, WindowEvent},
@@ -12,7 +13,7 @@ use crate::services::mirror::{
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, Weak};
 
 type WindowKey = (String, Option<MirrorScreenKey>);
 
@@ -27,7 +28,7 @@ pub(crate) struct MirrorSessionContext {
     /// 生产后台开启后优先经独立 `--mirror-window` 子进程渲染与解码，避免后台初始化 GPU/硬解驱动。
     pub(crate) prefer_subprocess: bool,
     // 仅统计本次宿主装配实例中真正打开的原生投屏窗口。
-    active_window_ips: Arc<RwLock<HashMap<WindowKey, Arc<AtomicBool>>>>,
+    active_window_ips: Arc<LatchMutex<HashMap<WindowKey, Arc<AtomicBool>>>>,
     ticket: Option<crate::services::mirror::session::MediaTicket>,
 }
 
@@ -42,7 +43,7 @@ pub(crate) struct RemoteDisplayState {
 
 /// 投屏窗口子进程侧与宿主通信的轻量桥接状态。
 pub(crate) struct RemoteMirrorBridge {
-    state: RwLock<RemoteDisplayState>,
+    state: LatchMutex<RemoteDisplayState>,
     event_tx: std::sync::mpsc::Sender<WindowEvent>,
 }
 
@@ -52,7 +53,7 @@ impl RemoteMirrorBridge {
         event_tx: std::sync::mpsc::Sender<WindowEvent>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            state: RwLock::new(initial),
+            state: LatchMutex::new(initial),
             event_tx,
         })
     }
@@ -64,14 +65,12 @@ impl RemoteMirrorBridge {
         corner_radii_cfg: Option<CornerRadiiSpec>,
         is_subscreen: bool,
     ) {
-        let mut guard = self
-            .state
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.aspect = aspect;
-        guard.audio_enabled = audio_enabled;
-        guard.corner_radii_cfg = corner_radii_cfg;
-        guard.is_subscreen = is_subscreen;
+        self.state.with(|guard| {
+            guard.aspect = aspect;
+            guard.audio_enabled = audio_enabled;
+            guard.corner_radii_cfg = corner_radii_cfg;
+            guard.is_subscreen = is_subscreen;
+        });
     }
 
     pub(crate) fn send_event(&self, event: WindowEvent) {
@@ -181,38 +180,31 @@ impl MirrorSessionContext {
             && !stop.load(Ordering::Acquire)
             && self.ticket.as_ref().is_none_or(|t| t.is_current())
         {
-            self.active_window_ips
-                .write()
-                .unwrap_or_else(|error| error.into_inner())
-                .insert((trimmed.to_string(), self.screen().cloned()), stop);
+            self.active_window_ips.with(|windows| {
+                windows.insert((trimmed.to_string(), self.screen().cloned()), stop);
+            });
         }
     }
 
     pub(super) fn unregister_window(&self, source_ip: &str, stop: &Arc<AtomicBool>) -> bool {
-        let mut windows = self
-            .active_window_ips
-            .write()
-            .unwrap_or_else(|error| error.into_inner());
         let key = (source_ip.trim().to_string(), self.screen().cloned());
-        if !windows
-            .get(&key)
-            .is_some_and(|current| Arc::ptr_eq(current, stop))
-        {
-            return false;
-        }
-        windows.remove(&key);
-        true
+        self.active_window_ips.with(|windows| {
+            if !windows
+                .get(&key)
+                .is_some_and(|current| Arc::ptr_eq(current, stop))
+            {
+                return false;
+            }
+            windows.remove(&key);
+            true
+        })
     }
 
     /// 返回所属宿主实例的活跃窗口快照，按地址排序以保证快照顺序稳定。
     pub(crate) fn active_window_ips(&self) -> Vec<String> {
-        let mut ips: Vec<_> = self
-            .active_window_ips
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .keys()
-            .map(|(ip, _)| ip.clone())
-            .collect();
+        let mut ips: Vec<_> = self.active_window_ips.with(|windows| {
+            windows.keys().map(|(ip, _)| ip.clone()).collect()
+        });
         ips.sort_unstable();
         ips.dedup();
         ips
@@ -375,11 +367,7 @@ pub(super) fn query_protocol_video_aspect(
     let context = match backend {
         MirrorWindowBackend::InProcess(ctx) => ctx,
         MirrorWindowBackend::Remote(bridge) => {
-            return bridge
-                .state
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .aspect;
+            return bridge.state.with(|guard| guard.aspect);
         }
     };
     let host = context.handles()?;
@@ -425,13 +413,9 @@ pub(super) fn compute_screen_corner_radii(
             }
         }
         MirrorWindowBackend::Remote(bridge) => {
-            let (spec, is_subscreen) = {
-                let guard = bridge
-                    .state
-                    .read()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                (guard.corner_radii_cfg, guard.is_subscreen)
-            };
+            let (spec, is_subscreen) = bridge
+                .state
+                .with(|guard| (guard.corner_radii_cfg, guard.is_subscreen));
             if let Some(radii) = spec.and_then(|s| s.scaled_corner_radii(video_w, video_h)) {
                 return radii;
             }
@@ -449,11 +433,7 @@ pub(super) fn query_mirror_audio_enabled(backend: &MirrorWindowBackend, source_i
     let context = match backend {
         MirrorWindowBackend::InProcess(ctx) => ctx,
         MirrorWindowBackend::Remote(bridge) => {
-            return bridge
-                .state
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .audio_enabled;
+            return bridge.state.with(|guard| guard.audio_enabled);
         }
     };
     if let Some(ticket) = context.ticket.as_ref().filter(|t| t.screen().is_some()) {
@@ -530,7 +510,7 @@ pub fn resolve_mirror_device_title(context: &MirrorSessionContext, source_ip: &s
             return name;
         }
     }
-    "镜像投屏".to_string()
+    crate::i18n::tr("镜像投屏", "Screen Mirroring").to_string()
 }
 
 pub(super) fn close_session(backend: &MirrorWindowBackend, trimmed: &str, stop: &Arc<AtomicBool>) {
@@ -578,7 +558,7 @@ pub(crate) fn request_idr_keyframe_for(backend: &MirrorWindowBackend, source_ip:
 
 /// 窗口绑定的投屏控制适配器。原生窗口和交互层不直接持有协议会话或 PluginHost。
 pub(crate) struct MirrorWindowControl {
-    pending_move: std::sync::Mutex<Option<interconnect_core::sdk::DeliveryReceipt>>,
+    pending_move: LatchMutex<Option<interconnect_core::sdk::DeliveryReceipt>>,
     source_ip: String,
     backend: MirrorWindowBackend,
 }
@@ -636,15 +616,14 @@ impl MirrorWindowControl {
                 if key.signaling_lease.is_some() {
                     // 只合并本窗口连续且尚未被领取的拖动，按下和抬起保留顺序。
                     let moving = matches!(&message, MirrorCastMessage::Finger(f) if f.action == 2);
-                    let mut pending = self.pending_move.lock().unwrap();
-                    if let Some(previous) = pending.take() {
+                    if let Some(previous) = self.pending_move.with(|slot| slot.take()) {
                         if moving {
                             previous.cancel_queued();
                         }
                     }
                     let receipt = service.send_screen_input(key, message);
                     if moving {
-                        *pending = receipt;
+                        self.pending_move.with(|slot| *slot = receipt);
                     }
                     return;
                 }

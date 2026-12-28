@@ -1,13 +1,14 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock};
 
 use gpui::{AssetSource, ImageSource, RenderImage, SharedString};
 mod sized_image;
 use sized_image::{SizedImage, Transform};
 
 use crate::application_api::{ClipboardItemView, ContentKind, DeviceInfo, DeviceKind};
+use crate::host::lock_policy::CacheMutex;
 
 /// 所有运行时内置图片均在编译期嵌入，路径相对于 `assets/images`，与传给 `img(...)` 的 `AssetSource` 路径一致。
 #[derive(rust_embed::Embed)]
@@ -53,14 +54,11 @@ pub(super) fn decode_raster_render_image(bytes: &[u8]) -> Option<Arc<RenderImage
 /// 同步解码并缓存编译期已嵌入内存且像素尺寸受控的静态插图，避免首帧因异步加载出现空白。
 /// 同一路径始终复用同一个 `ImageId`，防止重复占用纹理图集槽位。
 pub(crate) fn embedded_render_image(path: &str, cx: &gpui::App) -> Option<Arc<RenderImage>> {
-    static EMBEDDED_RENDER_IMAGE_CACHE: Mutex<BTreeMap<String, Arc<RenderImage>>> =
-        Mutex::new(BTreeMap::new());
+    static EMBEDDED_RENDER_IMAGE_CACHE: LazyLock<CacheMutex<BTreeMap<String, Arc<RenderImage>>>> =
+        LazyLock::new(|| CacheMutex::new_default("内嵌静态渲染图"));
 
     {
-        let guard = crate::host::lock_policy::reset_cache(
-            &EMBEDDED_RENDER_IMAGE_CACHE,
-            "内嵌静态渲染图",
-        );
+        let guard = EMBEDDED_RENDER_IMAGE_CACHE.lock();
         if let Some(cached) = guard.get(path) {
             return Some(Arc::clone(cached));
         }
@@ -73,8 +71,7 @@ pub(crate) fn embedded_render_image(path: &str, cx: &gpui::App) -> Option<Arc<Re
         decode_raster_render_image(&bytes)?
     };
 
-    let mut guard =
-        crate::host::lock_policy::reset_cache(&EMBEDDED_RENDER_IMAGE_CACHE, "内嵌静态渲染图");
+    let mut guard = EMBEDDED_RENDER_IMAGE_CACHE.lock();
     let entry = guard
         .entry(path.to_owned())
         .or_insert_with(|| Arc::clone(&decoded));
@@ -106,7 +103,8 @@ pub(crate) fn has_file_type_icon(filename: &str) -> bool {
 
 /// 按文件名/路径扩展名解析内嵌文件类型图标；未知扩展名返回 `None`。
 pub(crate) fn resolve_file_name_icon_opt(file_name: &str) -> Option<SharedString> {
-    static EXT_ICON_CACHE: Mutex<BTreeMap<String, SharedString>> = Mutex::new(BTreeMap::new());
+    static EXT_ICON_CACHE: LazyLock<CacheMutex<BTreeMap<String, SharedString>>> =
+        LazyLock::new(|| CacheMutex::new_default("文件扩展名图标"));
 
     let ext = Path::new(file_name)
         .extension()
@@ -118,7 +116,7 @@ pub(crate) fn resolve_file_name_icon_opt(file_name: &str) -> Option<SharedString
     }
 
     {
-        let guard = crate::host::lock_policy::reset_cache(&EXT_ICON_CACHE, "文件扩展名图标");
+        let guard = EXT_ICON_CACHE.lock();
         if let Some(cached) = guard.get(&ext) {
             return Some(cached.clone());
         }
@@ -153,8 +151,7 @@ pub(crate) fn resolve_file_name_icon_opt(file_name: &str) -> Option<SharedString
     };
 
     if let Some(path) = resolved.as_ref() {
-        crate::host::lock_policy::reset_cache(&EXT_ICON_CACHE, "文件扩展名图标")
-            .insert(ext, path.clone());
+        EXT_ICON_CACHE.lock().insert(ext, path.clone());
     }
     resolved
 }

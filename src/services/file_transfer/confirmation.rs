@@ -1,10 +1,11 @@
 //! 传输确认端口。宿主显式注册处理器；没有处理器、断开和超时一律拒绝。
 
-use std::sync::{mpsc, Arc, Mutex, RwLock};
+use crate::host::lock_policy::{CriticalMutex, CriticalRwLock};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 #[derive(Clone)]
-pub(crate) struct ConfirmationReply(Arc<Mutex<ReplyState>>);
+pub(crate) struct ConfirmationReply(Arc<CriticalMutex<ReplyState>>);
 
 struct ReplyState {
     sender: Option<mpsc::Sender<bool>>,
@@ -16,9 +17,11 @@ impl ConfirmationReply {
     pub(crate) fn decide(&self, accepted: bool) -> bool {
         let mut state = match self.0.lock() {
             Ok(state) => state,
-            Err(mut poisoned) => {
+            Err(_) => {
                 // 只撤销应答端，不读取旧决策或修改毒化标记。
-                poisoned.get_mut().sender.take();
+                self.0.teardown(|s| {
+                    s.sender.take();
+                });
                 return false;
             }
         };
@@ -48,10 +51,18 @@ pub(crate) enum SameAccountReceivePolicy {
 
 type SameAccountPolicy = dyn Fn(&str) -> SameAccountReceivePolicy + Send + Sync;
 
-#[derive(Default)]
 pub(super) struct ConfirmationPort {
-    handler: RwLock<Option<Arc<Handler>>>,
-    same_account: RwLock<Option<Arc<SameAccountPolicy>>>,
+    handler: CriticalRwLock<Option<Arc<Handler>>>,
+    same_account: CriticalRwLock<Option<Arc<SameAccountPolicy>>>,
+}
+
+impl Default for ConfirmationPort {
+    fn default() -> Self {
+        Self {
+            handler: CriticalRwLock::new(None, "互传确认处理器"),
+            same_account: CriticalRwLock::new(None, "同账号互传授权策略"),
+        }
+    }
 }
 
 fn prompt(
@@ -87,30 +98,37 @@ fn confirm(
     if !pump() {
         return false;
     }
-    let (tx, rx) = mpsc::channel();
-    let deadline = Instant::now() + timeout;
-    handler(prompt(
-        file_name,
-        file_size,
-        sender_name,
-        Some(ConfirmationReply(Arc::new(Mutex::new(ReplyState {
-            sender: Some(tx),
-            deadline,
-        })))),
-    ));
-    loop {
-        if !pump() {
-            return false;
+    // TCP 收件和确认窗的 IPC 握手共用 Tokio 运行时。等待人工答复时交还工作线程，
+    // 否则确认窗可能连不上后台，直到握手超时才解除等待。
+    crate::host::async_rt::run_blocking(|| {
+        let (tx, rx) = mpsc::channel();
+        let deadline = Instant::now() + timeout;
+        handler(prompt(
+            file_name,
+            file_size,
+            sender_name,
+            Some(ConfirmationReply(Arc::new(CriticalMutex::new(
+                ReplyState {
+                    sender: Some(tx),
+                    deadline,
+                },
+                "互传确认应答槽",
+            )))),
+        ));
+        loop {
+            if !pump() {
+                return false;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            match rx.recv_timeout(remaining.min(Duration::from_millis(30))) {
+                Ok(accepted) => return accepted && pump() && Instant::now() < deadline,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            }
         }
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return false;
-        };
-        match rx.recv_timeout(remaining.min(Duration::from_millis(30))) {
-            Ok(accepted) => return accepted && pump() && Instant::now() < deadline,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
-            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-        }
-    }
+    })
 }
 
 impl super::FileTransferEngine {
@@ -128,14 +146,14 @@ impl super::FileTransferEngine {
     }
 
     pub(crate) fn install_confirmation_handler(&self, handler: Arc<Handler>) {
-        match crate::host::lock_policy::write_required(&self.confirmation.handler, "互传确认处理器") {
+        match self.confirmation.handler.write() {
             Ok(mut slot) => *slot = Some(handler),
             Err(error) => tracing::warn!(%error, "拒绝替换确认处理器"),
         }
     }
 
     pub(crate) fn install_same_account_receive_policy(&self, policy: Arc<SameAccountPolicy>) {
-        match crate::host::lock_policy::write_required(&self.confirmation.same_account, "同账号互传授权策略") {
+        match self.confirmation.same_account.write() {
             Ok(mut slot) => *slot = Some(policy),
             Err(error) => tracing::warn!(%error, "拒绝替换互传授权策略"),
         }
@@ -156,11 +174,11 @@ impl super::FileTransferEngine {
         if !alive() {
             return false;
         }
-        let Ok(handler) = crate::host::lock_policy::read_required(&self.confirmation.handler, "互传确认处理器").map(|slot| slot.clone()) else { return false; };
+        let Ok(handler) = self.confirmation.handler.read().map(|slot| slot.clone()) else { return false; };
         let Some(handler) = handler else {
             return false;
         };
-        let Ok(policy) = crate::host::lock_policy::read_required(&self.confirmation.same_account, "同账号互传授权策略").map(|slot| slot.clone()) else { return false; };
+        let Ok(policy) = self.confirmation.same_account.read().map(|slot| slot.clone()) else { return false; };
         let decision = || match (authenticated_account, policy.as_ref()) {
             (Some(account), Some(policy)) => policy(account),
             _ => SameAccountReceivePolicy::Prompt,
@@ -214,7 +232,10 @@ mod tests {
     #[test]
     fn poisoned_reply_cannot_authorize_transfer() {
         let (sender, receiver) = mpsc::channel();
-        let reply = ConfirmationReply(Arc::new(Mutex::new(ReplyState { sender: Some(sender), deadline: Instant::now() + Duration::from_secs(5) })));
+        let reply = ConfirmationReply(Arc::new(CriticalMutex::new(
+            ReplyState { sender: Some(sender), deadline: Instant::now() + Duration::from_secs(5) },
+            "测试确认应答槽",
+        )));
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = reply.0.lock().unwrap();
             panic!("模拟确认状态更新中断");
@@ -236,6 +257,29 @@ mod tests {
         assert!(first.prompt_mishare_inbound_confirmation("fixture", 1, "peer"));
         assert!(!second.prompt_mishare_inbound_confirmation("fixture", 1, "peer"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn inbound_prompt_allows_reply_on_the_same_runtime() {
+        // 测试入口本身不占用工作线程，必须和真实 TCP 监听器一样在派生任务里等待。
+        let accepted = tokio::spawn(async {
+            let handler = |request: ReceivePrompt| {
+                tokio::spawn(async move {
+                    request.reply.unwrap().decide(true);
+                });
+            };
+            confirm(
+                Some(&handler),
+                "fixture.bin",
+                1,
+                "示例手机",
+                Duration::from_secs(2),
+                || true,
+            )
+        })
+        .await
+        .unwrap();
+        assert!(accepted, "等待收件确认时应允许同一运行时处理弹窗应答");
     }
 
     #[test]
@@ -270,7 +314,7 @@ mod tests {
 
     #[test]
     fn late_confirmation_cannot_release_an_expired_request() {
-        let retained = Mutex::new(None);
+        let retained = std::sync::Mutex::new(None);
         let handler = |r: ReceivePrompt| {
             *retained.lock().unwrap() = r.reply;
         };

@@ -6,8 +6,8 @@ pub use crate::services::notify_trans::NotificationSource;
 
 impl NotificationSource {
     pub(crate) fn display_name(&self) -> String {
-        if self.device_name.is_empty() {
-            "小米手机".into()
+        if self.device_name.is_empty() || self.device_name == "小米手机" {
+            crate::i18n::device::default_phone_name().into()
         } else {
             strip_owner_prefix(&self.device_name)
         }
@@ -33,6 +33,15 @@ pub struct NotificationHistoryView {
 impl NotificationHistoryView {
     pub fn app_display_name(package_name: &str) -> String {
         crate::host::notify::app_display_name(package_name).to_owned()
+    }
+
+    /// 动态派生的来源设备名（空值或默认占位符按当前语言投影）。
+    pub fn localized_device_name(&self) -> &str {
+        if self.device_name.is_empty() || self.device_name == "小米手机" {
+            crate::i18n::device::default_phone_name()
+        } else {
+            &self.device_name
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

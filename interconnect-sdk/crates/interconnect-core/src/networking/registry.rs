@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use std::sync::Mutex;
+use crate::util::lock_policy::CacheMutex;
 
 use super::property::{PropertyType, PropertyValue};
 
@@ -54,7 +54,7 @@ pub const OS_TYPE_PC: i64 = 3;
 
 /// 线程安全的设备属性存储表。
 pub struct PropertyRegistry {
-    values: Mutex<HashMap<PropertyType, PropertyValue>>,
+    values: CacheMutex<HashMap<PropertyType, PropertyValue>>,
 }
 
 impl Default for PropertyRegistry {
@@ -66,7 +66,7 @@ impl Default for PropertyRegistry {
 impl PropertyRegistry {
     pub fn new() -> Self {
         Self {
-            values: Mutex::new(HashMap::new()),
+            values: CacheMutex::new(HashMap::new(), "本机设备属性注册表"),
         }
     }
 
@@ -79,13 +79,13 @@ impl PropertyRegistry {
 
     /// 返回全部已配置属性，用于构造 `getTrustedDeviceInfo` 应答。
     pub fn snapshot(&self) -> HashMap<PropertyType, PropertyValue> {
-        self.values.lock().unwrap().clone()
+        self.values.lock().clone()
     }
 
     /// 切换身份时原子更新系统及机型字段，避免读取到新系统和上一身份的机型。
     pub fn set_system_profile(&self, os_type: i64, market: &str, model: &str) {
         use PropertyType as P;
-        let mut values = self.values.lock().unwrap();
+        let mut values = self.values.lock();
         values.insert(P::PropOstype, PropertyValue::Int(os_type));
         values.insert(P::PropMarketName, PropertyValue::String(market.into()));
         values.insert(P::PropModelName, PropertyValue::String(model.into()));
@@ -94,7 +94,7 @@ impl PropertyRegistry {
 
     /// 热更新本机设备名称属性。
     pub fn set_device_name(&self, name: &str) {
-        let mut values = self.values.lock().unwrap();
+        let mut values = self.values.lock();
         values.insert(
             PropertyType::PropDeviceName,
             PropertyValue::String(name.to_owned()),
@@ -109,7 +109,7 @@ impl PropertyRegistry {
 
     fn populate_linux(&self, caps: &LocalCapabilities) {
         use PropertyType as P;
-        let mut values = self.values.lock().unwrap();
+        let mut values = self.values.lock();
         macro_rules! insert_int {
             ($property:expr, $value:expr $(,)?) => {
                 values.insert($property, PropertyValue::Int($value));

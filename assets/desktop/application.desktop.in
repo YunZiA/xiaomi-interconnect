@@ -1,9 +1,12 @@
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=小米互联
+Name=Xiaomi Interconnect
 Name[zh_CN]=小米互联
-Comment=在电脑与受信小米设备之间同步剪贴板与隔空互传
+Name[zh_TW]=小米互聯
+Comment=Sync clipboard and share files between your computer and trusted Xiaomi devices
+Comment[zh_CN]=在电脑与受信小米设备之间同步剪贴板与隔空互传
+Comment[zh_TW]=在電腦與受信任的小米裝置之間同步剪貼簿與隔空互傳
 Exec=@EXEC@
 Icon=@ICON@
 Terminal=false

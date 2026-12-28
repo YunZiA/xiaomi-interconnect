@@ -1,11 +1,12 @@
 //! 远端响铃操作与本机音频状态完全独立。线路响应不含请求 ID，因此复用同一租约的同方法响应可能无法关联。
 
 use super::packet::{method, ring_state};
+use crate::host::lock_policy::LatchMutex;
 use crate::host::logging::{Operation, Trace};
 use interconnect_core::sdk::{ChannelLeaseId, ChannelLeaseKey, DeliveryReceipt, DeliveryState};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, time::{Duration, Instant}};
-use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RingToken {
@@ -200,7 +201,7 @@ impl RemoteRingBook {
 pub(crate) struct BleRingAttempt {
     service: Arc<super::service::RingFindShareChannelImpl>,
     initial: RingToken,
-    stop: Mutex<Option<RingToken>>,
+    stop: LatchMutex<Option<RingToken>>,
     pub(crate) notify: tokio::sync::Notify,
     attempted: AtomicBool,
     start: bool,
@@ -208,26 +209,28 @@ pub(crate) struct BleRingAttempt {
 
 impl BleRingAttempt {
     pub(crate) fn new(service: Arc<super::service::RingFindShareChannelImpl>, token: RingToken, start: bool) -> Self {
-        Self { service, initial: token, stop: Mutex::new(None), notify: tokio::sync::Notify::new(),
+        Self { service, initial: token, stop: LatchMutex::new(None), notify: tokio::sync::Notify::new(),
             attempted: AtomicBool::new(false), start }
     }
     pub(crate) fn request_stop(&self, token: RingToken) -> bool {
         if !self.start || !self.attempted.load(Ordering::Acquire) || !self.service.remote_is_current(&token) { return false; }
-        *self.stop.lock().unwrap() = Some(token);
+        self.stop.with(|slot| *slot = Some(token));
         self.notify.notify_one();
         true
     }
     fn token(&self, followup: bool) -> Option<RingToken> {
-        if followup { self.stop.lock().unwrap().clone() } else { Some(self.initial.clone()) }
+        if followup { self.stop.with(|slot| slot.clone()) } else { Some(self.initial.clone()) }
     }
     pub(crate) fn active(&self) -> bool {
-        self.service.remote_is_current(&self.stop.lock().unwrap().clone().unwrap_or_else(|| self.initial.clone()))
+        let token = self.stop.with(|slot| slot.clone()).unwrap_or_else(|| self.initial.clone());
+        self.service.remote_is_current(&token)
     }
     pub(crate) fn may_connect(&self) -> bool {
         !self.attempted.load(Ordering::Acquire) && self.service.remote_is_current(&self.initial)
     }
     pub(crate) fn has_stop_request(&self) -> bool {
-        self.stop.lock().unwrap().as_ref().is_some_and(|token| self.service.remote_is_current(token))
+        let token = self.stop.with(|slot| slot.clone());
+        token.as_ref().is_some_and(|token| self.service.remote_is_current(token))
     }
     pub(crate) fn begin_send(&self, followup: bool) -> bool {
         let Some(token) = self.token(followup) else { return false; };
@@ -243,7 +246,7 @@ impl BleRingAttempt {
         if let Some(token) = self.token(followup) { self.service.remote_response(&token, None, method_code, status); }
     }
     pub(crate) fn finish(&self, error: Option<String>) {
-        let token = self.stop.lock().unwrap().clone().unwrap_or_else(|| self.initial.clone());
+        let token = self.stop.with(|slot| slot.clone()).unwrap_or_else(|| self.initial.clone());
         if self.service.remote_is_current(&token) {
             // 正常退出也不能替手机确认，未获得终态时保留未知。
             let phase = if self.attempted.load(Ordering::Acquire) { RemoteRingPhase::Unknown } else { RemoteRingPhase::Failed };

@@ -119,40 +119,32 @@ pub(super) enum NativeMirrorOpenOutcome {
 
 /// 绑定到单次同网反向接管工作者生命周期的 RAII 守卫，退出时仅清理自身代次占位。
 struct TakeoverWorkerGuard {
-    runtime: std::sync::Arc<Runtime>,
+    generation: std::sync::Arc<crate::runtime::sync::ServiceGeneration>,
     peer_id: ShortDeviceId,
     worker_id: u64,
 }
 
 impl TakeoverWorkerGuard {
     fn mark_settled(&self) {
-        let mut map = self
-            .runtime
-            .transport
-            .lan_cast_takeover
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = map.get_mut(&self.peer_id) {
-            if entry.active_worker_id == Some(self.worker_id) {
-                entry.last_settled_at = Some(Instant::now());
+        self.generation.sessions.with(|sessions| {
+            if let Some(entry) = sessions.lan_cast_takeover.get_mut(&self.peer_id) {
+                if entry.active_worker_id == Some(self.worker_id) {
+                    entry.last_settled_at = Some(Instant::now());
+                }
             }
-        }
+        });
     }
 }
 
 impl Drop for TakeoverWorkerGuard {
     fn drop(&mut self) {
-        let mut map = self
-            .runtime
-            .transport
-            .lan_cast_takeover
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = map.get_mut(&self.peer_id) {
-            if entry.active_worker_id == Some(self.worker_id) {
-                entry.active_worker_id = None;
+        self.generation.sessions.with(|sessions| {
+            if let Some(entry) = sessions.lan_cast_takeover.get_mut(&self.peer_id) {
+                if entry.active_worker_id == Some(self.worker_id) {
+                    entry.active_worker_id = None;
+                }
             }
-        }
+        });
     }
 }
 
@@ -373,6 +365,9 @@ impl Runtime {
         const POLL_STEP: Duration = Duration::from_millis(30);
         const MAX_TOTAL_ATTEMPTS: usize = 4;
 
+        let Some(generation) = self.transport.current_generation() else {
+            return;
+        };
         let Some(engine_stop) = self.engine.stop_token() else {
             return;
         };
@@ -384,19 +379,15 @@ impl Runtime {
         }
         let short_id = peer.short_id.to_string();
         let peer_ip = peer.endpoint.map(|ep| ep.ip().to_string());
-        let worker_id = {
-            let mut map = self
-                .transport
-                .lan_cast_takeover
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+        let Some(worker_id) = generation.sessions.with(|sessions| {
+            let map = &mut sessions.lan_cast_takeover;
             let now = Instant::now();
             if let Some(entry) = map.get_mut(&peer.short_id) {
                 if entry.active_worker_id.is_some() {
                     // 已有唯一在途工作者：仅刷新尾随时间戳与试探序号，不因 Negotiating 丢弃后续重试事件。
                     entry.last_intercept_at = now;
                     entry.intercept_seq = entry.intercept_seq.wrapping_add(1).max(1);
-                    return;
+                    return None;
                 }
                 if self.plugin_host.cast.is_device_active(&short_id)
                     || peer_ip
@@ -407,20 +398,20 @@ impl Runtime {
                         .mirror_cast
                         .has_live_signaling_lease_for(&short_id)
                 {
-                    return;
+                    return None;
                 }
                 if entry
                     .last_settled_at
                     .is_some_and(|settled| now.duration_since(settled) < POST_SETTLE_COOLDOWN)
                 {
-                    return;
+                    return None;
                 }
                 let next_seq = entry.intercept_seq.wrapping_add(1).max(1);
                 entry.last_intercept_at = now;
                 entry.last_settled_at = None;
                 entry.active_worker_id = Some(next_seq);
                 entry.intercept_seq = next_seq;
-                next_seq
+                Some(next_seq)
             } else {
                 if self.plugin_host.cast.is_device_active(&short_id)
                     || peer_ip
@@ -431,7 +422,7 @@ impl Runtime {
                         .mirror_cast
                         .has_live_signaling_lease_for(&short_id)
                 {
-                    return;
+                    return None;
                 }
                 map.insert(
                     peer.short_id,
@@ -442,12 +433,14 @@ impl Runtime {
                         intercept_seq: 1,
                     },
                 );
-                1
+                Some(1)
             }
+        }) else {
+            return;
         };
 
         let guard = TakeoverWorkerGuard {
-            runtime: std::sync::Arc::clone(self),
+            generation: std::sync::Arc::clone(&generation),
             peer_id: peer.short_id,
             worker_id,
         };
@@ -477,13 +470,12 @@ impl Runtime {
                 trace.run(|| {
                     let timer = Timer::start(Stage::Connect);
                     let read_state = || {
-                        let map = runtime
-                            .transport
-                            .lan_cast_takeover
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        map.get(&peer.short_id)
-                            .map(|entry| (entry.last_intercept_at, entry.intercept_seq))
+                        generation.sessions.with(|sessions| {
+                            sessions
+                                .lan_cast_takeover
+                                .get(&peer.short_id)
+                                .map(|entry| (entry.last_intercept_at, entry.intercept_seq))
+                        })
                     };
                     let has_wlan_peer = || {
                         runtime

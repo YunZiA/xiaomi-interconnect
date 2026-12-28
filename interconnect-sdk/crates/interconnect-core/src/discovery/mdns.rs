@@ -17,7 +17,8 @@ use mdns_sd::{ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use crate::util::lock_policy::{CacheMutex, CriticalMutex};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use crate::host_api::HostAdapter;
 
@@ -521,17 +522,17 @@ fn parse_lyra_app_data(data: &[u8]) -> Option<LyraAppData> {
 /// 防止调用方在已申请证书的身份与 KCP 监听就绪前意外对外发布。
 pub struct ContinuityDiscovery {
     daemon: Option<ServiceDaemon>,
-    discovered: Arc<Mutex<BTreeMap<String, DiscoveredXiaomiDevice>>>,
+    discovered: Arc<CacheMutex<BTreeMap<String, DiscoveredXiaomiDevice>>>,
     p2p_policy: Arc<crate::transport::p2p::P2pPolicy>,
     host: Arc<dyn HostAdapter>,
     stopped: Arc<AtomicBool>,
-    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    worker: CriticalMutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 impl ContinuityDiscovery {
     pub fn record_ble_device(&self, device: DiscoveredXiaomiDevice) {
         let key = device.service_fullname.clone();
-        let mut map = self.discovered.lock().unwrap();
+        let mut map = self.discovered.lock();
         if self.stopped.load(Ordering::Acquire) {
             return;
         }
@@ -593,7 +594,7 @@ impl ContinuityDiscovery {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as i64;
-        let mut map = self.discovered.lock().unwrap();
+        let mut map = self.discovered.lock();
         if self.stopped.load(Ordering::Acquire) {
             return;
         }
@@ -631,7 +632,7 @@ impl ContinuityDiscovery {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as i64;
-        let mut map = self.discovered.lock().unwrap();
+        let mut map = self.discovered.lock();
         if self.stopped.load(Ordering::Acquire) {
             return;
         }
@@ -659,9 +660,7 @@ impl ContinuityDiscovery {
     }
 
     pub fn clear_device_wlan_endpoint(&self, device_id: &str) {
-        let Ok(mut map) = self.discovered.lock() else {
-            return;
-        };
+        let mut map = self.discovered.lock();
         if self.stopped.load(Ordering::Acquire) {
             return;
         }
@@ -685,9 +684,7 @@ impl ContinuityDiscovery {
         model_name: &str,
         market_name: &str,
     ) {
-        let Ok(mut map) = self.discovered.lock() else {
-            return;
-        };
+        let mut map = self.discovered.lock();
         if self.stopped.load(Ordering::Acquire) {
             return;
         }
@@ -717,11 +714,11 @@ impl ContinuityDiscovery {
         exclude_proxy_interfaces(&daemon, host.as_ref());
         Ok(Self {
             daemon: Some(daemon),
-            discovered: Arc::new(Mutex::new(BTreeMap::new())),
+            discovered: Arc::new(CacheMutex::new(BTreeMap::new(), "mDNS/BLE 设备发现缓存")),
             p2p_policy,
             host,
             stopped: Arc::new(AtomicBool::new(false)),
-            worker: Mutex::new(None),
+            worker: CriticalMutex::new(None, "mDNS 浏览工作线程"),
         })
     }
 
@@ -729,16 +726,16 @@ impl ContinuityDiscovery {
     pub fn passive(p2p_policy: Arc<crate::transport::p2p::P2pPolicy>, host: Arc<dyn HostAdapter>) -> Self {
         Self {
             daemon: None,
-            discovered: Arc::new(Mutex::new(BTreeMap::new())),
+            discovered: Arc::new(CacheMutex::new(BTreeMap::new(), "mDNS/BLE 设备发现缓存")),
             p2p_policy,
             host,
             stopped: Arc::new(AtomicBool::new(false)),
-            worker: Mutex::new(None),
+            worker: CriticalMutex::new(None, "mDNS 浏览工作线程"),
         }
     }
 
     pub fn start_browsing(&self) -> anyhow::Result<()> {
-        let mut worker = self.worker.lock().unwrap();
+        let mut worker = self.worker.lock()?;
         anyhow::ensure!(!self.stopped.load(Ordering::Acquire) && worker.is_none(), "mDNS 浏览代次不可重复启动");
         let discovered = Arc::clone(&self.discovered);
         let receiver = self.daemon.as_ref().ok_or_else(|| anyhow::anyhow!("当前未启用 mDNS"))?.browse(LYRA_SERVICE)?;
@@ -762,10 +759,10 @@ impl ContinuityDiscovery {
                         };
                         let key = device.service_fullname.clone();
                         tracing::debug!(addresses = device.ip_addresses.len(), "收到 Lyra mDNS 记录");
-                        discovered.lock().unwrap().insert(key, device);
+                        discovered.lock().insert(key, device);
                     }
                     ServiceEvent::ServiceRemoved(_, fullname) => {
-                        discovered.lock().unwrap().remove(&fullname);
+                        discovered.lock().remove(&fullname);
                     }
                     _ => {}
                 }
@@ -779,7 +776,7 @@ impl ContinuityDiscovery {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as i64;
-        let mut map = self.discovered.lock().unwrap();
+        let mut map = self.discovered.lock();
         map.retain(|_, d| {
             d.protocol != DiscoveryProtocol::XiaomiBle
                 || d.observed_at_ms <= 0
@@ -793,7 +790,8 @@ impl ContinuityDiscovery {
     }
 
     pub fn shutdown(&self) {
-        let mut worker = self.worker.lock().unwrap();
+        let mut handle = None;
+        self.worker.teardown(|slot| handle = slot.take());
         if self.stopped.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -801,10 +799,10 @@ impl ContinuityDiscovery {
             let _ = daemon.stop_browse(LYRA_SERVICE);
             let _ = daemon.shutdown();
         }
-        if let Some(worker) = worker.take() {
+        if let Some(worker) = handle {
             let _ = worker.join();
         }
-        self.discovered.lock().unwrap().clear();
+        self.discovered.lock().clear();
     }
 }
 
@@ -1128,7 +1126,7 @@ mod ble_advertisement_tests {
         for ble_first in [false, true] {
             let discovery = passive_discovery();
             let resolve = |device: DiscoveredXiaomiDevice| {
-                discovery.discovered.lock().unwrap().insert(device.service_fullname.clone(), device);
+                discovery.discovered.lock().insert(device.service_fullname.clone(), device);
             };
             if ble_first {
                 discovery.record_ble_device(ble.clone());
@@ -1144,7 +1142,7 @@ mod ble_advertisement_tests {
             assert_eq!(devices[0].ip_addresses, wlan.ip_addresses);
             assert_eq!(devices[0].kcp_port, wlan.kcp_port);
             discovery.clear_device_wlan_endpoint(&ble.device_id);
-            discovery.discovered.lock().unwrap().remove(&wlan.service_fullname);
+            discovery.discovered.lock().remove(&wlan.service_fullname);
             let remaining = discovery.get_discovered();
             assert_eq!(remaining.len(), 1);
             assert!(remaining[0].has_ble() && !remaining[0].has_wlan());

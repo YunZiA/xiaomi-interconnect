@@ -328,7 +328,9 @@ impl MirrorCastChannelService {
         lease: Option<ChannelLeaseKey>,
         id: u64,
     ) -> Vec<Vec<u8>> {
-        let mut sessions = self.sessions.write().unwrap();
+        let Ok(mut sessions) = self.sessions.write() else {
+            return Vec::new();
+        };
         let entry = sessions
             .entry(peer.into())
             .or_insert_with(|| MirrorCastPeerSession {
@@ -420,7 +422,9 @@ impl MirrorCastChannelService {
         );
         if bytes.first() == Some(&msg_type::REQUEST_APP_SCREEN) {
             let decoded = MirrorCastMessage::decode(bytes).ok();
-            let mut sessions = self.sessions.write().unwrap();
+            let Ok(mut sessions) = self.sessions.write() else {
+                return;
+            };
             let Some(entry) = sessions
                 .get_mut(peer)
                 .filter(|s| s.signaling_lease_key() == Some(lease))
@@ -478,7 +482,9 @@ impl MirrorCastChannelService {
             }
             _ => return,
         };
-        let mut sessions = self.sessions.write().unwrap();
+        let Ok(mut sessions) = self.sessions.write() else {
+            return;
+        };
         let Some(entry) = sessions
             .get_mut(peer)
             .filter(|s| s.signaling_lease_key() == Some(lease))
@@ -511,7 +517,9 @@ impl MirrorCastChannelService {
     }
 
     pub(crate) fn poll_relay(&self, peer: &str, lease: ChannelLeaseKey) -> bool {
-        let mut sessions = self.sessions.write().unwrap();
+        let Ok(mut sessions) = self.sessions.write() else {
+            return false;
+        };
         let Some(entry) = sessions
             .get_mut(peer)
             .filter(|s| s.signaling_lease_key() == Some(lease))
@@ -529,19 +537,22 @@ impl MirrorCastChannelService {
         let keys: Vec<_> = self
             .sessions
             .read()
-            .unwrap()
-            .values()
-            .filter(|s| {
-                peer.is_empty()
-                    || s.peer_id.eq_ignore_ascii_case(peer)
-                    || s.peer_ip.as_deref() == Some(peer)
-            })
-            .flat_map(|s| {
-                s.screens
+            .map(|sessions| {
+                sessions
                     .values()
-                    .map(|cfg| MirrorScreenKey::new(&s.peer_id, cfg))
+                    .filter(|s| {
+                        peer.is_empty()
+                            || s.peer_id.eq_ignore_ascii_case(peer)
+                            || s.peer_ip.as_deref() == Some(peer)
+                    })
+                    .flat_map(|s| {
+                        s.screens
+                            .values()
+                            .map(|cfg| MirrorScreenKey::new(&s.peer_id, cfg))
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
         for key in keys {
             self.retire_screen(&key, None);
         }
@@ -549,7 +560,9 @@ impl MirrorCastChannelService {
 
     /// 只有当前会话可销毁远端窗口。启动失败时额外校验本次尝试使用的端口。
     pub(crate) fn retire_screen(&self, key: &MirrorScreenKey, expected_port: Option<u16>) {
-        let mut sessions = self.sessions.write().unwrap();
+        let Ok(mut sessions) = self.sessions.write() else {
+            return;
+        };
         let Some(entry) = sessions.get_mut(&key.peer_id) else {
             return;
         };
@@ -584,12 +597,12 @@ impl MirrorCastChannelService {
                 }
             } else {
                 drop(sessions);
-                self.outbound_by_peer
-                    .lock()
-                    .unwrap()
-                    .entry(key.peer_id.clone())
-                    .or_default()
-                    .extend(frames);
+                self.outbound_by_peer.with(|by_peer| {
+                    by_peer
+                        .entry(key.peer_id.clone())
+                        .or_default()
+                        .extend(frames);
+                });
             }
         }
     }

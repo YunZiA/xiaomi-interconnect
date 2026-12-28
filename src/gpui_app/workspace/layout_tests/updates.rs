@@ -206,6 +206,9 @@ fn update_dialog_restores_search_focus_and_only_prompts_after_silent_download(
         window.focus(&root.read(app).focus_handle.clone(), app);
         window.activate_window();
     });
+    root.update(cx, |root, cx| {
+        root.select_sidebar_item(SidebarNavItem::Clipboard, cx);
+    });
     cx.run_until_parked();
     cx.dispatch_action(shortcuts::FocusSearch);
     cx.run_until_parked();
@@ -225,7 +228,10 @@ fn update_dialog_restores_search_focus_and_only_prompts_after_silent_download(
     phase(&root, cx, ready(target));
     assert!(cx.debug_bounds("update-ready").is_some());
     cx.simulate_keystrokes("tab");
-    cx.update(|window, app| assert!(root.read(app).focus_handle.is_focused(window)));
+    cx.update(|window, app| {
+        assert!(root.read(app).update_modal.read(app).trap_focus().is_focused(window));
+        assert!(!search.is_focused(window));
+    });
     click(cx, "update-later");
     cx.update(|window, _| assert!(search.is_focused(window)));
 }

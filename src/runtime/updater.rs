@@ -7,7 +7,7 @@ mod staging;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Result};
@@ -15,6 +15,7 @@ use tokio::sync::watch;
 
 use crate::application_events::Domain;
 use crate::host::config::AppConfig;
+use crate::host::lock_policy::CacheMutex;
 use crate::host::updater::fetch::{download_and_verify, fetch_channel_manifest, FetchOutcome};
 use crate::host::updater::installer::{
     detect_install_mode, detect_platform_target, prepare_apply_or_open, PlatformInstallMode,
@@ -41,12 +42,21 @@ struct UpdaterInner {
     cancel_tx: Option<watch::Sender<bool>>,
 }
 
+fn repair_updater_state(state: &mut UpdaterInner) {
+    if let Some(tx) = state.cancel_tx.take() {
+        let _ = tx.send(true);
+    }
+    state.checking = false;
+    state.downloading = false;
+    state.phase = UpdaterPhase::Idle;
+}
+
 /// 挂在 [`Runtime`] 上的更新状态控制器。
 pub(crate) struct RuntimeUpdater {
     identity: BuildIdentity,
     platform: &'static str,
     install_mode: PlatformInstallMode,
-    inner: Mutex<UpdaterInner>,
+    inner: CacheMutex<UpdaterInner>,
     scheduler_started: AtomicBool,
 }
 
@@ -75,13 +85,17 @@ impl RuntimeUpdater {
             identity,
             platform,
             install_mode,
-            inner: Mutex::new(UpdaterInner {
-                phase: initial_phase,
-                last_checked_unix_ms: None,
-                checking: false,
-                downloading: false,
-                cancel_tx: None,
-            }),
+            inner: CacheMutex::with_repair(
+                UpdaterInner {
+                    phase: initial_phase,
+                    last_checked_unix_ms: None,
+                    checking: false,
+                    downloading: false,
+                    cancel_tx: None,
+                },
+                "自动更新状态",
+                repair_updater_state as fn(&mut UpdaterInner),
+            ),
             scheduler_started: AtomicBool::new(false),
         }
     }
@@ -124,11 +138,7 @@ impl Runtime {
                 (channel, true, channel.default_auto_download(), None)
             };
 
-        let guard = self
-            .updater
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let guard = self.updater.inner.lock();
         UpdaterView {
             channel,
             installed_is_nightly: self.updater.identity.is_nightly(),
@@ -179,11 +189,7 @@ impl Runtime {
             |_| Ok(()),
         )?;
         {
-            let mut guard = self
-                .updater
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut guard = self.updater.inner.lock();
             if let Some(tx) = guard.cancel_tx.take() {
                 let _ = tx.send(true);
             }
@@ -243,11 +249,7 @@ impl Runtime {
         let view = self.updater_view();
         let channel = view.channel;
         {
-            let mut guard = self
-                .updater
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut guard = self.updater.inner.lock();
             if guard.checking || guard.downloading {
                 return;
             }
@@ -280,7 +282,7 @@ impl RuntimeUpdater {
         result: Result<FetchOutcome>,
     ) -> Option<AvailableUpdate> {
         let channel = view.channel;
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock();
         guard.checking = false;
         guard.last_checked_unix_ms = Some(chrono::Utc::now().timestamp_millis());
 
@@ -364,11 +366,7 @@ impl Runtime {
     /// 启动当前可用更新包的流式下载与 `SHA-256` 校验。
     pub(crate) fn start_update_download(self: &Arc<Self>) -> Result<()> {
         let target = {
-            let guard = self
-                .updater
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let guard = self.updater.inner.lock();
             if guard.downloading {
                 return Ok(());
             }
@@ -388,11 +386,7 @@ impl Runtime {
     fn spawn_download_for_target(self: &Arc<Self>, target: AvailableUpdate) {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         {
-            let mut guard = self
-                .updater
-                .inner
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut guard = self.updater.inner.lock();
             // 后台巡检期间仍可能显示上一次的 Available，不能让旧下载在记录失效后写回。
             if guard.checking
                 || guard.downloading
@@ -422,11 +416,7 @@ impl Runtime {
                 &target.asset_name,
                 cancel_rx,
                 move |downloaded_bytes, total_bytes| {
-                    let mut guard = progress_rt
-                        .updater
-                        .inner
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let mut guard = progress_rt.updater.inner.lock();
                     if guard.downloading {
                         guard.phase = UpdaterPhase::Downloading {
                             target: progress_target.clone(),
@@ -441,11 +431,7 @@ impl Runtime {
             .await;
 
             {
-                let mut guard = rt
-                    .updater
-                    .inner
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut guard = rt.updater.inner.lock();
                 let was_cancelled = guard.cancel_tx.as_ref().is_some_and(|tx| *tx.borrow());
                 guard.downloading = false;
                 guard.cancel_tx = None;
@@ -489,11 +475,7 @@ impl Runtime {
 
     /// 取消正在进行中的更新下载。
     pub(crate) fn cancel_update_download(&self) {
-        let mut guard = self
-            .updater
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = self.updater.inner.lock();
         if let Some(tx) = guard.cancel_tx.as_ref() {
             let _ = tx.send(true);
         }

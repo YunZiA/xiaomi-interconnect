@@ -2,6 +2,7 @@
 
 use super::RemoteFilesView;
 use crate::application_api::{AppResult, RemoteDeviceFileState};
+use crate::i18n::tr;
 use gpui::{App, Context};
 use std::time::Duration;
 
@@ -113,13 +114,22 @@ impl RemoteFilesView {
                     if !pending(current) || !expired {
                         return pending(current);
                     }
-                    "等待手机文件服务超时，请检查网络后重试"
+                    tr(
+                        "等待手机文件服务超时，请检查网络后重试",
+                        "Timed out waiting for phone file service. Check your network and retry.",
+                    )
                 } else {
-                    "无法找到手机，请检查设备连接后重试"
+                    tr(
+                        "无法找到手机，请检查设备连接后重试",
+                        "Phone not found. Check the device connection and retry.",
+                    )
                 }
             }
             Err(_) if !expired => return true,
-            Err(_) => "无法读取手机文件服务状态，请重试",
+            Err(_) => tr(
+                "无法读取手机文件服务状态，请重试",
+                "Failed to read phone file service status. Please retry.",
+            ),
         };
         current.auth_status = "error".into();
         current.last_error = Some(failure.into());

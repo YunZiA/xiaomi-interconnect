@@ -7,9 +7,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::host::lock_policy::LatchMutex;
 use crate::ipc::IpcServer;
 
 /// 冷启动宽限窗口：子进程刚拉起尚未连上 IPC 时不重复 spawn。
@@ -25,8 +26,8 @@ struct ManagedChild {
 
 /// 守护进程子进程监管器。
 pub(crate) struct ChildSupervisor {
-    ui_child: Arc<Mutex<Option<(Child, Instant)>>>,
-    extra_children: Arc<Mutex<HashMap<u64, ManagedChild>>>,
+    ui_child: Arc<LatchMutex<Option<(Child, Instant)>>>,
+    extra_children: Arc<LatchMutex<HashMap<u64, ManagedChild>>>,
     next_extra_id: AtomicU64,
     reaper_running: Arc<AtomicBool>,
     shutdown_requested: AtomicBool,
@@ -43,8 +44,8 @@ impl ChildSupervisor {
         custom_data_dir: Option<PathBuf>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            ui_child: Arc::new(Mutex::new(None)),
-            extra_children: Arc::new(Mutex::new(HashMap::new())),
+            ui_child: Arc::new(LatchMutex::new(None)),
+            extra_children: Arc::new(LatchMutex::new(HashMap::new())),
             next_extra_id: AtomicU64::new(1),
             reaper_running: Arc::new(AtomicBool::new(false)),
             shutdown_requested: AtomicBool::new(false),
@@ -88,6 +89,7 @@ impl ChildSupervisor {
         if let Some((child, started_at)) = slot.as_ref() {
             if self.ipc_server.has_ui_client() {
                 #[cfg(target_os = "windows")]
+                // SAFETY: `child.id()` 为已存活子进程的合法 PID，`AllowSetForegroundWindow` 无指针参数且允许跨线程调用。
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
                         child.id(),
@@ -126,73 +128,62 @@ impl ChildSupervisor {
         if self.shutdown_requested.load(Ordering::Acquire) {
             return;
         }
-        let mut slot = self
-            .ui_child
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        if self.reclaim_or_wait_ui_slot(&mut slot) {
-            return;
-        }
-        if self.shutdown_requested.load(Ordering::Acquire) {
-            return;
-        }
-
-        // 4. 拉起新的独立 `--ui` 子进程，并透传自定义 `--data-dir`。
-        let exe = match std::env::current_exe() {
-            Ok(exe) => exe,
-            Err(err) => {
-                tracing::warn!(%err, "无法解析当前可执行文件路径，跳过拉起 --ui 子进程");
-                return;
+        let should_spawn_reaper = self.ui_child.with(|slot| {
+            if self.reclaim_or_wait_ui_slot(slot) {
+                return false;
             }
-        };
+            if self.shutdown_requested.load(Ordering::Acquire) {
+                return false;
+            }
 
-        let mut cmd = Command::new(exe);
-        cmd.arg("--ui");
-        if let Some(custom_dir) = self.custom_data_dir.as_deref() {
-            cmd.arg("--data-dir").arg(custom_dir);
-        }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            // 4. 拉起新的独立 `--ui` 子进程，并透传自定义 `--data-dir`。
+            let exe = match std::env::current_exe() {
+                Ok(exe) => exe,
+                Err(err) => {
+                    tracing::warn!(%err, "无法解析当前可执行文件路径，跳过拉起 --ui 子进程");
+                    return false;
+                }
+            };
 
-        match cmd.spawn() {
-            Ok(child) => {
-                tracing::info!(
-                    pid = child.id(),
-                    data_dir = %self.data_dir.display(),
-                    "已拉起独立 --ui 主界面子进程"
-                );
-                *slot = Some((child, Instant::now()));
-                let should_spawn_reaper = !self.reaper_running.swap(true, Ordering::AcqRel);
-                drop(slot);
-                if should_spawn_reaper {
-                    self.spawn_reaper_thread();
+            let mut cmd = Command::new(exe);
+            cmd.arg("--ui");
+            if let Some(custom_dir) = self.custom_data_dir.as_deref() {
+                cmd.arg("--data-dir").arg(custom_dir);
+            }
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+
+            match cmd.spawn() {
+                Ok(child) => {
+                    tracing::info!(
+                        pid = child.id(),
+                        data_dir = %self.data_dir.display(),
+                        "已拉起独立 --ui 主界面子进程"
+                    );
+                    *slot = Some((child, Instant::now()));
+                    !self.reaper_running.swap(true, Ordering::AcqRel)
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "拉起 --ui 子进程失败");
+                    false
                 }
             }
-            Err(err) => {
-                tracing::warn!(%err, "拉起 --ui 子进程失败");
-            }
+        });
+        if should_spawn_reaper {
+            self.spawn_reaper_thread();
         }
     }
 
     /// 以单一所有权登记辅助子进程及其退出清理回调；有受监管子进程时由唯一轻量轮询线程负责回收，全部为空即自动退出。
     pub(crate) fn track_child_with_cleanup(
         &self,
-        mut child: Child,
+        child: Child,
         on_exit: Box<dyn FnOnce() + Send + 'static>,
     ) {
-        let should_spawn_reaper = {
-            let mut table = self
-                .extra_children
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let result = self.extra_children.with(|table| {
             if self.shutdown_requested.load(Ordering::Acquire) {
-                drop(table);
-                let _ = child.kill();
-                let _ = child.wait();
-                on_exit();
-                return;
+                return Err((child, on_exit));
             }
             let id = self.next_extra_id.fetch_add(1, Ordering::Relaxed);
             table.insert(
@@ -202,11 +193,17 @@ impl ChildSupervisor {
                     on_exit: Some(on_exit),
                 },
             );
-            !self.reaper_running.swap(true, Ordering::AcqRel)
-        };
+            Ok(!self.reaper_running.swap(true, Ordering::AcqRel))
+        });
 
-        if should_spawn_reaper {
-            self.spawn_reaper_thread();
+        match result {
+            Ok(true) => self.spawn_reaper_thread(),
+            Ok(false) => {}
+            Err((mut child, on_exit)) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                on_exit();
+            }
         }
     }
 
@@ -218,27 +215,17 @@ impl ChildSupervisor {
 
         let mut children = Vec::new();
         let mut pending_cleanups = Vec::new();
-        {
-            let mut slot = self
-                .ui_child
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if let Some((child, _)) = slot.take() {
-                children.push(child);
-            }
+        if let Some((child, _)) = self.ui_child.with(|slot| slot.take()) {
+            children.push(child);
         }
-        {
-            let mut extra = self
-                .extra_children
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.extra_children.with(|extra| {
             for (_, mut entry) in extra.drain() {
                 if let Some(on_exit) = entry.on_exit.take() {
                     pending_cleanups.push(on_exit);
                 }
                 children.push(entry.child);
             }
-        }
+        });
 
         for cleanup in pending_cleanups {
             cleanup();
@@ -266,47 +253,43 @@ impl ChildSupervisor {
 
 /// 统一回收 `--ui` 主界面子进程与辅助子进程；仅在两者均为空时自动退出。
 fn run_child_reaper(
-    ui_child: Arc<Mutex<Option<(Child, Instant)>>>,
-    extra_children: Arc<Mutex<HashMap<u64, ManagedChild>>>,
+    ui_child: Arc<LatchMutex<Option<(Child, Instant)>>>,
+    extra_children: Arc<LatchMutex<HashMap<u64, ManagedChild>>>,
     running: Arc<AtomicBool>,
 ) {
     loop {
         let mut exited_callbacks = Vec::new();
-        let should_exit = {
-            // 固定加锁顺序：先 `ui_child` 后 `extra_children`，杜绝死锁与丢失唤醒竞态。
-            let mut ui_slot = ui_child
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // 固定加锁顺序：先 `ui_child` 后 `extra_children`，杜绝死锁与丢失唤醒竞态。
+        let should_exit = ui_child.with(|ui_slot| {
             if let Some((child, _)) = ui_slot.as_mut() {
                 if !matches!(child.try_wait(), Ok(None)) {
                     *ui_slot = None;
                 }
             }
 
-            let mut guard = extra_children
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let mut finished_ids = Vec::new();
-            for (&id, entry) in guard.iter_mut() {
-                if !matches!(entry.child.try_wait(), Ok(None)) {
-                    finished_ids.push(id);
-                }
-            }
-            for id in finished_ids {
-                if let Some(mut entry) = guard.remove(&id) {
-                    if let Some(on_exit) = entry.on_exit.take() {
-                        exited_callbacks.push(on_exit);
+            extra_children.with(|guard| {
+                let mut finished_ids = Vec::new();
+                for (&id, entry) in guard.iter_mut() {
+                    if !matches!(entry.child.try_wait(), Ok(None)) {
+                        finished_ids.push(id);
                     }
                 }
-            }
-            if ui_slot.is_none() && guard.is_empty() {
-                // 在同时持有两把锁的状态下清除活跃标记，避免与新登记子进程产生丢失唤醒竞态。
-                running.store(false, Ordering::Release);
-                true
-            } else {
-                false
-            }
-        };
+                for id in finished_ids {
+                    if let Some(mut entry) = guard.remove(&id) {
+                        if let Some(on_exit) = entry.on_exit.take() {
+                            exited_callbacks.push(on_exit);
+                        }
+                    }
+                }
+                if ui_slot.is_none() && guard.is_empty() {
+                    // 在同时持有两把锁的状态下清除活跃标记，避免与新登记子进程产生丢失唤醒竞态。
+                    running.store(false, Ordering::Release);
+                    true
+                } else {
+                    false
+                }
+            })
+        });
 
         for cb in exited_callbacks {
             cb();
@@ -418,25 +401,17 @@ mod tests {
     #[test]
     fn exited_ui_child_is_reaped_automatically_without_reactivation() {
         let (dir, server, supervisor) = test_supervisor();
-        {
-            let mut slot = supervisor
-                .ui_child
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let should_spawn = supervisor.ui_child.with(|slot| {
             *slot = Some((spawn_short_lived_child(), Instant::now()));
-            if !supervisor.reaper_running.swap(true, Ordering::AcqRel) {
-                drop(slot);
-                supervisor.spawn_reaper_thread();
-            }
+            !supervisor.reaper_running.swap(true, Ordering::AcqRel)
+        });
+        if should_spawn {
+            supervisor.spawn_reaper_thread();
         }
 
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
-            let ui_empty = supervisor
-                .ui_child
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .is_none();
+            let ui_empty = supervisor.ui_child.with(|slot| slot.is_none());
             if ui_empty && !supervisor.reaper_running.load(Ordering::Acquire) {
                 break;
             }
@@ -444,11 +419,7 @@ mod tests {
         }
 
         assert!(
-            supervisor
-                .ui_child
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .is_none(),
+            supervisor.ui_child.with(|slot| slot.is_none()),
             "短生命周期 ui_child 退出后应由回收线程自动清理，无需再次调用 activate_or_spawn_ui"
         );
         assert!(
@@ -479,6 +450,7 @@ mod tests {
 
         #[cfg(unix)]
         {
+            // SAFETY: 信号 0 仅探测指定 PID 是否存在，不向进程发送任何信号。
             let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
             assert_eq!(rc, -1, "超时被替换的旧 --ui 子进程应已终止且不留僵尸");
             assert_eq!(

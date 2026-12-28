@@ -195,6 +195,7 @@ mod unix {
             return direct;
         }
 
+        // SAFETY: `libc::geteuid` 为无前置条件的只读 POSIX 系统调用，线程安全且无内存安全风险。
         let euid = unsafe { libc::geteuid() };
         let normalized = normalize_unix_dir(data_dir);
         let mut hasher = Sha256::new();
@@ -233,6 +234,7 @@ mod unix {
             // 先确保 `data_dir` 存在，使 `daemon_socket_path` 中的 `canonicalize` 与后续客户端一致。
             fs::create_dir_all(data_dir)?;
             let socket_path = daemon_socket_path(data_dir);
+            // SAFETY: `libc::geteuid` 为无前置条件的只读 POSIX 系统调用，线程安全且无内存安全风险。
             let euid = unsafe { libc::geteuid() };
             let fallback_dir = fallback_tmp_dir(euid);
 
@@ -287,6 +289,7 @@ mod unix {
                 };
 
                 // 强制校验对端有效用户 ID 与当前守护进程一致，阻断跨用户访问。
+                // SAFETY: `libc::geteuid` 为无前置条件的只读 POSIX 系统调用，线程安全且无内存安全风险。
                 let expected_uid = unsafe { libc::geteuid() };
                 if cred.uid() != expected_uid {
                     tracing::warn!(
@@ -319,6 +322,7 @@ mod unix {
 
     pub(super) async fn connect(data_dir: &Path) -> io::Result<IpcStream> {
         let socket_path = daemon_socket_path(data_dir);
+        // SAFETY: `libc::geteuid` 为无前置条件的只读 POSIX 系统调用，线程安全且无内存安全风险。
         let euid = unsafe { libc::geteuid() };
         let fallback_dir = fallback_tmp_dir(euid);
         if socket_path.parent() == Some(fallback_dir.as_path()) {
@@ -369,6 +373,7 @@ mod windows_pipe {
     impl Drop for HandleGuard {
         fn drop(&mut self) {
             if !self.0.is_invalid() {
+                // SAFETY: `self.0` 由 `HandleGuard` 独占所有权且已判非无效，仅在 `Drop` 中关闭一次。
                 let _ = unsafe { CloseHandle(self.0) };
             }
         }
@@ -379,6 +384,7 @@ mod windows_pipe {
     impl Drop for LocalAllocGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
+                // SAFETY: `self.0` 由 Win32 `LocalAlloc` 系列 API 分配并由 `LocalAllocGuard` 独占所有权，此处仅释放一次。
                 unsafe {
                     let _ = LocalFree(Some(HLOCAL(self.0)));
                 }
@@ -427,6 +433,7 @@ mod windows_pipe {
 
     fn query_current_user_sid() -> io::Result<String> {
         let mut token_handle = HANDLE::default();
+        // SAFETY: `GetCurrentProcess()` 返回当前进程伪句柄，`&mut token_handle` 为有效输出指针；成功返回的令牌立即交由 `HandleGuard` 管理。
         unsafe {
             OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_handle)
                 .map_err(|err| io::Error::other(format!("OpenProcessToken 失败: {err}")))?;
@@ -434,6 +441,7 @@ mod windows_pipe {
         let _token_guard = HandleGuard(token_handle);
 
         let mut required_len = 0u32;
+        // SAFETY: 首段调用传入 `None` 缓冲区仅探测 `TokenUser` 所需字节长度，`token_handle` 在 `_token_guard` 存活期内有效。
         let first_res = unsafe {
             GetTokenInformation(token_handle, TokenUser, None, 0, &mut required_len)
         };
@@ -449,6 +457,7 @@ mod windows_pipe {
         }
 
         let mut buffer = vec![0u8; required_len as usize];
+        // SAFETY: `buffer` 已按 `required_len` 分配且独占可写，长度与传入参数严格匹配。
         unsafe {
             GetTokenInformation(
                 token_handle,
@@ -460,14 +469,17 @@ mod windows_pipe {
             .map_err(|err| io::Error::other(format!("读取 TokenUser 失败: {err}")))?;
         }
 
+        // SAFETY: `GetTokenInformation(..., TokenUser, ...)` 已成功将 `TOKEN_USER` 写入 `buffer`，在 `buffer` 存活期间只读解引用合法。
         let token_user = unsafe { &*(buffer.as_ptr() as *const TOKEN_USER) };
         let mut sid_pwstr = PWSTR::null();
+        // SAFETY: `token_user.User.Sid` 位于有效的 `buffer` 内，`&mut sid_pwstr` 为有效输出指针；分配的内存立即交由 `LocalAllocGuard` 释放。
         unsafe {
             ConvertSidToStringSidW(token_user.User.Sid, &mut sid_pwstr)
                 .map_err(|err| io::Error::other(format!("ConvertSidToStringSidW 失败: {err}")))?;
         }
         let _sid_guard = LocalAllocGuard(sid_pwstr.0 as *mut c_void);
 
+        // SAFETY: `ConvertSidToStringSidW` 成功返回的 `sid_pwstr` 指向以 NUL 结尾的有效 UTF-16 字符串，且在 `_sid_guard` 释放前有效。
         unsafe {
             sid_pwstr
                 .to_string()
@@ -485,6 +497,7 @@ mod windows_pipe {
         let sddl_wide: Vec<u16> = sddl.encode_utf16().collect();
 
         let mut sec_desc = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: `sddl_wide` 为以 NUL 结尾的有效 UTF-16 切片，`&mut sec_desc` 为有效输出指针；分配的安全描述符立即交由 `LocalAllocGuard` 释放。
         unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 PCWSTR::from_raw(sddl_wide.as_ptr()),
@@ -510,6 +523,7 @@ mod windows_pipe {
         opts.first_pipe_instance(first_instance)
             .reject_remote_clients(true);
 
+        // SAFETY: `&mut sec_attrs` 指向已初始化的 `SECURITY_ATTRIBUTES`，其 `lpSecurityDescriptor` 在 `_sd_guard` 存活期间保持有效，仅在同步创建管道期间借用。
         unsafe {
             opts.create_with_security_attributes_raw(
                 pipe_name,

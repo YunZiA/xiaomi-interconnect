@@ -117,6 +117,7 @@ mod linux {
                     _ = runtime.wait_for_tray_flash_change() => {
                         let requested = runtime.take_tray_flash_requested();
                         if let Some(tray) = tray.as_mut() {
+                            tray.refresh_locale();
                             if runtime.tray_flash_enabled() {
                                 if requested {
                                     tray.trigger_flash();
@@ -173,6 +174,7 @@ mod windows_loop {
         open_notify: Arc<Notify>,
         quit_notify: Arc<Notify>,
     ) {
+        // SAFETY: `GetCurrentThreadId` 为无前置条件的只读 Win32 线程查询，返回当前主线程 ID 供后台任务跨线程投递消息。
         let main_tid = unsafe { GetCurrentThreadId() };
         let (on_open, on_quit) = make_tray_callbacks(&open_notify, &quit_notify);
         let mut tray = match AppTrayManager::init(on_open, on_quit) {
@@ -195,6 +197,7 @@ mod windows_loop {
                         }
                     }
                     _ = quit_notify.notified() => {
+                        // SAFETY: `main_tid` 为仍在运行 Win32 消息循环的主线程 ID，`WM_APP_QUIT` 为自定义无指针负载消息。
                         unsafe {
                             let _ = PostThreadMessageW(main_tid, WM_APP_QUIT, WPARAM(0), LPARAM(0));
                         }
@@ -202,6 +205,7 @@ mod windows_loop {
                     }
                     res = tokio::signal::ctrl_c() => {
                         if res.is_ok() {
+                            // SAFETY: `main_tid` 为主线程 ID，`WM_APP_QUIT` 为自定义无指针负载消息。
                             unsafe {
                                 let _ = PostThreadMessageW(main_tid, WM_APP_QUIT, WPARAM(0), LPARAM(0));
                             }
@@ -209,11 +213,13 @@ mod windows_loop {
                         }
                     }
                     _ = open_notify.notified() => {
+                        // SAFETY: `main_tid` 为主线程 ID，`WM_APP_OPEN` 为自定义无指针负载消息。
                         unsafe {
                             let _ = PostThreadMessageW(main_tid, WM_APP_OPEN, WPARAM(0), LPARAM(0));
                         }
                     }
                     _ = bridge_rt.wait_for_tray_flash_change() => {
+                        // SAFETY: `main_tid` 为主线程 ID，`WM_APP_FLASH` 为自定义无指针负载消息。
                         unsafe {
                             let _ = PostThreadMessageW(main_tid, WM_APP_FLASH, WPARAM(0), LPARAM(0));
                         }
@@ -232,6 +238,7 @@ mod windows_loop {
                 None => INFINITE,
             };
 
+            // SAFETY: 当前位于 Win32 UI 主线程，`&mut msg` 为有效栈变量；`MsgWaitForMultipleObjects`、`PeekMessageW`、`TranslateMessage` 与 `DispatchMessageW` 均操作本线程消息队列。
             unsafe {
                 let _ = MsgWaitForMultipleObjects(None, false, timeout_ms, QS_ALLINPUT);
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -241,6 +248,7 @@ mod windows_loop {
                         WM_APP_FLASH => {
                             let requested = runtime.take_tray_flash_requested();
                             if let Some(tray) = tray.as_mut() {
+                                tray.refresh_locale();
                                 if runtime.tray_flash_enabled() {
                                     if requested {
                                         tray.trigger_flash();
@@ -383,11 +391,22 @@ mod macos {
         });
     }
 
+    fn dispatch_tray_locale() {
+        DispatchQueue::main().exec_async(|| {
+            MAIN_TRAY.with(|slot| {
+                if let Some(tray) = slot.borrow().as_ref() {
+                    tray.refresh_locale();
+                }
+            });
+        });
+    }
+
     fn stop_macos_app(mtm: MainThreadMarker) {
         let app = NSApplication::sharedApplication(mtm);
         app.stop(None);
         // `NSApplication::stop` 需等待下一条事件才跳出 `run()`，投递空应用事件立刻唤醒；
         // `context` 参数在 AppKit 中固定传 `nil`，直接通过 `msg_send!` 调用避免额外引入 `NSGraphicsContext` 特性。
+        // SAFETY: 已持有 `MainThreadMarker` 确保运行在主线程；选择器签名与 AppKit `NSEvent` 类方法严格一致，空 `context` 指针为官方文档允许值。
         let event: Option<Retained<NSEvent>> = unsafe {
             msg_send![
                 NSEvent::class(),
@@ -478,6 +497,7 @@ mod macos {
                         }
                     }
                     _ = runtime.wait_for_tray_flash_change() => {
+                        dispatch_tray_locale();
                         let requested = runtime.take_tray_flash_requested();
                         if runtime.tray_flash_enabled() {
                             if requested {

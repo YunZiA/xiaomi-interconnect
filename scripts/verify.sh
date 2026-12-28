@@ -5,6 +5,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 target="$(rustc -vV | awk '/^host: / { print $2 }')"
 
 bash scripts/check_arch.sh
+bash scripts/packaging/test_linux_target.sh
 python3 interconnect-sdk/scripts/check_dependencies.py --target "$target" --app-manifest Cargo.toml
 cargo test --locked --all-targets
 bash interconnect-sdk/scripts/verify.sh

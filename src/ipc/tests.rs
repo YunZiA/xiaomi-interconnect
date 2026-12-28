@@ -14,7 +14,9 @@ use crate::application_events::Domain;
 use crate::host::storage::ClipboardRecord;
 use crate::ipc::client::IpcClient;
 use crate::ipc::framing::{read_frame, write_frame};
-use crate::ipc::protocol::{ClientRole, RpcRequest, RpcResponse, WireMessage};
+use crate::ipc::protocol::{
+    account_rpc, cloud_rpc, system_rpc, ClientRole, RpcResponse, WireMessage,
+};
 use crate::ipc::server::IpcServer;
 use crate::ipc::transport::IpcStream;
 use crate::runtime::{runtime_build_id, Runtime};
@@ -79,13 +81,59 @@ impl Drop for IpcTestHarness {
 mod diagnostics;
 
 #[tokio::test]
+async fn direct_send_ipc_rejects_stale_or_implicit_consent_before_opening_files() {
+    use crate::application_api::{DeviceMode, MiShareSendMode, WifiDirectMode};
+    let harness = IpcTestHarness::start().await;
+    let settings = harness.client.settings();
+    let transfer = harness.client.transfer();
+    let generation = harness.client.account().generation();
+    let mode = |device_mode, account_generation| MiShareSendMode::P2pOnly { device_mode, account_generation };
+    let paths = vec![harness.dir.join("unopened-fixture.bin")];
+    let target = Some("AABBCCDD".to_string());
+    let pc = DeviceMode::XiaomiPc;
+    let before = settings.snapshot().device_profile;
+    assert_eq!(transfer.send_files(target.clone(), paths.clone(), mode(pc, generation + 1)).await.err(),
+        Some(AppError::Cancelled));
+    for (device, destination, hint) in [
+        (DeviceMode::XiaomiPad, target.clone(), "身份"),
+        (pc, Some("127.0.0.1".into()), "选择直连目标"),
+        (pc, Some("示例手机".into()), "选择直连目标"),
+    ] {
+        let error = transfer.send_files(destination, paths.clone(), mode(device, generation)).await.err().unwrap();
+        assert!(matches!(&error, AppError::PreconditionFailed(reason) if reason.contains(hint)), "{error:?}");
+    }
+    assert_eq!(transfer.send_files(None, paths.clone(), mode(pc, generation)).await.err(), Some(AppError::InvalidInput));
+    assert_eq!(settings.snapshot().device_profile, before);
+    settings.set_wifi_direct_mode(pc, WifiDirectMode::LanOnly).await.unwrap();
+    let error = transfer.send_files(target.clone(), paths.clone(), mode(pc, generation)).await.err().unwrap();
+    assert!(matches!(&error, AppError::PreconditionFailed(reason) if reason.contains("仅使用局域网")), "{error:?}");
+    assert_eq!(settings.snapshot().device_profile.wifi_direct_mode, WifiDirectMode::LanOnly);
+    assert_eq!(transfer.send_files(target, paths, MiShareSendMode::Auto).await.err(),
+        Some(AppError::Internal("meta_failed".into())));
+    assert!(transfer.list().is_empty());
+}
+
+#[tokio::test]
 async fn device_profile_ipc_keeps_network_consent_scoped_and_never_enrols_on_switch() {
-    use crate::application_api::{DeviceMode, MacBookCredentials, TransferPreferences};
+    use crate::application_api::{
+        DeviceMode, LanReceiverState, MacBookCredentials, TransferPreferences, WifiDirectMode,
+    };
     let harness = IpcTestHarness::start().await;
     let settings = harness.client.settings();
     let initial = settings.snapshot().device_profile;
     assert_eq!(initial.mode, DeviceMode::XiaomiPc);
+    assert_eq!(initial.wifi_direct_mode, WifiDirectMode::ConcurrentOnly);
     assert_eq!(initial.macbook_credentials, MacBookCredentials::SignedOut);
+    assert_eq!(initial.lan_receiver, LanReceiverState::SignedOut);
+    let generation = harness.client.account().generation();
+    assert_eq!(
+        settings.set_lan_receiver(generation, true).await,
+        Err(AppError::Internal("lan_receiver_update_failed".into()))
+    );
+    assert_eq!(
+        settings.enrol_lan_receiver(generation).await,
+        Err(AppError::Internal("lan_receiver_enrolment_failed".into()))
+    );
     assert!(settings.set_device_mode(DeviceMode::MacBook).await.is_err());
     assert!(settings.device_join_code().await.is_err());
     assert!(!settings.is_join_code_current([0; 32]).await.unwrap());
@@ -95,11 +143,17 @@ async fn device_profile_ipc_keeps_network_consent_scoped_and_never_enrols_on_swi
     settings.set_transfer_preferences(initial.mode, protected).await.unwrap();
     settings.set_device_mode(DeviceMode::XiaomiPad).await.unwrap();
     let pad = settings.snapshot();
-    assert!(pad.spoof_as_pad && pad.device_profile.preferences.permits_p2p());
+    // 切换至平板身份后沿用其独立默认不断网策略（ConcurrentOnly），不受电脑身份 LanOnly 覆盖，且不隐式授予切网许可。
+    assert!(pad.spoof_as_pad);
+    assert_eq!(pad.device_profile.wifi_direct_mode, WifiDirectMode::ConcurrentOnly);
+    assert!(pad.device_profile.preferences.allow_cross_network);
+    assert!(pad.device_profile.preferences.prevent_wifi_switch);
+    assert!(!pad.device_profile.preferences.permits_p2p());
     assert!(settings.set_transfer_preferences(initial.mode, initial.preferences).await.is_err());
     settings.set_spoof_as_pad(false).await.unwrap();
     let restored = settings.snapshot().device_profile;
     assert_eq!(restored.mode, initial.mode);
+    assert_eq!(restored.wifi_direct_mode, WifiDirectMode::LanOnly);
     assert_eq!(restored.preferences, protected);
     assert!(!restored.confirm_network_switch);
     assert!(!harness.dir.join("identities").exists());
@@ -680,10 +734,11 @@ async fn qr_login_disconnect_from_ui_window_close_aborts_daemon_poll() {
         &WireMessage::Request {
             id: 1,
             trace: None,
-            op: RpcRequest::AccountQrLoginStart {
+            op: account_rpc::QrLoginStart {
                 session_id: 99,
                 generation,
-            },
+            }
+            .into(),
         },
     )
     .await
@@ -704,10 +759,11 @@ async fn qr_login_disconnect_from_ui_window_close_aborts_daemon_poll() {
         &WireMessage::Request {
             id: 2,
             trace: None,
-            op: RpcRequest::AccountQrLoginWait {
+            op: account_rpc::QrLoginWait {
                 session_id: 99,
                 generation,
-            },
+            }
+            .into(),
         },
     )
     .await
@@ -852,7 +908,7 @@ async fn out_of_order_cloud_snapshot_commits_ignore_stale_write_seq() {
     // 模拟乱序到达：write_seq=2 先提交，随后 write_seq=1 到达，服务端必须拒绝旧序号覆盖。
     harness
         .ipc
-        .request_async(RpcRequest::CloudSaveSnapshot {
+        .call_async(cloud_rpc::SaveSnapshot {
             uid: "fixture-user".into(),
             generation,
             write_seq: 2,
@@ -862,7 +918,7 @@ async fn out_of_order_cloud_snapshot_commits_ignore_stale_write_seq() {
         .unwrap();
     harness
         .ipc
-        .request_async(RpcRequest::CloudSaveSnapshot {
+        .call_async(cloud_rpc::SaveSnapshot {
             uid: "fixture-user".into(),
             generation,
             write_seq: 1,
@@ -907,7 +963,7 @@ async fn reconnected_ui_client_can_save_cloud_snapshot_after_previous_writes() {
     // 模拟首个 UI 实例已写入到较高序号（如 20）。
     harness
         .ipc
-        .request_async(RpcRequest::CloudSaveSnapshot {
+        .call_async(cloud_rpc::SaveSnapshot {
             uid: "fixture-user".into(),
             generation,
             write_seq: 20,
@@ -926,7 +982,7 @@ async fn reconnected_ui_client_can_save_cloud_snapshot_after_previous_writes() {
     restarted_ui_snapshot.user_id = "fixture-user".into();
     restarted_ui_snapshot.synced_at_ms = 3000;
     second_ipc
-        .request_async(RpcRequest::CloudSaveSnapshot {
+        .call_async(cloud_rpc::SaveSnapshot {
             uid: "fixture-user".into(),
             generation,
             write_seq: 1,
@@ -947,7 +1003,7 @@ async fn reconnected_ui_client_can_save_cloud_snapshot_after_previous_writes() {
     stale_old_ui_snapshot.synced_at_ms = 2500;
     harness
         .ipc
-        .request_async(RpcRequest::CloudSaveSnapshot {
+        .call_async(cloud_rpc::SaveSnapshot {
             uid: "fixture-user".into(),
             generation,
             write_seq: 99,
@@ -1068,7 +1124,7 @@ async fn open_mishare_send_rpc_broadcasts_to_connected_ui_and_activates() {
     let expected = vec![PathBuf::from("/tmp/live-send.zip")];
     harness.activated.store(false, Ordering::SeqCst);
     launcher
-        .request_async(RpcRequest::OpenMiShareSend {
+        .call_async(system_rpc::OpenMiShareSend {
             paths: expected.clone(),
         })
         .await
@@ -1083,4 +1139,77 @@ async fn open_mishare_send_rpc_broadcasts_to_connected_ui_and_activates() {
         harness.activated.load(Ordering::SeqCst),
         "OpenMiShareSend RPC 应触发唤醒主界面回调"
     );
+}
+
+#[tokio::test]
+async fn wifi_direct_mode_advanced_settings_and_self_test_roundtrip_over_ipc() {
+    use crate::application_api::{
+        DeviceMode, NetworkAdvancedSettings, WifiDirectMode, WifiSelfTestPhase,
+    };
+
+    let harness = IpcTestHarness::start().await;
+    let settings = harness.client.settings();
+    let initial = settings.snapshot().device_profile;
+    assert_eq!(initial.mode, DeviceMode::XiaomiPc);
+
+    settings
+        .set_wifi_direct_mode(DeviceMode::XiaomiPc, WifiDirectMode::LanOnly)
+        .await
+        .expect("切换为仅使用局域网模式应成功");
+    assert_eq!(
+        settings.snapshot().device_profile.wifi_direct_mode,
+        WifiDirectMode::LanOnly
+    );
+
+    settings
+        .set_wifi_direct_mode(DeviceMode::XiaomiPc, WifiDirectMode::AllowSwitch)
+        .await
+        .expect("切换为允许切换网络模式应成功");
+    assert_eq!(
+        settings.snapshot().device_profile.wifi_direct_mode,
+        WifiDirectMode::AllowSwitch
+    );
+
+    // 非当前激活身份的写入必须被服务端拒绝，防止串写其他身份策略。
+    assert!(
+        settings
+            .set_wifi_direct_mode(DeviceMode::XiaomiPad, WifiDirectMode::LanOnly)
+            .await
+            .is_err()
+    );
+
+    let custom_advanced = NetworkAdvancedSettings {
+        prefer_lan_when_concurrent: false,
+        adaptive_rate_limit: false,
+        prioritize_mirror: true,
+    };
+    settings
+        .set_network_advanced_settings(DeviceMode::XiaomiPc, custom_advanced)
+        .await
+        .expect("保存高级网络设置应成功");
+    assert_eq!(
+        settings.snapshot().device_profile.network_advanced,
+        custom_advanced
+    );
+
+    // 阶段 1 静态自检与取消接口通过强类型 IPC 往返。
+    let stage1 = harness
+        .client
+        .diagnostics()
+        .run_wifi_self_test(false)
+        .await
+        .expect("执行阶段 1 静态自检应成功");
+    assert!(stage1.stage >= 1);
+    assert!(!stage1.steps.is_empty());
+
+    let cancelled = harness
+        .client
+        .diagnostics()
+        .cancel_wifi_self_test()
+        .await
+        .expect("取消无线网卡自检应成功");
+    assert!(matches!(
+        cancelled.phase,
+        WifiSelfTestPhase::Cancelled | WifiSelfTestPhase::Idle | WifiSelfTestPhase::Stage1Ready
+    ));
 }

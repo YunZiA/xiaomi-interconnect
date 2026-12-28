@@ -13,6 +13,7 @@ pub fn ensure_com_initialized() {
             return;
         }
         // `S_FALSE` / `RPC_E_CHANGED_MODE` 说明本线程已初始化，忽略即可。
+        // SAFETY: `CoInitializeEx(None, COINIT_MULTITHREADED)` 为线程局部 COM MTA 套间初始化调用，无外部指针依赖，且通过 `thread_local!` 保证每线程至多调用一次。
         let hr = unsafe {
             windows::Win32::System::Com::CoInitializeEx(
                 None,

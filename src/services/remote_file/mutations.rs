@@ -8,7 +8,12 @@ impl RemoteFileService {
         let dev_id_owned = canonical_peer_key(raw_device_id);
         let device_id = dev_id_owned.as_str();
         let norm = Self::checked_remote_file_path(remote_dir)?;
-        let state_opt = self.devices.read().unwrap().get(device_id).cloned();
+        let state_opt = self
+            .session
+            .read()?
+            .devices
+            .get(device_id)
+            .map(|ctx| ctx.state.clone());
         let mut created_remote = false;
 
         if let Some(state) = &state_opt {
@@ -72,7 +77,12 @@ impl RemoteFileService {
         let dev_id_owned = canonical_peer_key(raw_device_id);
         let device_id = dev_id_owned.as_str();
         let norm = Self::checked_remote_file_path(remote_path)?;
-        let state_opt = self.devices.read().unwrap().get(device_id).cloned();
+        let state_opt = self
+            .session
+            .read()?
+            .devices
+            .get(device_id)
+            .map(|ctx| ctx.state.clone());
         let mut deleted = false;
         if let Some(state) = &state_opt {
             if let Some(mount_root) = &state.local_mount_path {
@@ -134,7 +144,12 @@ impl RemoteFileService {
         }
 
         // 2. 若已挂载原生 SMB 目录
-        let state_opt = self.devices.read().unwrap().get(device_id).cloned();
+        let state_opt = self
+            .session
+            .read()?
+            .devices
+            .get(device_id)
+            .map(|ctx| ctx.state.clone());
         if let Some(state) = &state_opt {
             if let Some(mount_root) = &state.local_mount_path {
                 let src = Self::resolve_mount_target(mount_root, &norm);
@@ -187,7 +202,12 @@ impl RemoteFileService {
         let remote_path = Self::checked_remote_file_path(&format!("{norm_dir}/{file_name}"))?;
         let size = local_file.metadata().map(|m| m.len()).unwrap_or(0);
 
-        let state_opt = self.devices.read().unwrap().get(device_id).cloned();
+        let state_opt = self
+            .session
+            .read()?
+            .devices
+            .get(device_id)
+            .map(|ctx| ctx.state.clone());
         let mut uploaded = false;
 
         if let Some(state) = &state_opt {

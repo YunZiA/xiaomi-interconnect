@@ -21,13 +21,13 @@ use crate::{
         wlan_rpc::WlanRpcSession,
     },
     wire::kcp::{XiaomiKcpListener, XiaomiKcpSession},
-    util::lock_policy::lock_required,
+    util::lock_policy::CriticalMutex,
 };
 use anyhow::{ensure, Context, Result};
 use std::{
     io::ErrorKind,
     net::SocketAddr,
-    sync::{Arc, Mutex, atomic::{AtomicU8, Ordering}},
+    sync::{Arc, atomic::{AtomicU8, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -36,7 +36,7 @@ pub(super) struct WlanGeneration {
     pub(super) endpoint: Option<SocketAddr>,
     pub(super) listener_error: Option<String>,
     pub(super) auth: Arc<AuthenticatedGeneration>,
-    advertiser: Mutex<Option<ContinuityAdvertiser>>,
+    advertiser: CriticalMutex<Option<ContinuityAdvertiser>>,
     advertising_index: AtomicU8,
 }
 
@@ -101,7 +101,7 @@ impl WlanGeneration {
                 endpoint,
                 listener_error,
                 auth,
-                advertiser: Mutex::new(advertiser),
+                advertiser: CriticalMutex::new(advertiser, "WLAN mDNS 广播器"),
                 advertising_index: AtomicU8::new(advertising_index),
             }),
             listener,
@@ -118,7 +118,7 @@ impl WlanGeneration {
         // 网络握手不持有共享身份锁，否则双向同时连接会互相阻塞。
         let paths = self.auth.paths.clone();
         let mut stores = IdentityStores::load_for_generation(paths, &self.auth.identity, stop.clone())?;
-        let device_name = lock_required(&self.auth.published, "运行代次身份属性")?.0.clone();
+        let device_name = self.auth.published.lock()?.0.clone();
         let result = accept_authenticated_for_services(
             session,
             &self.auth.identity,
@@ -131,7 +131,7 @@ impl WlanGeneration {
             &inner.registry,
         );
         stop.check()?;
-        lock_required(&self.auth.stores, "运行代次可信存储")?.reload_from_disk(&self.auth.identity)?;
+        self.auth.stores.lock()?.reload_from_disk(&self.auth.identity)?;
         result
     }
 
@@ -146,7 +146,7 @@ impl WlanGeneration {
         stop.check()?;
         let paths = self.auth.paths.clone();
         let mut stores = IdentityStores::load_for_generation(paths, &self.auth.identity, stop.clone())?;
-        let device_name = lock_required(&self.auth.published, "运行代次身份属性")?.0.clone();
+        let device_name = self.auth.published.lock()?.0.clone();
         let result = connect_authenticated_for_peer_tracked(
             endpoint,
             &self.auth.identity,
@@ -160,12 +160,14 @@ impl WlanGeneration {
             &|| task.authenticating(),
         );
         stop.check()?;
-        lock_required(&self.auth.stores, "运行代次可信存储")?.reload_from_disk(&self.auth.identity)?;
+        self.auth.stores.lock()?.reload_from_disk(&self.auth.identity)?;
         result
     }
 
     pub(super) fn stop(&self) {
-        self.advertiser.lock().unwrap().take();
+        self.advertiser.teardown(|slot| {
+            slot.take();
+        });
     }
 
     pub(super) fn refresh(
@@ -194,7 +196,7 @@ impl WlanGeneration {
         for specification in inner.registry.specifications() {
             config.extensions.extend(specification.mdns_extensions.into_iter().map(|record| (record.tag, record.payload)));
         }
-        let mut advertiser = self.advertiser.lock().unwrap();
+        let mut advertiser = self.advertiser.lock()?;
         stop.check()?;
         if advertiser.as_mut().is_some_and(|current| current.update(&config, inner.host.as_ref()).is_ok()) {
             return Ok(());
@@ -212,7 +214,7 @@ impl WlanGeneration {
     /// 后台网卡信息或业务服务在代次启动后变化时可即时同步至 `auth.published`，已连接会话仅在实质字段变化时重发。
     fn refresh_periodic(&self, inner: &EngineInner, stop: &StopToken) -> Result<()> {
         stop.check()?;
-        let snapshot = lock_required(&inner.host_snapshot, "宿主身份快照")?.clone();
+        let snapshot = inner.host_snapshot.lock()?.clone();
         ensure!(
             snapshot
                 .account
@@ -325,7 +327,7 @@ impl EngineInner {
         ensure!(self.host.allow_peer_connect(&peer), "宿主拒绝对端连接");
         if let Some(task) = task { task.authenticated(&peer); }
         let sessions = {
-            let lifecycle = self.lifecycle.lock().unwrap();
+            let lifecycle = self.lock_lifecycle()?;
             ensure!(
                 lifecycle.generation == generation && lifecycle.state == EngineState::Running,
                 "认证所属运行代次已结束"
@@ -359,10 +361,10 @@ impl EngineInner {
             };
             while !stop.is_stopped() && sessions.is_active() {
                 ensure!(
-                    lock_required(&wlan.auth.stores, "运行代次可信存储")?.contains_verified_peer(connection.peer()),
+                    wlan.auth.stores.lock()?.contains_verified_peer(connection.peer()),
                     "已认证 WLAN 对端的可信凭据已失效"
                 );
-                let local_info = lock_required(&wlan.auth.published, "运行代次身份属性")?.1.clone();
+                let local_info = wlan.auth.published.lock()?.1.clone();
                 let publications = if message_center_root && router.topic_ready() {
                     registration.claim_topics()
                 } else {
@@ -387,7 +389,7 @@ impl EngineInner {
                     stop.check()?;
                     match update {
                         crate::session::NetworkingUpdate::RemoteAdvKey(key) => {
-                            lock_required(&wlan.auth.stores, "运行代次可信存储")?.record_authenticated_adv_key(
+                            wlan.auth.stores.lock()?.record_authenticated_adv_key(
                                 &wlan.auth.identity, connection.peer(), key,
                             )?;
                         }
@@ -920,6 +922,7 @@ impl P2pServices for EngineP2pServices {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
     use crate::{
         domain::service::BusinessServiceInfo,
         identity::{

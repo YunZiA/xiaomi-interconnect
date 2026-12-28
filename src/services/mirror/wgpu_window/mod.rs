@@ -139,9 +139,14 @@ impl MirrorWgpuWindowHandle {
                 let (lock, cvar) = &*au_queue_dec;
                 loop {
                     let aus = {
-                        let mut guard = lock.lock().unwrap();
+                        let Ok(mut guard) = lock.lock() else {
+                            break;
+                        };
                         while guard.0.is_empty() && !guard.1 {
-                            guard = cvar.wait(guard).unwrap();
+                            let Ok(next_guard) = cvar.wait(guard) else {
+                                return;
+                            };
+                            guard = next_guard;
                         }
                         if guard.1 || !alive_dec.load(Ordering::Acquire) {
                             break;
@@ -212,7 +217,9 @@ impl MirrorWgpuWindowHandle {
         }
 
         let (lock, cvar) = &*self.au_queue;
-        let mut guard = lock.lock().unwrap();
+        let Ok(mut guard) = lock.lock() else {
+            return false;
+        };
         if is_keyframe && !guard.0.is_empty() {
             // 新关键帧到达时立即丢弃尚未解码的旧帧，避免积压帧抬高玻璃到玻璃延迟。
             guard.0.clear();
@@ -501,6 +508,7 @@ fn run_subprocess_platform_window(
                     if let Some(mtm) = MainThreadMarker::new() {
                         let app = NSApplication::sharedApplication(mtm);
                         app.stop(None);
+                        // SAFETY: 已在主线程持有 `MainThreadMarker`，按 AppKit `NSEvent` 类方法签名构造合成事件以立即唤醒 `app.run()` 退出循环。
                         let event: Option<Retained<NSEvent>> = unsafe {
                             msg_send![
                                 NSEvent::class(),

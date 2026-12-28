@@ -145,6 +145,7 @@ impl SocketBusinessDispatch for GenerationDispatch {
 struct P2pAdapter {
     dispatch: Arc<GenerationDispatch>,
     worker: ChannelSocketWorker,
+    p2p_policy: Arc<interconnect_core::sdk::P2pPolicy>,
 }
 
 impl P2pServices for P2pAdapter {
@@ -230,18 +231,19 @@ impl Runtime {
             Arc::new(P2pAdapter {
                 dispatch,
                 worker: socket_worker,
+                p2p_policy: self.p2p_policy.clone(),
             }),
             inline_business,
         )
     }
 
     pub(super) fn p2p_client(&self) -> anyhow::Result<P2pClient> {
-        let slot = self.p2p_client.lock().unwrap_or_else(|e| e.into_inner());
-        let client = slot
-            .as_ref()
+        let generation = self
+            .transport
+            .current_generation()
             .ok_or_else(|| anyhow::anyhow!("SDK 业务代次尚未装配"))?;
-        client.stop_token().check()?;
-        Ok(client.clone())
+        generation.p2p_client.stop_token().check()?;
+        Ok(generation.p2p_client.clone())
     }
 }
 
@@ -259,12 +261,14 @@ mod clipboard_stream_tests {
     fn transfer_keepalive_requires_a_cast_on_the_same_peer_and_generation() {
         let host = PluginHost::new("fixture-host");
         let sessions = host.begin_session_generation();
+        let p2p_policy = Arc::new(interconnect_core::sdk::P2pPolicy::default());
         let adapter = P2pAdapter {
             dispatch: Arc::new(GenerationDispatch {
                 host: host.clone(),
                 sessions: sessions.clone(),
             }),
             worker: Arc::new(|_| panic!("不应打开数据通道")),
+            p2p_policy: p2p_policy.clone(),
         };
         let endpoint = "192.0.2.1:12345".parse().unwrap();
         let peer =
@@ -275,6 +279,23 @@ mod clipboard_stream_tests {
         assert!(!adapter.renew_on_keepalive("fixture:CrossFileShare"));
         assert!(adapter.renew_on_keepalive("fixture:cast"));
         assert!(!adapter.shared_link_active(Some(&peer), endpoint));
+        // 同对端物理直连共享租约由 SDK `P2pPolicy::has_other_shared_peer_lease` 排除自身计数判定，
+        // `shared_link_active` 仅反映独立应用层会话（如投屏），避免单会话自身租约将 35s 空闲释放延长至 30 分钟。
+        let lease1 = p2p_policy.acquire_peer_link_lease(peer.short_id, endpoint);
+        assert!(!adapter.shared_link_active(Some(&peer), endpoint));
+        assert!(!p2p_policy.has_other_shared_peer_lease(Some(&peer), endpoint, 1));
+        assert!(p2p_policy.has_other_shared_peer_lease(Some(&peer), endpoint, 0));
+        let lease2 = p2p_policy.acquire_peer_link_lease(peer.short_id, endpoint);
+        assert!(p2p_policy.has_other_shared_peer_lease(Some(&peer), endpoint, 1));
+        assert!(!p2p_policy.has_other_shared_peer_lease(
+            Some(&other),
+            "192.0.2.2:12345".parse().unwrap(),
+            0
+        ));
+        drop(lease2);
+        assert!(!p2p_policy.has_other_shared_peer_lease(Some(&peer), endpoint, 1));
+        drop(lease1);
+        assert!(!p2p_policy.has_other_shared_peer_lease(Some(&peer), endpoint, 0));
         let operation = host
             .cast
             .begin_operation(&["AABBCCDD"], &Default::default());

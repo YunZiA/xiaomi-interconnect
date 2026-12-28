@@ -364,7 +364,8 @@ pub(crate) fn finalize_inbound_part_file(
 /// 互传入站通道的异常退出守卫：若通道在完成前断开，负责清理残留 `.part` 文件并将任务标为失败。
 pub(crate) struct MishareInboundFinalizer {
     pub(crate) context: std::sync::Arc<FileTransferEngine>,
-    pub(crate) shared_meta: std::sync::Arc<std::sync::Mutex<(String, String, usize)>>,
+    pub(crate) shared_meta:
+        std::sync::Arc<crate::host::lock_policy::LatchMutex<(String, String, usize)>>,
     pub(crate) received_bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// 只有兼容 TCP 通道使用外置临时文件，原生流自行管理下载目录中的文件。
     pub(crate) temp_file_path: Option<PathBuf>,
@@ -390,9 +391,7 @@ impl Drop for MishareInboundFinalizer {
         }
         let (tid, fname, expected) = self
             .shared_meta
-            .lock()
-            .map(|guard| (guard.0.clone(), guard.1.clone(), guard.2))
-            .unwrap_or_else(|_| (String::new(), String::new(), 0));
+            .with(|guard| (guard.0.clone(), guard.1.clone(), guard.2));
         let received = self
             .received_bytes
             .load(std::sync::atomic::Ordering::SeqCst);
@@ -431,7 +430,7 @@ pub(crate) fn spawn_express_data_socket_receiver(
     data_port: u16,
     transport_key: [u8; 32],
     temp_file_path: PathBuf,
-    shared_meta: std::sync::Arc<std::sync::Mutex<(String, String, usize)>>,
+    shared_meta: std::sync::Arc<crate::host::lock_policy::LatchMutex<(String, String, usize)>>,
     stream_id_store: std::sync::Arc<std::sync::atomic::AtomicI32>,
     eof_reached: std::sync::Arc<std::sync::atomic::AtomicBool>,
     received_bytes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -502,12 +501,8 @@ pub(crate) fn spawn_express_data_socket_receiver(
                     let _ = std::fs::remove_file(&temp_file_path);
                     break;
                 }
-                let cancelled = shared_meta
-                    .lock()
-                    .map(|guard| {
-                        context.is_cancelled(&guard.0)
-                    })
-                    .unwrap_or(false);
+                let tid_for_cancel = shared_meta.with(|guard| guard.0.clone());
+                let cancelled = context.is_cancelled(&tid_for_cancel);
                 if cancelled {
                     tracing::info!(
                         %peer_addr,
@@ -586,30 +581,30 @@ pub(crate) fn spawn_express_data_socket_receiver(
                                             );
                                             if last_report_at.elapsed() >= Duration::from_millis(50) {
                                                 last_report_at = std::time::Instant::now();
-                                                if let Ok(guard) = shared_meta.lock() {
-                                                    let (tid, fname, tot) = &*guard;
-                                                    context.report_progress(
-                                                        tid,
-                                                        fname,
-                                                        extracted_bytes as i64,
-                                                        (*tot).max(extracted_bytes) as i64,
-                                                        false,
-                                                    );
-                                                }
+                                                let (tid, fname, tot) = shared_meta.with(|guard| {
+                                                    (guard.0.clone(), guard.1.clone(), guard.2)
+                                                });
+                                                context.report_progress(
+                                                    &tid,
+                                                    &fname,
+                                                    extracted_bytes as i64,
+                                                    tot.max(extracted_bytes) as i64,
+                                                    false,
+                                                );
                                             }
                                             tracing::trace!(%peer_addr, chunk_len = chunk.len(), extracted_bytes, "Wrote ExpressData streamlet chunk");
                                         } else {
                                             flush_and_close(&mut extracted_file);
-                                            if let Ok(guard) = shared_meta.lock() {
-                                                let (tid, fname, tot) = &*guard;
-                                                context.report_progress(
-                                                    tid,
-                                                    fname,
-                                                    extracted_bytes as i64,
-                                                    (*tot).max(extracted_bytes) as i64,
-                                                    false,
-                                                );
-                                            }
+                                            let (tid, fname, tot) = shared_meta.with(|guard| {
+                                                (guard.0.clone(), guard.1.clone(), guard.2)
+                                            });
+                                            context.report_progress(
+                                                &tid,
+                                                &fname,
+                                                extracted_bytes as i64,
+                                                tot.max(extracted_bytes) as i64,
+                                                false,
+                                            );
                                             let stream_id = stream_id_store
                                                 .load(std::sync::atomic::Ordering::SeqCst);
                                             tracing::info!(
@@ -661,7 +656,7 @@ mod tests {
     #[test]
     fn valid_express_data_before_confirmation_never_reaches_disk() {
         use std::io::Write;
-        use std::sync::{Arc, Mutex, atomic::{AtomicBool, AtomicI32, AtomicUsize}};
+        use std::sync::{Arc, atomic::{AtomicBool, AtomicI32, AtomicUsize}};
         let root = std::env::temp_dir().join(format!("express-admission-fixture-{}", uuid::Uuid::new_v4()));
         let engine = Arc::new(FileTransferEngine::new(&root, &root));
         let part = root.join("fixture.part");
@@ -671,7 +666,7 @@ mod tests {
         let key = [0x42u8; 32];
         let worker = spawn_express_data_socket_receiver(
             engine, listener, addr.port(), key, part.clone(),
-            Arc::new(Mutex::new(("fixture".into(), "fixture.bin".into(), 13))),
+            Arc::new(crate::host::lock_policy::LatchMutex::new(("fixture".into(), "fixture.bin".into(), 13))),
             Arc::new(AtomicI32::new(1)), Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicUsize::new(0)), gate.clone(), || true,
         ).unwrap();

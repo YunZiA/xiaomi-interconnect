@@ -4,6 +4,24 @@ use crate::gpui_app::store::test_support::TestBackend;
 use gpui::TestAppContext;
 
 #[gpui::test]
+fn locked_gallery_never_starts_an_upload_or_prompts_for_files(cx: &mut TestAppContext) {
+    let backend = TestBackend::new();
+    let (page, cx) = cx.add_window_view(|_, cx| {
+        let services =
+            ViewServices::with_snapshot(backend.client.clone(), AppSnapshot::default(), cx);
+        services.update_cloud(cx, false, |snapshot| snapshot.lock_content());
+        CloudGalleryView::new(services, cx)
+    });
+    cx.run_until_parked();
+    page.update(cx, |page, cx| {
+        assert!(!page.can_upload(cx));
+        page.prompt_and_upload_cloud_media(cx);
+        assert!(page.busy_message(cx).is_none());
+    });
+    assert!(!cx.did_prompt_for_paths());
+}
+
+#[gpui::test]
 fn empty_tabs_and_long_album_names_respect_the_page_edges(cx: &mut TestAppContext) {
     let backend = TestBackend::new();
     let (view, cx) = cx.add_window_view(|_, cx| {
@@ -161,5 +179,109 @@ fn gallery_reuses_index_and_builds_only_visible_grid_rows(cx: &mut TestAppContex
                 .file_id,
             "example-0"
         );
+    });
+}
+
+#[gpui::test]
+fn trash_purge_requires_independent_dialog_and_blocks_double_click_deletion(
+    cx: &mut TestAppContext,
+) {
+    let backend = TestBackend::new();
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let services =
+            ViewServices::with_snapshot(backend.client.clone(), AppSnapshot::default(), cx);
+        services.update_cloud(cx, false, |snapshot| {
+            snapshot.synced_at_ms = 1;
+            snapshot.deleted_medias = vec![CloudMediaView {
+                file_id: "trash-example-1".into(),
+                file_name: "IMG_EXAMPLE_001.jpg".into(),
+                media_type: "image".into(),
+                size: 2_450_000,
+                date_taken: 1_700_000_000_000,
+                delete_time: 1_700_000_000_000,
+                tag: "tag-1".into(),
+                ..Default::default()
+            }];
+        });
+        let mut page = CloudGalleryView::new(services, cx);
+        page.gallery_subtab = CloudGalleryTab::Trash;
+        page
+    });
+    cx.simulate_resize(gpui::size(px(1000.), px(640.)));
+    cx.run_until_parked();
+
+    // 连续两次点击回收站卡片原位「永久删除」按钮：
+    // 第一次打开独立确认弹窗；第二次落在遮罩上关闭弹窗，绝不会直接删除数据。
+    let purge_btn = cx.debug_bounds("gal-trash-purge-0").unwrap();
+    cx.simulate_click(purge_btn.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("gal-purge-dialog").is_some());
+    cx.simulate_click(purge_btn.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("gal-purge-dialog").is_none());
+    view.read_with(cx, |view, cx| {
+        assert!(view.purged_file_ids.is_empty());
+        assert_eq!(view.cloud_snapshot(cx).deleted_medias.len(), 1);
+    });
+
+    // 再次点击「永久删除」打开独立弹窗，核验预览区、文件名与取消/确认按钮均已呈现。
+    cx.simulate_click(purge_btn.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("gal-purge-dialog").is_some());
+    assert!(cx.debug_bounds("gal-purge-preview").is_some());
+    assert!(cx.debug_bounds("gal-purge-cancel").is_some());
+    assert!(cx.debug_bounds("gal-purge-confirm").is_some());
+    view.read_with(cx, |view, cx| {
+        assert_eq!(
+            view.pending_purge_media
+                .as_ref()
+                .map(|m| m.file_name.as_str()),
+            Some("IMG_EXAMPLE_001.jpg")
+        );
+        assert!(view.purged_file_ids.is_empty());
+        assert_eq!(view.cloud_snapshot(cx).deleted_medias.len(), 1);
+    });
+
+    // 点击「取消」关闭弹窗，不执行删除。
+    let cancel = cx.debug_bounds("gal-purge-cancel").unwrap();
+    cx.simulate_click(cancel.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("gal-purge-dialog").is_none());
+    view.read_with(cx, |view, _| {
+        assert!(view.pending_purge_media.is_none());
+        assert!(view.purged_file_ids.is_empty());
+    });
+
+    // 从回收站灯箱点击「永久删除」：按 Esc 仅关闭确认弹窗，保留灯箱上下文且不执行删除。
+    view.update(cx, |view, cx| {
+        view.lightbox_media_id = Some("trash-example-1".into());
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let lb_purge = cx.debug_bounds("lightbox-action-purge").unwrap();
+    cx.simulate_click(lb_purge.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("gal-purge-dialog").is_some());
+    view.update_in(cx, |view, window, cx| {
+        assert!(view.handle_escape(window, cx));
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("gal-purge-dialog").is_none());
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.lightbox_media_id.as_deref(), Some("trash-example-1"));
+        assert!(view.purged_file_ids.is_empty());
+    });
+
+    // 再次打开确认弹窗并点击「永久删除」确认按钮，才真正触发永久删除。
+    let lb_purge = cx.debug_bounds("lightbox-action-purge").unwrap();
+    cx.simulate_click(lb_purge.center(), Default::default());
+    cx.run_until_parked();
+    let confirm = cx.debug_bounds("gal-purge-confirm").unwrap();
+    cx.simulate_click(confirm.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("gal-purge-dialog").is_none());
+    view.read_with(cx, |view, _| {
+        assert!(view.pending_purge_media.is_none());
+        assert_eq!(view.purged_file_ids, vec!["trash-example-1"]);
     });
 }

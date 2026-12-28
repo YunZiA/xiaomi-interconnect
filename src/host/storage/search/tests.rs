@@ -1,6 +1,6 @@
 use super::*;
+use crate::host::lock_policy::CriticalMutex;
 use crate::host::storage::ClipboardRecord;
-use std::sync::Mutex;
 
 #[test]
 fn every_lowercase_substring_survives_candidate_filtering() {
@@ -21,7 +21,9 @@ fn every_lowercase_substring_survives_candidate_filtering() {
 
 #[test]
 fn migration_is_lazy_and_deletion_removes_search_data() {
-    let db = Database { conn: Mutex::new(Connection::open_in_memory().unwrap()) };
+    let db = Database {
+        conn: CriticalMutex::new(Connection::open_in_memory().unwrap(), "SQLite 数据库连接"),
+    };
     db.connection().unwrap().execute_batch("PRAGMA foreign_keys=ON").unwrap();
     db.init().unwrap();
     let insert = |content: &str, favorite| db.add_record(&ClipboardRecord {

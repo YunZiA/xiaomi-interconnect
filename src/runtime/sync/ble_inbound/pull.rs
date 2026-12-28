@@ -7,18 +7,17 @@ use super::adv_state::{
 };
 use super::identity_refresh::{cached_peer_wlan_state, device_info_sync_gate, DeviceInfoRefresh};
 use crate::continuity::sdk::host_adapter::HostAdapter;
+use crate::host::lock_policy::{CacheMutex, LatchMutex};
 use crate::services::clipboard::ble_priority::{ClipboardPriority, UrgentClipboardGuard};
 use crate::services::clipboard::ble_gatt::{ClipboardGattSession, ClipboardPullCredentials, ClipboardPullHooks, ClipboardPullRequest, ClipboardPullResult};
 use crate::runtime::sync::ble_poll_scheduler::{IdlePollTracker, InterruptedLatestPull, LatestPull};
 use crate::runtime::sync::devices::peer_did_for_short_id_in_account;
-use crate::runtime::sync::{is_same_lan_subnet, load_peer_d2d_key};
+use crate::runtime::sync::{is_same_lan_subnet, load_peer_d2d_key, ServiceGeneration};
 use crate::runtime::{Runtime, XiaomiInboundClipboardEvent};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-
-/// 投屏子路由协商活跃窗口；此期间让出同一设备的 BLE/Wi-Fi 射频通道，避免抢占连接。
 
 /// 允许连续偶发 GATT 传输失败的次数上限；达到阈值才撤销设备级 BLE 已认证状态。
 const BLE_TRANSIENT_FAILURE_THRESHOLD: u8 = 3;
@@ -95,16 +94,17 @@ fn should_drop_ble_authenticated(
 /// 只启动当前广播事件的拉取；设备忙时不消费事件，由周期调度补拉。
 pub(super) fn spawn_advertised_clipboard_pull(
     runtime: Arc<Runtime>,
+    service_gen: Arc<ServiceGeneration>,
     adapter: Arc<interconnect_core::sdk::ble::BleSessionManager>,
     priority: &Arc<ClipboardPriority>,
     admission: &BleAdmission,
     device_id: &str,
     cached_keys: Arc<tokio::sync::Mutex<Vec<([u8; 32], String)>>>,
-    last_polled_text: Arc<std::sync::Mutex<HashMap<String, PolledClipboardRecord>>>,
-    states: Arc<std::sync::Mutex<AdvertisementStates>>,
-    active: Arc<std::sync::Mutex<HashSet<String>>>,
+    last_polled_text: Arc<CacheMutex<HashMap<String, PolledClipboardRecord>>>,
+    states: Arc<CacheMutex<AdvertisementStates>>,
+    active: Arc<LatchMutex<HashSet<String>>>,
     pending_urgent: &mut HashMap<String, UrgentClipboardGuard>,
-    consecutive_failures: Arc<std::sync::Mutex<HashMap<String, u8>>>,
+    consecutive_failures: Arc<CacheMutex<HashMap<String, u8>>>,
     poll_retry_tx: tokio::sync::mpsc::UnboundedSender<PollWake>,
     load_d2d_keys: fn(&std::path::Path) -> HashMap<String, ([u8; 32], u32)>,
 ) {
@@ -121,14 +121,12 @@ pub(super) fn spawn_advertised_clipboard_pull(
         return;
     }
     let device_key = device_id.to_ascii_uppercase();
-    let Some(endpoint) = states.lock().ok().and_then(|states| {
-        states
-            .entries
-            .get(&device_key)?
-            .pull
-            .as_ref()
-            .map(|pull| pull.target_endpoint.clone())
-    }) else {
+    let Some(endpoint) = states
+        .lock()
+        .entries
+        .get(&device_key)
+        .and_then(|state| state.pull.as_ref().map(|pull| pull.target_endpoint.clone()))
+    else {
         return;
     };
     if !admission.can_connect(&runtime, device_id, &endpoint) {
@@ -150,8 +148,7 @@ pub(super) fn spawn_advertised_clipboard_pull(
     };
     let Some((pull, generation)) = states
         .lock()
-        .ok()
-        .and_then(|mut states| states.begin_pull(device_id, std::time::Instant::now()))
+        .begin_pull(device_id, std::time::Instant::now())
     else {
         return;
     };
@@ -202,7 +199,7 @@ pub(super) fn spawn_advertised_clipboard_pull(
             Some((id.uid.clone(), info.trusted_group.as_ref()?.encode_to_vec()))
         });
         let keys = cached_keys.lock().await.clone();
-        let topics = ble_topic_services(&runtime, stop.clone(), identity, peer_did.as_deref(), d2d_keys.as_ref());
+        let topics = ble_topic_services(&runtime, &service_gen, stop.clone(), identity, peer_did.as_deref(), d2d_keys.as_ref());
         let result = ClipboardGattSession::fetch_long_text(
             adapter,
             pull.target_endpoint.clone(),
@@ -244,9 +241,7 @@ pub(super) fn spawn_advertised_clipboard_pull(
             .as_ref()
             .is_err_and(crate::services::clipboard::ble_gatt::is_clipboard_poll_preempted)
         {
-            if let Ok(mut states) = states.lock() {
-                states.interrupt_pull(&pull.device_id, generation);
-            }
+            states.lock().interrupt_pull(&pull.device_id, generation);
             tracing::debug!(target_endpoint = %pull.target_endpoint, "BLE advertised clipboard retry yielded to a newer event");
             drop(slot);
             let _ = poll_retry_tx.send(PollWake::Advertisement);
@@ -255,12 +250,9 @@ pub(super) fn spawn_advertised_clipboard_pull(
         if let Ok(_) = &result {
             consecutive_failures
                 .lock()
-                .unwrap()
                 .remove(&pull.device_id.to_ascii_uppercase());
         }
-        let Ok(mut states) = states.lock() else {
-            return;
-        };
+        let mut states = states.lock();
         let enabled = runtime.clipboard_sync_enabled();
         let outcome = match &result {
             Ok(text) if !text.is_empty() && enabled => PullOutcome::Text(text),
@@ -277,14 +269,12 @@ pub(super) fn spawn_advertised_clipboard_pull(
         };
         match result {
             Ok(text) if !text.is_empty() && enabled && changed => {
-                if let Ok(mut last) = last_polled_text.lock() {
-                    remember_polled_clipboard(
-                        &mut last,
-                        &pull.device_id,
-                        Some(i32::from(pull.sequence_id)),
-                        &text,
-                    );
-                }
+                remember_polled_clipboard(
+                    &mut last_polled_text.lock(),
+                    &pull.device_id,
+                    Some(i32::from(pull.sequence_id)),
+                    &text,
+                );
                 tracing::info!(target_endpoint = %pull.target_endpoint, text_len = text.len(), "Successfully fetched and decrypted long text via GATT!");
                 runtime.handle_xiaomi_clipboard_event(&stop, XiaomiInboundClipboardEvent {
                     kind: "text".to_string(),
@@ -325,24 +315,24 @@ pub(super) fn spawn_advertised_clipboard_pull(
 }
 
 /// 设备当前是否已建立 WLAN（KCP/MessageCenter）会话。
-pub(super) fn has_wlan_session(runtime: &Runtime, device_id: &str) -> bool {
-    runtime
-        .transport
-        .connected_xiaomi_devices
-        .lock()
-        .unwrap()
-        .contains(&device_id.trim().to_ascii_uppercase())
+pub(super) fn has_wlan_session(service_gen: &ServiceGeneration, device_id: &str) -> bool {
+    service_gen.peers.read().is_ok_and(|peers| {
+        peers
+            .connected_xiaomi_devices
+            .contains(&device_id.trim().to_ascii_uppercase())
+    })
 }
 
 /// 周期兜底拉取间隔：无 WLAN 会话且本机不支持 BLE 5.0 扩展广播（如 macOS）时缩短周期，
 /// 已有 WLAN 会话或支持扩展广播且连续空轮询时按阶梯退避，并在连续失败时自动退避。
 pub(super) fn periodic_pull_interval(
     runtime: &Runtime,
+    service_gen: &ServiceGeneration,
     device_id: &str,
-    consecutive_failures: &std::sync::Mutex<HashMap<String, u8>>,
+    consecutive_failures: &CacheMutex<HashMap<String, u8>>,
     idle_polls: &IdlePollTracker,
 ) -> Duration {
-    let has_wlan = has_wlan_session(runtime, device_id);
+    let has_wlan = has_wlan_session(service_gen, device_id);
     let (status, _) = runtime.transport.ble_roles.snapshot();
     let extended_advertising = match status {
         interconnect_core::driver_api::BleStatus::Running { capabilities, .. }
@@ -353,7 +343,6 @@ pub(super) fn periodic_pull_interval(
     };
     let failures = consecutive_failures
         .lock()
-        .unwrap()
         .get(&device_id.trim().to_ascii_uppercase())
         .copied()
         .unwrap_or(0);
@@ -372,6 +361,7 @@ pub(super) fn periodic_pull_interval(
 /// `00150323` 交换（UI「刷新状态」按钮使用）；任务启动即消费该标记。
 pub(super) fn spawn_ble_clipboard_pull(
     runtime: Arc<Runtime>,
+    service_gen: Arc<ServiceGeneration>,
     adapter: Arc<interconnect_core::sdk::ble::BleSessionManager>,
     priority: &Arc<ClipboardPriority>,
     admission: &BleAdmission,
@@ -379,7 +369,7 @@ pub(super) fn spawn_ble_clipboard_pull(
     pull: &LatestPull,
     started_at: std::time::Instant,
     cached_keys: Arc<tokio::sync::Mutex<Vec<([u8; 32], String)>>>,
-    last_text: Arc<std::sync::Mutex<HashMap<String, PolledClipboardRecord>>>,
+    last_text: Arc<CacheMutex<HashMap<String, PolledClipboardRecord>>>,
     successful: Arc<
         tokio::sync::Mutex<HashMap<String, (interconnect_core::driver_api::BleEndpoint, String)>>,
     >,
@@ -388,10 +378,10 @@ pub(super) fn spawn_ble_clipboard_pull(
             HashMap<interconnect_core::driver_api::BlePeripheralId, std::time::Instant>,
         >,
     >,
-    active: Arc<std::sync::Mutex<HashSet<String>>>,
-    states: Arc<std::sync::Mutex<AdvertisementStates>>,
+    active: Arc<LatchMutex<HashSet<String>>>,
+    states: Arc<CacheMutex<AdvertisementStates>>,
     learned_d2d: Arc<tokio::sync::Mutex<HashMap<String, ([u8; 32], u32)>>>,
-    consecutive_failures: Arc<std::sync::Mutex<HashMap<String, u8>>>,
+    consecutive_failures: Arc<CacheMutex<HashMap<String, u8>>>,
     idle_polls: Arc<IdlePollTracker>,
     last_device_info_sync: Arc<DeviceInfoRefresh>,
     force_info_sync: bool,
@@ -418,13 +408,12 @@ pub(super) fn spawn_ble_clipboard_pull(
     let Some(slot) = PullSlot::acquire(&active, device_id) else {
         return false;
     };
-    let Some((generation, opaque_signature)) = states.lock().ok().map(|states| {
+    let (generation, opaque_signature) = {
+        let states = states.lock();
         (
             states.generation(device_id),
             states.opaque_signature(device_id).map(|sig| sig.to_vec()),
         )
-    }) else {
-        return false;
     };
     let interrupted = InterruptedLatestPull {
         device_id: device_id.to_owned(),
@@ -482,7 +471,7 @@ pub(super) fn spawn_ble_clipboard_pull(
         }
         let mut learned_adv_key: Option<[u8; 32]> = None;
         let d2d_keys = d2d.map(|(key, _)| crate::continuity::auth::d2d_cipher::DirectionalD2dKeys::from_shared_session_key(key));
-        let topics = ble_topic_services(&runtime, stop.clone(), identity, peer_did.as_deref(), d2d_keys.as_ref());
+        let topics = ble_topic_services(&runtime, &service_gen, stop.clone(), identity, peer_did.as_deref(), d2d_keys.as_ref());
         let raw_result = ClipboardGattSession::fetch_long_text_with_key_and_device_info(
             Arc::clone(&adapter),
             target_endpoint.clone(),
@@ -502,7 +491,7 @@ pub(super) fn spawn_ble_clipboard_pull(
                 local_device_info,
                 sync_device_info: &device_info_sync_gate(
                     force_info_sync,
-                    || has_wlan_session(&runtime, &device_id),
+                    || has_wlan_session(&service_gen, &device_id),
                     last_sync_at.map(|last| last.elapsed()),
                     || cached_peer_wlan_state(&runtime, &device_id, &data_dir),
                 ),
@@ -573,31 +562,13 @@ pub(super) fn spawn_ble_clipboard_pull(
                         succ_guard.remove(&device_id);
                         succ_guard.remove(&legacy_upper);
                     }
-                    consecutive_failures.lock().unwrap().remove(&legacy_upper);
-                    runtime
-                        .transport
-                        .ble_device_endpoints
-                        .lock()
-                        .unwrap()
-                        .remove(&legacy_upper);
-                    runtime
-                        .transport
-                        .ble_authenticated_devices
-                        .lock()
-                        .unwrap()
-                        .remove(&legacy_upper);
-                    runtime
-                        .transport
-                        .ble_clipboard_peers
-                        .lock()
-                        .unwrap()
-                        .remove(&legacy_upper);
-                    runtime
-                        .transport
-                        .ble_learned_d2d
-                        .lock()
-                        .unwrap()
-                        .remove(&legacy_upper);
+                    consecutive_failures.lock().remove(&legacy_upper);
+                    if let Ok(mut peers) = service_gen.peers.write() {
+                        peers.ble_device_endpoints.remove(&legacy_upper);
+                        peers.ble_authenticated_devices.remove(&legacy_upper);
+                        peers.ble_clipboard_peers.remove(&legacy_upper);
+                        peers.ble_learned_d2d.remove(&legacy_upper);
+                    }
                 }
                 let effective_peer_did = peer_did
                     .as_deref()
@@ -611,11 +582,10 @@ pub(super) fn spawn_ble_clipboard_pull(
                 let commit = stop.with_running(|| {
                     anyhow::ensure!(can_connect(), "剪贴板拉取所属身份代次已撤销");
                     if let Some(new_d2d) = maybe_new_d2d {
-                        runtime
-                            .transport
+                        service_gen
+                            .peers
+                            .write()?
                             .ble_learned_d2d
-                            .lock()
-                            .unwrap()
                             .insert(canonical_id.clone(), new_d2d);
                         if let Some(did) = effective_peer_did {
                             crate::runtime::sync::save_peer_d2d_key(
@@ -623,11 +593,10 @@ pub(super) fn spawn_ble_clipboard_pull(
                             );
                         }
                     } else if let Some(existing_d2d) = d2d {
-                        runtime
-                            .transport
+                        service_gen
+                            .peers
+                            .write()?
                             .ble_learned_d2d
-                            .lock()
-                            .unwrap()
                             .insert(canonical_id.clone(), existing_d2d);
                     }
                     let peer_display_name = maybe_peer_info
@@ -689,7 +658,7 @@ pub(super) fn spawn_ble_clipboard_pull(
                             .unwrap_or_default()
                             .as_millis() as i64;
                         if valid_wlan {
-                            if let Some(disc) = runtime.transport.discovery.lock().unwrap().as_ref() {
+                            if let Some(disc) = service_gen.discovery.as_ref() {
                                 disc.update_device_wlan_endpoint(
                                     &actual_id,
                                     &peer_info.device_name,
@@ -698,11 +667,10 @@ pub(super) fn spawn_ble_clipboard_pull(
                                 );
                             }
                         } else {
-                            runtime
-                                .transport
+                            service_gen
+                                .peers
+                                .write()?
                                 .connected_xiaomi_devices
-                                .lock()
-                                .unwrap()
                                 .remove(&actual_id);
                         }
                         let account_uid = identity.map(|identity| identity.uid.as_str());
@@ -777,24 +745,19 @@ pub(super) fn spawn_ble_clipboard_pull(
                             },
                         );
                     }
-                    consecutive_failures.lock().unwrap().remove(&canonical_id);
-                    let newly_authenticated = runtime
-                        .transport
-                        .ble_authenticated_devices
-                        .lock()
-                        .unwrap()
-                        .insert(canonical_id.clone());
-                    let newly_clipboard_ready = runtime
-                        .transport
-                        .ble_clipboard_peers
-                        .lock()
-                        .unwrap()
-                        .insert(canonical_id.clone());
+                    consecutive_failures.lock().remove(&canonical_id);
+                    let (newly_authenticated, newly_clipboard_ready) = {
+                        let mut peers = service_gen.peers.write()?;
+                        (
+                            peers.ble_authenticated_devices.insert(canonical_id.clone()),
+                            peers.ble_clipboard_peers.insert(canonical_id.clone()),
+                        )
+                    };
                     if newly_authenticated || newly_clipboard_ready {
                         runtime.changes.notify(crate::application_events::Domain::Device);
                     }
-                    let account_hash = *runtime.account.same_account_hash.lock().unwrap();
-                    if let Some(discovery) = &*runtime.transport.discovery.lock().unwrap() {
+                    let account_hash = *runtime.account.same_account_hash.lock()?;
+                    if let Some(discovery) = service_gen.discovery.as_ref() {
                         let already_known = discovery
                             .get_discovered()
                             .iter()
@@ -856,11 +819,10 @@ pub(super) fn spawn_ble_clipboard_pull(
                         .admitted_type(&runtime, &canonical_id, &next_endpoint)
                         .is_some()
                     {
-                        runtime
-                            .transport
+                        service_gen
+                            .peers
+                            .write()?
                             .ble_device_endpoints
-                            .lock()
-                            .unwrap()
                             .insert(canonical_id.clone(), next_endpoint.clone());
                     }
                     Ok(next_endpoint)
@@ -886,6 +848,8 @@ pub(super) fn spawn_ble_clipboard_pull(
                 }));
                 return;
             }
+            // 适配器还在处理建连，本次未获得可用链路，不能据此撤销已有认证或封禁端点。
+            Err(err) if err.is::<interconnect_core::driver_api::GattConnectPending>() => return,
             Err(err) => {
                 let still_connected = adapter.is_endpoint_connected(&target_endpoint).await;
                 if !can_connect() { return; }
@@ -893,7 +857,7 @@ pub(super) fn spawn_ble_clipboard_pull(
                     crate::services::clipboard::ble_gatt::is_clipboard_peer_disconnected(&err);
                 let device_key = device_id.to_ascii_uppercase();
                 let drop_auth = should_drop_ble_authenticated(
-                    &mut consecutive_failures.lock().unwrap(),
+                    &mut consecutive_failures.lock(),
                     &device_key,
                     false,
                     peer_disconnected,
@@ -902,23 +866,16 @@ pub(super) fn spawn_ble_clipboard_pull(
                 if drop_auth {
                     let removed = stop.with_running(|| {
                         anyhow::ensure!(can_connect(), "剪贴板拉取所属身份代次已撤销");
-                        let removed = runtime
-                            .transport
-                            .ble_authenticated_devices
-                            .lock()
-                            .unwrap()
-                            .remove(&device_key);
-                        let clipboard_removed = runtime.transport.ble_clipboard_peers.lock().unwrap().remove(&device_key);
+                        let mut peers = service_gen.peers.write()?;
+                        let removed = peers.ble_authenticated_devices.remove(&device_key);
+                        let clipboard_removed = peers.ble_clipboard_peers.remove(&device_key);
                         Ok(removed || clipboard_removed)
                     });
                     if removed.unwrap_or(false) {
                         runtime.changes.notify(crate::application_events::Domain::Device);
                     }
-                    let still_advertised = runtime
-                        .transport
+                    let still_advertised = service_gen
                         .discovery
-                        .lock()
-                        .unwrap()
                         .as_ref()
                         .is_some_and(|disc| {
                             disc.get_discovered()
@@ -941,15 +898,11 @@ pub(super) fn spawn_ble_clipboard_pull(
                 if !runtime.clipboard_sync_enabled() {
                     return;
                 }
-                let Ok(mut states) = states.lock() else {
-                    return;
-                };
+                let mut states = states.lock();
                 if !states.is_current(&device_id, generation, opaque_signature.as_deref()) {
                     return;
                 }
-                let Ok(mut last) = last_text.lock() else {
-                    return;
-                };
+                let mut last = last_text.lock();
                 if record_polled_clipboard_with_backoff(
                     &mut last,
                     &idle_polls,
@@ -993,7 +946,14 @@ pub(super) fn spawn_ble_clipboard_pull(
     });
     true
 }
-fn ble_topic_services(runtime: &Arc<Runtime>, stop: interconnect_core::driver_api::StopToken, identity: Option<&crate::continuity::identity::cert_enrol::DeviceIdentity>, peer_did: Option<&str>, keys: Option<&crate::continuity::auth::d2d_cipher::DirectionalD2dKeys>) -> crate::services::clipboard::ble_gatt::BleTopicServices {
+fn ble_topic_services(
+    runtime: &Arc<Runtime>,
+    service_gen: &ServiceGeneration,
+    stop: interconnect_core::driver_api::StopToken,
+    identity: Option<&crate::continuity::identity::cert_enrol::DeviceIdentity>,
+    peer_did: Option<&str>,
+    keys: Option<&crate::continuity::auth::d2d_cipher::DirectionalD2dKeys>,
+) -> crate::services::clipboard::ble_gatt::BleTopicServices {
     let host = runtime.plugin_host.clone();
     // 只有当前账号可信存储中与本次连接密钥及 DID 完全相同的记录，才能构造快连 Topic 身份。
     let cached_peer = identity.zip(peer_did).zip(keys).and_then(|((identity, did), keys)| {
@@ -1004,7 +964,12 @@ fn ble_topic_services(runtime: &Arc<Runtime>, stop: interconnect_core::driver_ap
     crate::services::clipboard::ble_gatt::BleTopicServices {
         stop,
         registry: runtime.engine.topics().clone(),
-        p2p: runtime.p2p_client().ok(),
+        p2p: service_gen
+            .p2p_client
+            .stop_token()
+            .check()
+            .ok()
+            .map(|()| service_gen.p2p_client.clone()),
         notify: host.notify_trans.clone(),
         legacy_topic: Arc::new(move |service, peer, payload| {
             if host.registry.contains(service) && !host.registry.is_enabled(service) {

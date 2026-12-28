@@ -7,6 +7,7 @@ mod tests;
 use super::{ControlCenterModal, TextInput, TextInputEvent, WorkspacePage};
 use crate::application_api::{LogLevel, LogReport, LogRole, LogSettings};
 use crate::gpui_app::{components::reset_scroll, store::Confirmable};
+use crate::i18n::{current_locale, tr, Locale};
 use gpui::{AppContext, Context, Entity, PathPromptOptions, Task, Window};
 use presentation::Line;
 use std::time::Duration;
@@ -48,9 +49,13 @@ pub(super) struct LogPanel {
 impl LogPanel {
     pub(super) fn new(cx: &mut Context<ControlCenterModal>) -> Self {
         let search = cx.new(|cx| {
-            TextInput::new(cx, "搜索事件、模块或追踪号", false)
-                .with_horizontal_scroll()
-                .with_tab_index(1)
+            TextInput::new_localized(
+                cx,
+                || tr("搜索事件、模块或追踪号", "Search events, modules, or trace IDs"),
+                false,
+            )
+            .with_horizontal_scroll()
+            .with_tab_index(1)
         });
         cx.subscribe(&search, |this, _, _: &TextInputEvent, cx| {
             this.logs.page = 0;
@@ -205,14 +210,17 @@ impl ControlCenterModal {
             let _ = this.update(cx, |view, cx| {
                 view.logs.writing = false;
                 let message = match (action, result) {
-                    (Action::Save(_), Ok(())) => "日志设置已保存",
+                    (Action::Save(_), Ok(())) => tr("日志设置已保存", "Log settings saved"),
                     (Action::Clear, Ok(())) => {
                         view.logs.lines.clear();
                         view.logs.expanded = None;
                         view.logs.page = 0;
-                        "已清理本地日志"
+                        tr("已清理本地日志", "Local logs cleared")
                     }
-                    (_, Err(_)) => "操作失败，请检查数据目录权限和可用空间",
+                    (_, Err(_)) => tr(
+                        "操作失败，请检查数据目录权限和可用空间",
+                        "Operation failed; check data directory permissions and free space",
+                    ),
                 };
                 view.show_toast(message, cx);
                 view.watch_logs(cx);
@@ -233,7 +241,13 @@ impl ControlCenterModal {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("选择脱敏诊断包的保存目录".into()),
+            prompt: Some(
+                tr(
+                    "选择脱敏诊断包的保存目录",
+                    "Choose a folder to save the diagnostic bundle",
+                )
+                .into(),
+            ),
         });
         let client = self.client.clone();
         let snapshot = self.snapshot(cx);
@@ -245,11 +259,20 @@ impl ControlCenterModal {
                         .export_logs(&snapshot, paths[0].clone())
                         .await
                     {
-                        Ok(path) => Some(format!("诊断包已保存至 {}", path.display())),
-                        Err(_) => Some("导出失败，请检查目录权限和可用空间".into()),
+                        Ok(path) => Some(match current_locale() {
+                            Locale::ZhCn => format!("诊断包已保存至 {}", path.display()),
+                            Locale::EnUs => format!("Diagnostic bundle saved to {}", path.display()),
+                        }),
+                        Err(_) => Some(
+                            tr(
+                                "导出失败，请检查目录权限和可用空间",
+                                "Export failed; check folder permissions and free space",
+                            )
+                            .into(),
+                        ),
                     }
                 }
-                Ok(Err(_)) => Some("无法选择保存目录".into()),
+                Ok(Err(_)) => Some(tr("无法选择保存目录", "Unable to choose save folder").into()),
                 _ => None,
             };
             let _ = this.update(cx, |view, cx| {

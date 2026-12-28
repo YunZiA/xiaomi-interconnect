@@ -3,9 +3,11 @@
 use super::*;
 use crate::application_api::{AppSnapshot, DeviceInfo, MiShareTransferView, TransferPhase};
 use crate::gpui_app::store::test_support::TestBackend;
+use crate::gpui_app::views::mishare_window::MiShareConfirmWindow;
 use gpui::{point, px, size, FileDropEvent, MouseButton, TestAppContext, VisualTestContext};
 use std::time::Duration;
 
+mod direct;
 mod snap;
 
 fn assert_cards_extend_behind_corners(cx: &mut VisualTestContext) {
@@ -96,6 +98,11 @@ fn mishare_shows_compact_cards_responsive_columns_and_routes_clicks_and_drops(
         let toggle = cx.debug_bounds("mishare-device-toggle").unwrap();
         assert!(toggle.left() > cx.debug_bounds("page-title").unwrap().right());
         assert!(toggle.right() < cx.debug_bounds("page-actions").unwrap().left());
+        let direct = cx.debug_bounds("mishare-direct").unwrap();
+        let directory = cx.debug_bounds("mishare-open-dl-dir").unwrap();
+        assert!(cx.debug_bounds("mishare-strip-next").unwrap().right() < direct.left());
+        assert!(direct.right() < directory.left());
+        assert!(directory.right() <= cx.debug_bounds("page-tools").unwrap().right() + px(1.0));
         assert!(cx.debug_bounds("mishare-strip-prev").is_some());
         assert!(cx.debug_bounds("mishare-strip-next").is_some());
         assert!(cx.debug_bounds("device-card-2").is_none());
@@ -1054,4 +1061,205 @@ fn mishare_external_send_rejects_directory_only_and_logged_out_state(cx: &mut Te
     });
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[gpui::test]
+fn mishare_offline_device_blocks_click_and_drop_without_triggering_send(cx: &mut TestAppContext) {
+    let temp_file = std::env::temp_dir().join(format!(
+        "xi-mishare-offline-{}.txt",
+        uuid::Uuid::new_v4().simple()
+    ));
+    std::fs::write(&temp_file, "demo").expect("创建离线测试文件");
+
+    let backend = TestBackend::new();
+    let (root, cx) = cx.add_window_view(|_, cx| workspace(&backend, 2, cx));
+    root.update(cx, |root, cx| {
+        root.update_snapshot(Domain::Device, cx, |snapshot| {
+            snapshot.devices[0].connection_state = "offline".into();
+        });
+    });
+    cx.run_until_parked();
+
+    // 离线设备卡片点击不触发文件选择器，也不改变当前选中设备。
+    let offline_send = cx.debug_bounds("mishare-send-0").unwrap().center();
+    cx.simulate_click(offline_send, Default::default());
+    cx.run_until_parked();
+    assert!(!cx.did_prompt_for_paths());
+    root.read_with(cx, |root, cx| {
+        assert_eq!(
+            root.mishare.read(cx).selected_device_for_test(),
+            Some("example-0")
+        );
+    });
+
+    // 先切换到在线设备，验证点击或拖放到离线设备不会抢占目标或消耗暂存文件。
+    let online_send = cx.debug_bounds("mishare-send-1").unwrap().center();
+    cx.simulate_click(online_send, Default::default());
+    cx.run_until_parked();
+    assert!(cx.did_prompt_for_paths());
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+
+    root.update(cx, |root, cx| {
+        root.open_mishare_send(vec![temp_file.clone()], cx);
+    });
+    cx.run_until_parked();
+    let offline_card = cx.debug_bounds("device-card-0").unwrap().center();
+    cx.simulate_click(offline_card, Default::default());
+    cx.run_until_parked();
+    root.read_with(cx, |root, cx| {
+        assert_eq!(root.mishare.read(cx).pending_send_count_for_test(), 1);
+        assert_eq!(
+            root.mishare.read(cx).selected_device_for_test(),
+            Some("example-1")
+        );
+    });
+
+    cx.simulate_event(FileDropEvent::Entered {
+        position: offline_card,
+        paths: Default::default(),
+    });
+    cx.simulate_event(FileDropEvent::Submit {
+        position: offline_card,
+    });
+    cx.run_until_parked();
+    root.read_with(cx, |root, cx| {
+        assert_eq!(root.mishare.read(cx).pending_send_count_for_test(), 1);
+        assert_eq!(
+            root.mishare.read(cx).selected_device_for_test(),
+            Some("example-1")
+        );
+    });
+
+    let _ = std::fs::remove_file(&temp_file);
+}
+
+#[gpui::test]
+fn mishare_direct_warning_wraps_without_truncating_on_narrow_viewport(cx: &mut TestAppContext) {
+    let backend = TestBackend::new();
+    backend.client.system().shutdown();
+    let (_, cx) = cx.add_window_view(|_, cx| {
+        let snapshot = AppSnapshot {
+            logged_in: true,
+            cross_device_flow_enabled: true,
+            ..Default::default()
+        };
+        let services = ViewServices::with_snapshot(backend.client.clone(), snapshot, cx);
+        crate::gpui_app::views::mishare::MiShareView::new(services, cx)
+    });
+    cx.simulate_resize(size(px(720.0), px(420.0)));
+    cx.run_until_parked();
+
+    let direct = cx.debug_bounds("mishare-direct").unwrap().center();
+    cx.simulate_click(direct, Default::default());
+    cx.run_until_parked();
+    let wide_warning = cx.debug_bounds("mishare-direct-warning").unwrap();
+
+    // 收窄至 280px 视图后，直连断网风险提示不再单行截断，而是自然折行并撑高横幅。
+    cx.simulate_resize(size(px(280.0), px(420.0)));
+    cx.run_until_parked();
+
+    let narrow_banner = cx.debug_bounds("mishare-pending-send-banner").unwrap();
+    let narrow_warning = cx.debug_bounds("mishare-direct-warning").unwrap();
+    assert!(narrow_banner.size.height >= px(52.0));
+    assert!(narrow_warning.bottom() <= narrow_banner.bottom());
+    assert!(narrow_warning.size.height > wide_warning.size.height);
+}
+
+fn confirm_window(
+    sender_name: String,
+    cx: &mut TestAppContext,
+) -> (gpui::Entity<MiShareConfirmWindow>, &mut VisualTestContext) {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    cx.add_window_view(|window, cx| {
+        MiShareConfirmWindow::new(
+            "示例报告.pdf".into(),
+            1024,
+            sender_name,
+            None,
+            None,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            window.window_handle(),
+            true,
+            false,
+            false,
+            None,
+            cx,
+        )
+    })
+}
+
+#[gpui::test]
+fn mishare_confirm_window_keeps_size_visible_beside_long_sender(cx: &mut TestAppContext) {
+    let (_view, window) = confirm_window("示例手机".repeat(20), cx);
+    let mut size_width = None;
+    for width in [360.0, 340.0] {
+        window.simulate_resize(size(px(width), px(156.0)));
+        window.run_until_parked();
+        let sender = window.debug_bounds("mishare-confirm-sender").unwrap();
+        let file_size = window.debug_bounds("mishare-confirm-size").unwrap();
+        assert_eq!(file_size.left() - sender.right(), px(8.0));
+        assert_eq!(file_size.top(), sender.top());
+        assert!(file_size.right() <= px(width - 16.0));
+        assert_eq!(
+            file_size.size.width,
+            *size_width.get_or_insert(file_size.size.width)
+        );
+    }
+}
+
+#[gpui::test]
+fn mishare_confirm_window_retains_failed_state_without_closing(cx: &mut TestAppContext) {
+    use crate::gpui_app::views::mishare_window::confirm_window::ConfirmPhase;
+
+    let save_dir = std::env::temp_dir();
+    let missing_file = save_dir.join(format!(
+        "xi-confirm-missing-{}.bin",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let (view, win_cx) = confirm_window("示例手机".into(), cx);
+    win_cx.simulate_resize(size(px(380.0), px(180.0)));
+    win_cx.run_until_parked();
+
+    // 1. 打开不存在的已接收文件时，不静默关窗，而是保留失败结果页与重试打开入口。
+    view.update(win_cx, |win, cx| {
+        win.open_completed_path_for_test(missing_file.clone(), save_dir.clone(), cx);
+    });
+    win_cx.run_until_parked();
+    view.read_with(win_cx, |win, _| {
+        assert!(matches!(
+            win.phase_for_test(),
+            ConfirmPhase::Failed {
+                saved_path: Some(_),
+                ..
+            }
+        ));
+    });
+    assert!(win_cx.debug_bounds("mishare-confirm-failed-reason").is_some());
+    assert!(win_cx.debug_bounds("mishare-failed-open-dir").is_some());
+    assert!(win_cx.debug_bounds("mishare-failed-view-records").is_some());
+    assert!(win_cx.debug_bounds("mishare-failed-retry-open").is_some());
+    assert!(win_cx.debug_bounds("mishare-failed-close").is_some());
+
+    // 2. 传输失败态（无本地文件）不显示重试打开，仍保留打开目录、查看记录与关闭。
+    view.update(win_cx, |win, cx| {
+        win.enter_failed_for_test("连接已中断".into(), None, save_dir.clone(), cx);
+    });
+    win_cx.run_until_parked();
+    assert!(win_cx.debug_bounds("mishare-confirm-failed-reason").is_some());
+    assert!(win_cx.debug_bounds("mishare-failed-open-dir").is_some());
+    assert!(win_cx.debug_bounds("mishare-failed-view-records").is_some());
+    assert!(win_cx.debug_bounds("mishare-failed-retry-open").is_none());
+    let close_btn = win_cx
+        .debug_bounds("mishare-failed-close")
+        .unwrap()
+        .center();
+
+    // 3. 只有用户主动点击关闭时才移除窗口。
+    win_cx.simulate_click(close_btn, Default::default());
+    win_cx.run_until_parked();
+    assert!(cx.update(|app| app.windows().is_empty()));
 }

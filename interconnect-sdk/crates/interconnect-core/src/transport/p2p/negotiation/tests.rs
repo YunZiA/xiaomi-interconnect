@@ -1,0 +1,667 @@
+use super::*;
+use crate::driver_api::{
+    wifi_p2p::{P2pAssociation, P2pCapabilities, P2pJoinConfig, WifiConnectionState},
+    StopToken,
+};
+use std::net::SocketAddr;
+use std::sync::Mutex;
+
+struct MockDriver(WifiConnectionState);
+
+impl WifiP2pDriver for MockDriver {
+    fn capabilities(&self) -> P2pCapabilities {
+        P2pCapabilities {
+            join_legacy_ap: true,
+            discover_group: true,
+            host_autonomous_go: false,
+        }
+    }
+
+    fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
+        Some(WifiInterfaceInfo {
+            state: self.0,
+            ..Default::default()
+        })
+    }
+
+    fn join_group(&self, _: &P2pJoinConfig, _: StopToken) -> anyhow::Result<P2pAssociation> {
+        anyhow::bail!("mock only tests negotiation")
+    }
+}
+
+/// 将测试用地址文本解析为 `SocketAddr`；非法字面量会使测试失败。
+fn addr(value: &str) -> SocketAddr {
+    value.parse().expect("socket address")
+}
+
+/// 确认 RFC 1918 私网、RFC 6598 CGNAT 与同子网直连被视为局域网，而 P2P、外网、链路本地与 IPv6 不计入。
+#[test]
+fn lan_addresses_are_recognised() {
+    use crate::host_api::LocalInterfaceInfo;
+
+    assert!(addr_is_lan(addr("192.168.2.131:44523")));
+    assert!(addr_is_lan(addr("10.1.2.3:1234")));
+    assert!(addr_is_lan(addr("100.64.0.1:44523")));
+    assert!(addr_is_lan(addr("100.127.255.254:44523")));
+    assert!(!addr_is_lan(addr("100.63.255.254:44523")));
+    assert!(!addr_is_lan(addr("100.128.0.1:44523")));
+    assert!(!addr_is_lan(addr("192.168.49.1:44523")));
+    assert!(!addr_is_lan(addr("8.8.8.8:53")));
+    assert!(!addr_is_lan(addr("169.254.10.1:1234")));
+    assert!(!addr_is_lan(addr("[fe80::1]:1234")));
+    assert!(is_wifi_p2p_go_addr(addr("192.168.49.1:44523")));
+    assert!(is_wifi_p2p_go_addr(addr("192.168.49.88:52117")));
+    assert!(!is_wifi_p2p_go_addr(addr("192.168.43.1:52117")));
+    assert!(!is_wifi_p2p_go_addr(addr("192.168.1.1:52117")));
+    assert!(!is_wifi_p2p_go_addr(addr("127.0.0.1:52117")));
+    assert!(!is_wifi_p2p_go_addr(addr("192.0.2.1:52117")));
+
+    let campus_ifaces = [
+        LocalInterfaceInfo {
+            name: "eth0".into(),
+            address: "198.51.100.10".parse().unwrap(),
+            netmask: "255.255.255.0".parse().unwrap(),
+            running: true,
+            point_to_point: false,
+        },
+        LocalInterfaceInfo {
+            name: "wlan0".into(),
+            address: "10.1.10.5".parse().unwrap(),
+            netmask: "255.255.255.0".parse().unwrap(),
+            running: true,
+            point_to_point: false,
+        },
+    ];
+    // 校园网公网段同子网直连 -> 局域网；非同子网公网 -> 非局域网。
+    assert!(endpoint_on_local_lan(
+        addr("198.51.100.20:52117"),
+        &campus_ifaces
+    ));
+    assert!(!endpoint_on_local_lan(
+        addr("8.8.8.8:52117"),
+        &campus_ifaces
+    ));
+    // 企业/校园网有线与无线跨 VLAN 内网（RFC1918 / CGNAT）仍视为局域网，避免误触发 P2P 切网。
+    assert!(endpoint_on_local_lan(
+        addr("10.2.20.9:52117"),
+        &campus_ifaces
+    ));
+    assert!(endpoint_on_local_lan(
+        addr("100.64.10.20:52117"),
+        &campus_ifaces
+    ));
+    // 手机 P2P GO 网段即使网卡列表包含 192.168.49.x 也绝不判为常规局域网。
+    let joined_p2p = [LocalInterfaceInfo {
+        name: "wlan0".into(),
+        address: "192.168.49.2".parse().unwrap(),
+        netmask: "255.255.255.0".parse().unwrap(),
+        running: true,
+        point_to_point: false,
+    }];
+    assert!(!endpoint_on_local_lan(
+        addr("192.168.49.1:52117"),
+        &joined_p2p
+    ));
+}
+
+#[test]
+fn active_local_subnet_filters_stale_off_subnet_and_allows_joined_p2p_or_router() {
+    use crate::host_api::LocalInterfaceInfo;
+    let home_wifi = [LocalInterfaceInfo {
+        name: "wlan0".into(),
+        address: "192.168.1.15".parse().unwrap(),
+        netmask: "255.255.255.0".parse().unwrap(),
+        running: true,
+        point_to_point: false,
+    }];
+    assert!(!is_on_active_local_subnet(
+        addr("192.168.49.1:52117"),
+        &home_wifi
+    ));
+    assert!(is_on_active_local_subnet(
+        addr("192.168.1.20:52117"),
+        &home_wifi
+    ));
+    assert!(is_on_active_local_subnet(
+        addr("127.0.0.1:52117"),
+        &home_wifi
+    ));
+
+    let joined_p2p = [LocalInterfaceInfo {
+        name: "wlan0".into(),
+        address: "192.168.49.2".parse().unwrap(),
+        netmask: "255.255.255.0".parse().unwrap(),
+        running: true,
+        point_to_point: false,
+    }];
+    assert!(is_on_active_local_subnet(
+        addr("192.168.49.1:52117"),
+        &joined_p2p
+    ));
+    assert!(is_on_active_local_subnet(addr("192.0.2.10:52117"), &[]));
+}
+
+#[test]
+fn p2p_policy_tracks_handshake_and_association_lifetimes() {
+    struct DummyGuard;
+    impl P2pJoinGuard for DummyGuard {}
+
+    let policy = P2pPolicy::default();
+    assert!(!policy.is_p2p_handshaking());
+    assert!(!policy.has_active_p2p_association());
+
+    let hs = policy.begin_p2p_handshake();
+    let assoc =
+        policy.track_association_for_action(P2pAction::JoinLegacySwitchSta, Box::new(DummyGuard));
+    assert!(policy.is_p2p_handshaking());
+    assert!(policy.has_active_p2p_association());
+
+    drop(hs);
+    assert!(!policy.is_p2p_handshaking());
+    assert!(policy.has_active_p2p_association());
+
+    drop(assoc);
+    assert!(!policy.has_active_p2p_association());
+}
+
+/// 确认缺少可用 P2P 后端时不会声明或允许 Wi-Fi Direct 升级。
+#[test]
+fn platforms_without_p2p_never_offer_upgrade() {
+    let policy = P2pPolicy::default();
+    assert!(!policy.p2p_advertise_medium());
+    assert!(!policy.p2p_upgrade_allowed(true));
+    assert!(!policy.p2p_upgrade_allowed(false));
+    // 不能入组时连“拒绝”都不回：手机把任何 upgrade 帧都当成正在接入。
+    assert!(policy.p2p_query_response(true, None, "", true).is_none());
+    // 能力位里也不能出现 Wi-Fi Direct 标志，否则手机会先问升级。
+    assert_eq!(
+        policy.wifi_capabilities(None) & crate::wire::netbus_frame::WIFI_CAPABILITIES_P2P_BITS,
+        0
+    );
+}
+
+/// 通用业务（如剪贴板）在同网时保持 WLAN，而互传（`pcmanager:miLyraShareTransfer`）
+/// 因手机端 `J1/q.java` 无 WLAN 回退分支，在平台支持 P2P 时必须允许升级且设备信息持续声明 P2P。
+#[test]
+fn auto_keeps_wlan_for_clipboard_but_allows_mishare_p2p_on_lan() {
+    for state in [
+        WifiConnectionState::Connected,
+        WifiConnectionState::Disconnected,
+        WifiConnectionState::Unknown,
+    ] {
+        let policy = P2pPolicy::new(Arc::new(MockDriver(state)), P2pPreference::Auto);
+        // 已证实对端同网即不升级；本机 Wi-Fi 状态未知不应改变此规则。
+        assert!(!policy.p2p_upgrade_allowed(true));
+        assert!(policy.p2p_upgrade_allowed(false));
+        assert!(policy.p2p_upgrade_allowed_for_service(true, true));
+        assert!(policy.p2p_upgrade_allowed_for_service(true, false));
+        policy.note_lan_peer_visible();
+        assert!(policy.lan_peer_visible());
+        assert!(policy.p2p_advertise_medium());
+        assert_eq!(policy.wifi_capabilities(Some(true)), 0x0078_BCEF);
+        assert_eq!(policy.local_wifi_info().state, state);
+    }
+}
+
+#[test]
+fn different_instances_keep_preference_and_lan_observation_independent() {
+    let first = P2pPolicy::new(
+        Arc::new(MockDriver(WifiConnectionState::Unknown)),
+        P2pPreference::Always,
+    );
+    let second = P2pPolicy::new(
+        Arc::new(MockDriver(WifiConnectionState::Unknown)),
+        P2pPreference::Never,
+    );
+    first.note_lan_peer_visible();
+    assert!(first.observed_lan.lock().is_some());
+    assert!(second.observed_lan.lock().is_none());
+    assert!(first.p2p_upgrade_allowed(true));
+    assert!(!second.p2p_upgrade_allowed(false));
+}
+
+#[test]
+fn lan_peer_visible_expires_and_renews_on_note_lan_peer_visible() {
+    let mut policy = P2pPolicy::default();
+    // 启动宽限期（30s）过期且未收到局域网观测时，lan_peer_visible 应为 false。
+    if let Some(past_grace) = Instant::now().checked_sub(Duration::from_secs(31)) {
+        policy.created = past_grace;
+        assert!(!policy.lan_peer_visible());
+    }
+    // 超过 120s 的历史观测应过期，调用 note_lan_peer_visible 后应立即续期。
+    if let Some(expired_obs) = Instant::now().checked_sub(Duration::from_secs(121)) {
+        *policy.observed_lan.lock() = Some(expired_obs);
+        assert!(!policy.lan_peer_visible());
+        policy.note_lan_peer_visible();
+        assert!(policy.lan_peer_visible());
+        let renewed = policy.observed_lan.lock().unwrap();
+        assert!(renewed > expired_obs);
+    }
+}
+
+#[test]
+fn policy_persists_history_via_host_and_tracks_shared_peer_leases() {
+    use crate::driver_api::wifi_p2p::{
+        AdapterCompatibilityRecord, AdapterVerificationLevel, NetworkInterfaceId,
+        PrimaryNetworkSnapshot, WifiBusType, WifiVendor,
+    };
+
+    struct HistoryHost {
+        mode: Mutex<WifiDirectMode>,
+        saved: Mutex<Vec<AdapterCompatibilityRecord>>,
+    }
+
+    impl crate::host_api::HostAdapter for HistoryHost {
+        fn snapshot(&self) -> crate::host_api::HostSnapshot {
+            unreachable!()
+        }
+        fn hardware_descriptor(&self) -> crate::domain::hardware::HardwareDescriptor {
+            unreachable!()
+        }
+        fn local_interfaces(&self) -> Vec<crate::host_api::LocalInterfaceInfo> {
+            Vec::new()
+        }
+        fn local_network_identity(&self) -> crate::host_api::LocalNetworkIdentity {
+            Default::default()
+        }
+        fn wifi_direct_mode(&self) -> WifiDirectMode {
+            *self.mode.lock().unwrap()
+        }
+        fn load_wifi_compatibility_records(&self) -> Vec<AdapterCompatibilityRecord> {
+            self.saved.lock().unwrap().clone()
+        }
+        fn save_wifi_compatibility_records(&self, records: &[AdapterCompatibilityRecord]) {
+            *self.saved.lock().unwrap() = records.to_vec();
+        }
+    }
+
+    struct VirtualGoDriver;
+    impl WifiP2pDriver for VirtualGoDriver {
+        fn capabilities(&self) -> P2pCapabilities {
+            P2pCapabilities {
+                join_legacy_ap: true,
+                discover_group: true,
+                host_autonomous_go: true,
+            }
+        }
+        fn concurrency_capabilities(&self) -> WifiConcurrencyCapabilities {
+            WifiConcurrencyCapabilities {
+                vendor: WifiVendor::Intel,
+                bus_type: WifiBusType::Pcie,
+                driver_version: Some("23.50.0.1".into()),
+                os_version: Some("Windows 11".into()),
+                adapter_fingerprint: "fixture-fp-intel".into(),
+                sta_go: CapabilityState::Advertised,
+                sta_gc: CapabilityState::Unsupported,
+                same_channel: CapabilityState::Advertised,
+                multi_channel: CapabilityState::Unsupported,
+                bands: vec![WifiBand::Band5Ghz],
+                ..Default::default()
+            }
+        }
+        fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
+            Some(WifiInterfaceInfo {
+                state: WifiConnectionState::Connected,
+                frequency_mhz: 5745,
+                interface: Some(NetworkInterfaceId("wlan0".into())),
+                ..Default::default()
+            })
+        }
+        fn snapshot_primary_network(&self) -> Option<PrimaryNetworkSnapshot> {
+            Some(PrimaryNetworkSnapshot {
+                connected: true,
+                interface: NetworkInterfaceId("wlan0".into()),
+                network_fingerprint: [0x33; 32],
+                local_addresses: vec!["192.0.2.10".parse().unwrap()],
+                default_route: None,
+                frequency_mhz: Some(5745),
+                connectivity: crate::driver_api::wifi_p2p::ConnectivityState::Online,
+            })
+        }
+        fn join_group(
+            &self,
+            _: &P2pJoinConfig,
+            _: StopToken,
+        ) -> anyhow::Result<P2pAssociation> {
+            anyhow::bail!("unused")
+        }
+    }
+
+    let host = Arc::new(HistoryHost {
+        mode: Mutex::new(WifiDirectMode::ConcurrentOnly),
+        saved: Mutex::new(Vec::new()),
+    });
+    let policy = P2pPolicy::new(Arc::new(VirtualGoDriver), P2pPreference::Auto)
+        .with_host(host.clone());
+
+    assert!(policy.allow_host_autonomous_go("pcmanager:miLyraShareTransfer", true));
+    assert_eq!(
+        policy.preferred_client_join_action(),
+        Some(P2pAction::JoinLegacySwitchSta)
+    );
+
+    // 信道规划与实测回填：绝不伪填期望频率。
+    let mut plan = policy.plan_go_channel(Some(2437)).unwrap();
+    assert_eq!(plan.preferred_frequency_mhz, Some(5745));
+    assert_eq!(plan.actual_go_frequency_mhz, None);
+    policy.finalize_go_channel(&mut plan, Some(5745));
+    assert_eq!(plan.concurrency, ChannelConcurrency::SameChannel);
+    assert_eq!(
+        policy.last_channel_plan().unwrap().actual_go_frequency_mhz,
+        Some(5745)
+    );
+
+    // 本地自检仅记 LocalGoVerified，不直接晋升为 Verified。
+    policy.record_local_go_self_test_verified();
+    assert_eq!(
+        host.saved.lock().unwrap()[0].verification_level,
+        AdapterVerificationLevel::LocalGoVerified
+    );
+    assert_eq!(
+        policy.effective_concurrency_capabilities().sta_go,
+        CapabilityState::Advertised
+    );
+
+    // 真实业务闭环后晋升为 Verified。
+    policy.record_concurrent_session_verified(P2pAction::HostAutonomousGo);
+    assert_eq!(
+        policy.effective_concurrency_capabilities().sta_go,
+        CapabilityState::Verified
+    );
+
+    // 主网断开触发 Unstable 熔断并累计主网中断计数。
+    policy.record_concurrent_session_unstable(
+        P2pAction::HostAutonomousGo,
+        NetworkAnomaly::PrimaryWifiDisconnected,
+    );
+    assert_eq!(policy.primary_interruption_count(), 1);
+    assert_eq!(
+        policy.effective_concurrency_capabilities().sta_go,
+        CapabilityState::Unstable
+    );
+    assert!(!policy.allow_host_autonomous_go("pcmanager:miLyraShareTransfer", true));
+
+    // LanOnly 强制拒绝一切 P2P。
+    *host.mode.lock().unwrap() = WifiDirectMode::LanOnly;
+    assert!(!policy.allow_client_join_for_service("pcmanager:miLyraShareTransfer", false));
+
+    // 同对端共享物理直连引用计数租约。
+    let peer_id = ShortDeviceId::from_bytes([1, 2, 3, 4]);
+    let endpoint = addr("192.0.2.88:52117");
+    let g1 = policy.acquire_peer_link_lease(peer_id, endpoint);
+    let g2 = policy.acquire_peer_link_lease(peer_id, endpoint);
+    assert_eq!(policy.active_shared_peer_endpoint(&peer_id), Some(endpoint));
+    assert!(policy.has_shared_peer_lease(None, endpoint));
+    drop(g1);
+    // 第一个业务（如互传）结束，投屏租约仍在 -> 物理链路保持活跃。
+    assert_eq!(policy.active_shared_peer_endpoint(&peer_id), Some(endpoint));
+    drop(g2);
+    assert_eq!(policy.active_shared_peer_endpoint(&peer_id), None);
+    assert!(!policy.has_shared_peer_lease(None, endpoint));
+}
+
+mod native_config_tests {
+    use super::super::p2p_client_upgrade_reply;
+    use crate::wire::netbus_frame::{
+        ConnectMediumClientConfig, LogiConnQueryP2pRolePairFrame, LogiConnServerQueryFrame,
+    };
+    use prost::Message;
+
+    #[test]
+    fn group_channel_is_tag_five_and_never_encodes_mhz_or_device_type() {
+        use crate::wire::netbus_frame::WifiP2pConfig;
+        // 固定线路字节独立于本地结构声明，避免编码和解码同时写错字段仍能通过回环。
+        let raw = [0x28, 0x24, 0x30, 0x04];
+        let config = WifiP2pConfig::decode(&raw[..]).unwrap();
+        assert_eq!((config.channel, config.device_type), (36, 4));
+        assert_eq!(config.encode_to_vec(), raw);
+        assert_eq!(WifiP2pConfig::decode(&[0x28, 0x0b][..]).unwrap().channel, 11);
+        for (input, channel, band) in [
+            (0, 0, 0), (6, 6, 1), (2437, 6, 1), (2484, 14, 1),
+            (36, 36, 2), (5180, 36, 2), (5181, 0, 0), (5955, 0, 0),
+        ] {
+            assert_eq!(super::super::hosted_channel(input), (channel, band));
+        }
+    }
+
+    fn phone_query() -> LogiConnServerQueryFrame {
+        // 以原生解码结构构造 gc:go 查询：优先级 5、双方允许，网卡 0、链路模式 1。
+        let roles = hex::decode("082010201a0c080110051801200130014001").unwrap();
+        LogiConnServerQueryFrame {
+            client_config: Some(ConnectMediumClientConfig {
+                medium_type: 32,
+                frequency: 5805,
+                ..Default::default()
+            }),
+            can_be_client: true,
+            can_be_server: Some(true),
+            role_select_type: 1,
+            p2p_role_pair: Some(LogiConnQueryP2pRolePairFrame::decode(&roles[..]).unwrap()),
+        }
+    }
+
+    #[test]
+    fn p2p_reply_uses_native_card_and_transport_fields() {
+        let reply = p2p_client_upgrade_reply(
+            Some(&phone_query()),
+            "192.0.2.10",
+            "02:00:00:00:00:01",
+            2437,
+            0x0078_BCEF,
+        );
+        let query = reply.server_query.unwrap();
+        assert_eq!(reply.frame_type, 2);
+        assert!(query.can_be_client);
+        assert_eq!(query.can_be_server, Some(false));
+        assert_eq!(query.role_select_type, 1);
+        assert_eq!(query.client_config.unwrap().frequency, 5805);
+        // 网卡字段 5/7 保持 0，链路模式字段 6/8 为 1，不得混入评分或频率。
+        assert_eq!(
+            hex::encode(query.p2p_role_pair.unwrap().encode_to_vec()),
+            "082010201a0a08011005180130014001",
+        );
+    }
+
+    #[test]
+    fn p2p_reply_omits_unavailable_native_wlan_info() {
+        let reply = p2p_client_upgrade_reply(
+            Some(&phone_query()),
+            "192.0.2.10",
+            "02:00:00:00:00:01",
+            2437,
+            0x0078_BCEF,
+        );
+        let config = reply.server_query.unwrap().client_config.unwrap();
+        assert_eq!(config.mac_addr, "02:00:00:00:00:01");
+        assert!(config.wlan_info.is_empty());
+        let wire = config.encode_to_vec();
+        assert!(!wire
+            .windows(b"192.0.2.10".len())
+            .any(|part| part == b"192.0.2.10"));
+    }
+
+    #[test]
+    fn p2p_reply_preserves_legacy_role_selection_without_inventing_pairs() {
+        let query = LogiConnServerQueryFrame {
+            can_be_client: true,
+            can_be_server: Some(true),
+            ..Default::default()
+        };
+        for peer in [None, Some(&query)] {
+            let reply = p2p_client_upgrade_reply(peer, "192.0.2.10", "", 2437, 0x0078_BCEF);
+            let query = reply.server_query.unwrap();
+            assert_eq!(query.role_select_type, 0);
+            assert!(query.p2p_role_pair.is_none());
+        }
+    }
+
+    #[test]
+    fn p2p_reply_does_not_offer_unsupported_roles_or_a_go_peer_cannot_host() {
+        let mut query = phone_query();
+        query.p2p_role_pair.as_mut().unwrap().role_pairs[0].role_pair_type = 2;
+        let reply = p2p_client_upgrade_reply(Some(&query), "192.0.2.10", "", 2437, 0x0078_BCEF);
+        assert!(reply
+            .server_query
+            .unwrap()
+            .p2p_role_pair
+            .unwrap()
+            .role_pairs
+            .is_empty());
+        query.p2p_role_pair.as_mut().unwrap().role_pairs[0].role_pair_type = 1;
+        query.p2p_role_pair.as_mut().unwrap().role_pairs[0].can_be_server = false;
+        let reply = p2p_client_upgrade_reply(Some(&query), "192.0.2.10", "", 2437, 0x0078_BCEF);
+        assert!(reply
+            .server_query
+            .unwrap()
+            .p2p_role_pair
+            .unwrap()
+            .role_pairs
+            .is_empty());
+    }
+
+    #[test]
+    fn outbound_query_frame_declares_server_only_when_only_go_is_permitted_and_resets_mcc_on_drop() {
+        use super::super::{P2pPolicy, P2pPreference};
+        use crate::domain::peer::ShortDeviceId;
+        use crate::driver_api::{
+            wifi_p2p::{
+                CapabilityState, NetworkInterfaceId, P2pAction, P2pAssociation, P2pCapabilities,
+                P2pHostConfig, P2pHostedGroup, P2pJoinConfig, P2pJoinGuard, PrimaryNetworkSnapshot,
+                WifiBusType, WifiConcurrencyCapabilities, WifiConnectionState, WifiInterfaceInfo,
+                WifiP2pDriver, WifiVendor,
+            },
+            StopToken,
+        };
+        use std::net::SocketAddr;
+        use std::sync::Arc;
+
+        struct DummyGuard;
+        impl P2pJoinGuard for DummyGuard {}
+
+        struct GoOnlyWindowsLikeDriver;
+        impl WifiP2pDriver for GoOnlyWindowsLikeDriver {
+            fn capabilities(&self) -> P2pCapabilities {
+                P2pCapabilities {
+                    join_legacy_ap: true,
+                    discover_group: true,
+                    host_autonomous_go: true,
+                }
+            }
+            fn concurrency_capabilities(&self) -> WifiConcurrencyCapabilities {
+                WifiConcurrencyCapabilities {
+                    vendor: WifiVendor::Intel,
+                    bus_type: WifiBusType::Pcie,
+                    driver_version: Some("23.50.0.1".into()),
+                    os_version: Some("Windows 11".into()),
+                    adapter_fingerprint: "fixture-win-go-only".into(),
+                    sta_go: CapabilityState::Advertised,
+                    sta_gc: CapabilityState::Unsupported,
+                    same_channel: CapabilityState::Advertised,
+                    multi_channel: CapabilityState::Advertised,
+                    max_concurrent_channels: Some(2),
+                    ..Default::default()
+                }
+            }
+            fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
+                Some(WifiInterfaceInfo {
+                    state: WifiConnectionState::Connected,
+                    frequency_mhz: 5745,
+                    ..Default::default()
+                })
+            }
+            fn snapshot_primary_network(&self) -> Option<PrimaryNetworkSnapshot> {
+                Some(PrimaryNetworkSnapshot {
+                    connected: true,
+                    interface: NetworkInterfaceId("wlan0".into()),
+                    network_fingerprint: [0x11; 32],
+                    local_addresses: vec!["192.0.2.10".parse().unwrap()],
+                    default_route: None,
+                    frequency_mhz: Some(5745),
+                    connectivity: crate::driver_api::wifi_p2p::ConnectivityState::Online,
+                })
+            }
+            fn join_group(
+                &self,
+                _: &P2pJoinConfig,
+                _: StopToken,
+            ) -> anyhow::Result<P2pAssociation> {
+                anyhow::bail!("unused")
+            }
+            fn host_group(
+                &self,
+                _: &P2pHostConfig,
+                _: StopToken,
+            ) -> anyhow::Result<P2pHostedGroup> {
+                Ok(P2pHostedGroup {
+                    ssid: "DIRECT-fixture".into(),
+                    passphrase: "fixture-pass".into(),
+                    local_addr: "192.0.2.1".parse().unwrap(),
+                    interface: NetworkInterfaceId("p2p-go0".into()),
+                    channel_or_freq: 2412,
+                    mac_addr: "02:00:00:00:00:01".into(),
+                    guard: Box::new(DummyGuard),
+                })
+            }
+        }
+
+        struct ConcurrentHost;
+        impl crate::host_api::HostAdapter for ConcurrentHost {
+            fn snapshot(&self) -> crate::host_api::HostSnapshot {
+                unreachable!()
+            }
+            fn hardware_descriptor(&self) -> crate::domain::hardware::HardwareDescriptor {
+                unreachable!()
+            }
+            fn local_interfaces(&self) -> Vec<crate::host_api::LocalInterfaceInfo> {
+                Vec::new()
+            }
+            fn local_network_identity(&self) -> crate::host_api::LocalNetworkIdentity {
+                Default::default()
+            }
+        }
+
+        let policy = P2pPolicy::new(Arc::new(GoOnlyWindowsLikeDriver), P2pPreference::Auto)
+            .with_host(Arc::new(ConcurrentHost));
+        let service = "com.miui.mishare.connectivity:miShareBasic";
+        assert_eq!(policy.allowed_outbound_p2p_roles(service, false), (false, true));
+        let query = policy
+            .build_p2p_upgrade_query_frame_for_service(service, false)
+            .expect("仅支持 GO 建组时应构造 server-only 查询帧")
+            .server_query
+            .unwrap();
+        assert!(!query.can_be_client);
+        assert_eq!(query.can_be_server, Some(true));
+        let role = &query.p2p_role_pair.unwrap().role_pairs[0];
+        assert!(!role.can_be_client);
+        assert!(role.can_be_server);
+
+        // MCC 建组触发限速后，释放 GO 守卫必须立即复位 MCC 限速，避免泄漏给后续局域网互传。
+        let hosted = policy
+            .host_for_service(
+                service,
+                false,
+                &P2pHostConfig::default(),
+                &StopToken::default(),
+            )
+            .unwrap();
+        let mut plan = policy.plan_go_channel(None).unwrap();
+        policy.finalize_go_channel(&mut plan, Some(2412));
+        assert!(policy.rate_coordinator().is_mcc_time_sliced());
+        assert_eq!(policy.active_p2p_action(), Some(P2pAction::HostAutonomousGo));
+        drop(hosted);
+        assert!(!policy.rate_coordinator().is_mcc_time_sliced());
+        assert_eq!(policy.active_p2p_action(), None);
+
+        // 共享租约排除自身测试：仅持有 1 个自身租约时，has_other_shared_peer_lease(..., 1) 为 false。
+        let peer_id = ShortDeviceId::from_bytes([9, 8, 7, 6]);
+        let ep: SocketAddr = "192.0.2.55:52117".parse().unwrap();
+        let g1 = policy.acquire_peer_link_lease(peer_id, ep);
+        assert!(policy.has_shared_peer_lease(None, ep));
+        assert!(!policy.has_other_shared_peer_lease(None, ep, 1));
+        let g2 = policy.acquire_peer_link_lease(peer_id, ep);
+        assert!(policy.has_other_shared_peer_lease(None, ep, 1));
+        drop(g2);
+        assert!(!policy.has_other_shared_peer_lease(None, ep, 1));
+        drop(g1);
+    }
+}

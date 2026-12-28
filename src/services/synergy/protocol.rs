@@ -2,6 +2,7 @@
 //!
 //! 服务名：`com.xiaomi.mirror:synergy`，覆盖指针移动、按键点击、键盘注入与跨屏边缘切换。
 
+use crate::host::lock_policy::CriticalRwLock;
 use prost::Message;
 
 
@@ -126,7 +127,7 @@ impl SynergyKeyEvent {
 /// 反编译 APK 中未见对应局域网线缆格式，因此本类型不实现 `InterconnectService`：
 /// 目前仅将宿主 API 传入的指针与按键事件注入 `/dev/uinput`，后续若接入真实传输层可直接复用。
 pub struct SynergyService {
-    input: std::sync::RwLock<Option<crate::platform::uinput::VirtualInputDevice>>,
+    input: CriticalRwLock<Option<crate::platform::uinput::VirtualInputDevice>>,
 }
 
 impl Default for SynergyService {
@@ -153,7 +154,7 @@ impl SynergyService {
         #[cfg(not(target_os = "linux"))]
         let device = None;
         Self {
-            input: std::sync::RwLock::new(device),
+            input: CriticalRwLock::new(device, "跨屏键鼠虚拟输入设备"),
         }
     }
 
@@ -169,11 +170,13 @@ impl SynergyService {
 
     /// 启动时是否成功打开并创建 `/dev/uinput` 虚拟输入设备。
     pub fn has_input_device(&self) -> bool {
-        self.input.read().unwrap().is_some()
+        self.input.read().map(|guard| guard.is_some()).unwrap_or(false)
     }
 
     fn inject_pointer(&self, event: &SynergyPointerEvent) {
-        let guard = self.input.read().unwrap();
+        let Ok(guard) = self.input.read() else {
+            return;
+        };
         let Some(device) = guard.as_ref() else {
             return;
         };
@@ -204,7 +207,9 @@ impl SynergyService {
     }
 
     fn inject_key(&self, event: &SynergyKeyEvent) {
-        let guard = self.input.read().unwrap();
+        let Ok(guard) = self.input.read() else {
+            return;
+        };
         let Some(device) = guard.as_ref() else {
             return;
         };

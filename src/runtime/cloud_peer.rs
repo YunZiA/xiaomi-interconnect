@@ -8,7 +8,7 @@ use crate::continuity::{
     netbus::peer::ShortDeviceId,
     sdk::host_adapter::HostAdapter,
 };
-use crate::host::{async_rt, device_profile::DeviceMode, lock_policy::lock_required};
+use crate::host::{async_rt, device_profile::DeviceMode};
 use crate::services::{
     deviceprofile::cloud::{self, Bindings, CloudPeerOptions},
     micloud::{CloudFindDeviceView, MiCloudAccountClient},
@@ -107,7 +107,7 @@ impl Runtime {
             cloud::same_account_list(&peer.client.user_id, peer.client.list_find_devices().await?)
         };
         let bindings = {
-            let _account = lock_required(&self.account.credential_update, "账号更新事务")?;
+            let _account = self.account.credential_update.lock()?;
             ensure!(peer.active(self), "设备身份已变化，请刷新");
             let mut bindings = Bindings::load(&peer.root)?;
             if let Some((scope, choice)) = change {

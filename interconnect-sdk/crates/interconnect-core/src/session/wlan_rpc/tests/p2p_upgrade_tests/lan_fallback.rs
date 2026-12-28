@@ -156,7 +156,7 @@ fn repeated_pcmanager_probes_reject_only_p2p_and_accept_a_subsequent_wlan_reques
             assert!(router.take_route_events().is_empty());
             assert!(matches!(
                 router.routes[&id].stage,
-                RouteStage::AwaitingAck(_)
+                RouteStage::Handshaking(AuthPhase::AwaitingAck(_))
             ));
         }
     }

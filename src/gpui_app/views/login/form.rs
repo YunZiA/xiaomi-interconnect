@@ -2,7 +2,7 @@
 
 use gpui::{
     div, prelude::*, px, svg, Context, CursorStyle, Div, Entity, Focusable, FontWeight,
-    MouseButton, Window,
+    MouseButton, Role, Window,
 };
 
 use super::{LoginStage, LoginView, TextInput, VerifyChannel};
@@ -11,9 +11,10 @@ use crate::gpui_app::components::tokens::{
 };
 use crate::gpui_app::components::{
     ui_button, ui_checkbox, ui_input_frame, ButtonSize, ButtonVariant, CheckboxShape,
-    InputFrameStyle,
+    FocusableControlExt, IconButtonExt, InputFrameStyle,
 };
 use crate::gpui_app::theme::ThemePalette;
+use crate::i18n::tr;
 
 impl LoginView {
     pub(super) fn render_form(
@@ -24,17 +25,19 @@ impl LoginView {
     ) -> impl IntoElement {
         let busy = self.busy_message(cx).is_some();
         let button_label = match (&self.login_stage, busy) {
-            (LoginStage::Credentials, true) => "登录中…",
-            (LoginStage::EnterCode(_), true) => "验证中…",
-            (LoginStage::Credentials, false) => "登录",
-            (LoginStage::EnterCode(_), false) => "验证",
+            (LoginStage::Credentials, true) => tr("登录中…", "Signing in…"),
+            (LoginStage::EnterCode(_), true) => tr("验证中…", "Verifying…"),
+            (LoginStage::Credentials, false) => tr("登录", "Sign In"),
+            (LoginStage::EnterCode(_), false) => tr("验证", "Verify"),
         };
         let has_account_text = !self.account_input.read(cx).text().is_empty();
 
         let form_title = match self.login_stage {
-            LoginStage::Credentials => "小米账号登录",
-            LoginStage::EnterCode(VerifyChannel::Sms) => "短信验证码",
-            LoginStage::EnterCode(VerifyChannel::Email) => "邮箱验证码",
+            LoginStage::Credentials => tr("小米账号登录", "Xiaomi Account Sign In"),
+            LoginStage::EnterCode(VerifyChannel::Sms) => tr("短信验证码", "SMS Verification Code"),
+            LoginStage::EnterCode(VerifyChannel::Email) => {
+                tr("邮箱验证码", "Email Verification Code")
+            }
         };
 
         // 使用外边距做光学上移，同时确保绝对定位的错误提示紧贴提交按钮下方而不被推低。
@@ -73,7 +76,7 @@ impl LoginView {
                         .pr_1p5()
                         .child(self.visibility_toggle(palette, cx)),
                 )
-                .child(self.remember_option(palette, cx)),
+                .child(self.remember_option(palette, window, cx)),
             LoginStage::EnterCode(_) => form.child(
                 field(&self.code_input, palette, window, cx)
                     .debug_selector(|| "login-code".into())
@@ -83,6 +86,7 @@ impl LoginView {
             ),
         };
 
+        let submit_weak = cx.weak_entity();
         form.child(
             ui_button(
                 "login-submit-btn",
@@ -95,6 +99,15 @@ impl LoginView {
             .mt_5()
             .w_full()
             .when(busy, |button| button.opacity(0.65).cursor_default())
+            .focusable_control(
+                &self.submit_focus,
+                4,
+                palette.accent,
+                window,
+                move |_, cx| {
+                    let _ = submit_weak.update(cx, |this, cx| this.submit_login_step(cx));
+                },
+            )
             .on_click(cx.listener(|this, _, _, cx| this.submit_login_step(cx))),
         )
         .when_some(self.login_error.clone(), |form, error| {
@@ -123,6 +136,7 @@ impl LoginView {
         div()
             .id("login-account-clear-btn")
             .debug_selector(|| "login-account-clear-btn".into())
+            .with_hint(tr("清空账号", "Clear account"), palette)
             .size(px(28.0))
             .flex_shrink_0()
             .rounded(px(RADIUS_SM))
@@ -154,9 +168,15 @@ impl LoginView {
         } else {
             "icons/eye_open.svg"
         };
+        let hint = if hidden {
+            tr("显示密码", "Show password")
+        } else {
+            tr("隐藏密码", "Hide password")
+        };
         div()
             .id("toggle-pwd-eye-btn")
             .debug_selector(|| "toggle-pwd-eye-btn".into())
+            .with_hint(hint, palette)
             .size(px(28.0))
             .flex_shrink_0()
             .rounded(px(RADIUS_SM))
@@ -179,12 +199,23 @@ impl LoginView {
             )
     }
 
-    fn remember_option(&self, palette: ThemePalette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn remember_option(
+        &self,
+        palette: ThemePalette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let weak = cx.weak_entity();
         div()
             .id("remember-password-row")
             .debug_selector(|| "remember-password-row".into())
+            .role(Role::CheckBox)
+            .aria_label(tr("记住密码", "Remember password"))
+            .aria_toggled(self.remember_password.into())
             .mt_3()
-            .h(px(20.0))
+            .h(px(24.0))
+            .pr_1p5()
+            .rounded(px(RADIUS_SM))
             .flex()
             .items_center()
             .gap_2()
@@ -193,22 +224,16 @@ impl LoginView {
             .text_size(px(FONT_BODY_COMPACT))
             .text_color(palette.text_secondary)
             .hover(|s| s.text_color(palette.text_primary))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.remember_password = !this.remember_password;
-                if !this.remember_password {
-                    this.saved_credentials = super::SavedCredentialsState::Unloaded;
-                    let acc = this.account_input.read(cx).text();
-                    let client = this.client.clone();
-                    cx.background_executor()
-                        .spawn(async move {
-                            if let Err(error) = client.account().forget_saved_password(acc).await {
-                                tracing::warn!(%error, "无法清理系统密钥环中的已记忆密码");
-                            }
-                        })
-                        .detach();
-                }
-                cx.notify();
-            }))
+            .focusable_control(
+                &self.remember_focus,
+                3,
+                palette.accent,
+                window,
+                move |_, cx| {
+                    let _ = weak.update(cx, |this, cx| this.toggle_remember_password(cx));
+                },
+            )
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_remember_password(cx)))
             .child(
                 ui_checkbox(
                     "login-remember-chk",
@@ -220,7 +245,7 @@ impl LoginView {
                     chk.border_1().border_color(palette.login_checkbox_border)
                 }),
             )
-            .child("记住密码")
+            .child(tr("记住密码", "Remember password"))
     }
 
     fn resend_button(
@@ -251,7 +276,7 @@ impl LoginView {
             .child(if seconds > 0 {
                 format!("{seconds}s")
             } else {
-                "重发".into()
+                tr("重发", "Resend").into()
             })
     }
 }

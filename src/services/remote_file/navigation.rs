@@ -16,7 +16,12 @@ impl RemoteFileService {
         if norm_dir != "/sdcard" {
             Self::checked_remote_file_path(&norm_dir)?;
         }
-        let state_opt = self.devices.read().unwrap().get(device_id).cloned();
+        let state_opt = self
+            .session
+            .read()?
+            .devices
+            .get(device_id)
+            .map(|ctx| ctx.state.clone());
 
         // 1. 尝试通过已挂载的系统原生 SMB 目录读取
         if let Some(state) = &state_opt {
@@ -148,7 +153,12 @@ impl RemoteFileService {
             .unwrap_or_default();
         if out.is_empty() && !has_any_indexed {
             // 若当前设备尚未同步过任何索引，尝试从本地挂载目录、SMB 或无线 DistributedFile 同步
-            if let Some(state) = self.devices.read().unwrap().get(device_id).cloned() {
+            if let Some(state) = self
+                .session
+                .read()
+                .ok()
+                .and_then(|session| session.devices.get(device_id).map(|ctx| ctx.state.clone()))
+            {
                 if let Some(mount_root) = &state.local_mount_path {
                     for folder in [
                         "/sdcard/DCIM/Camera",
@@ -219,10 +229,12 @@ impl RemoteFileService {
         self.enqueue_rpc(device_id, pkt);
 
         let mut merged = BTreeMap::<String, RemoteFileEntry>::new();
-        if let Some(remote_hits) = self.search_results.read().unwrap().get(device_id) {
-            for item in remote_hits {
-                if item.name.to_lowercase().contains(&q) || item.path.to_lowercase().contains(&q) {
-                    merged.insert(item.path.clone(), item.clone());
+        if let Ok(session) = self.session.read() {
+            if let Some(ctx) = session.devices.get(device_id) {
+                for item in &ctx.search_results {
+                    if item.name.to_lowercase().contains(&q) || item.path.to_lowercase().contains(&q) {
+                        merged.insert(item.path.clone(), item.clone());
+                    }
                 }
             }
         }

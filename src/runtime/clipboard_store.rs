@@ -4,6 +4,7 @@ use super::sync::inferred_clipboard_file_mime;
 use super::clipboard_delivery::ClipboardDeliveryBook;
 use super::Runtime;
 use crate::host::clipboard::ClipboardMonitor;
+use crate::host::lock_policy::{CacheMutex, CriticalMutex};
 use crate::host::storage::ClipboardRecord;
 use anyhow::Context;
 use std::collections::VecDeque;
@@ -12,7 +13,6 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// 对齐 macOS `dist_clipboard`：远端剪贴板覆盖本机内容后 120 秒内若无本机新复制，则自动恢复原剪贴板。
@@ -48,7 +48,7 @@ impl ClipboardApplyOutcome {
 
 impl Runtime {
     pub(crate) fn clipboard_apply_outcomes(&self) -> Vec<ClipboardApplyOutcome> {
-        self.clipboard.recent_xiaomi_events.lock().unwrap().outcomes()
+        self.clipboard.recent_xiaomi_events.lock().outcomes()
     }
 
 }
@@ -84,17 +84,17 @@ impl Default for RemoteRestoreState {
 
 /// 状态归属于单个 `Runtime` 实例，不依赖进程级全局查找。
 pub(super) struct ClipboardState {
-    pub(super) monitor: Mutex<ClipboardMonitor>,
+    pub(super) monitor: CriticalMutex<ClipboardMonitor>,
     pub(super) clipboard_monitor_running: AtomicBool,
-    pub(super) clipboard_monitor_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    pub(super) clipboard_monitor_thread: CriticalMutex<Option<std::thread::JoinHandle<()>>>,
     pub(super) clipboard_polling_suspended: AtomicBool,
-    pub(super) recent_xiaomi_events: Mutex<ClipboardDeliveryBook>,
+    pub(super) recent_xiaomi_events: CacheMutex<ClipboardDeliveryBook>,
     pub(super) outbound: super::clipboard_publication::ClipboardPublisher,
     pub(super) tray_flash_requested: AtomicBool,
     pub(super) tray_flash_changed: tokio::sync::Notify,
-    pub(super) restore_state: Mutex<RemoteRestoreState>,
+    pub(super) restore_state: CacheMutex<RemoteRestoreState>,
     pub(super) screen_locked: AtomicBool,
-    pub(super) pending_screen_lock_events: Mutex<VecDeque<PendingScreenLockEvent>>,
+    pub(super) pending_screen_lock_events: CacheMutex<VecDeque<PendingScreenLockEvent>>,
 }
 
 /// 延迟投递仍受收到公告的认证代次约束，不能跨账号或服务重启回放。
@@ -207,6 +207,7 @@ pub(super) fn local_clipboard_file_record(path: &Path) -> anyhow::Result<Clipboa
 
 pub(super) fn decode_clipboard_image_path(path: &Path) -> anyhow::Result<image::RgbaImage> {
     const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+    let _heavy = crate::host::memory::begin_heavy_work("clipboard_inbound_image_decode");
     let canonical = path
         .canonicalize()
         .context("clipboard image does not exist")?;
@@ -249,7 +250,7 @@ pub(super) fn decode_clipboard_image_path(path: &Path) -> anyhow::Result<image::
 impl Runtime {
     /// 文件列表由常驻剪贴板后端持有，确保窗口关闭后系统仍可粘贴。
     pub(crate) fn write_clipboard_files(&self, paths: &[PathBuf]) -> anyhow::Result<()> {
-        self.clipboard.monitor.lock().unwrap().write_files_and_suppress(paths)
+        self.clipboard.monitor.lock()?.write_files_and_suppress(paths)
     }
 
     pub(crate) fn trigger_tray_flash(&self) {
@@ -273,7 +274,7 @@ impl Runtime {
 
 
     pub(crate) fn record_local_clipboard_backup(&self, backup: LocalClipboardBackup) {
-        let mut state = self.clipboard.restore_state.lock().unwrap();
+        let mut state = self.clipboard.restore_state.lock();
         if state.data_source == ClipboardDataSource::Remote {
             tracing::debug!("User copied locally while REMOTE, cancelling 120s resume timer");
         }
@@ -284,7 +285,7 @@ impl Runtime {
 
     pub(crate) fn arm_remote_clipboard_restore_timer(self: &Arc<Self>, now: Instant) {
         let fallback_local = {
-            let state = self.clipboard.restore_state.lock().unwrap();
+            let state = self.clipboard.restore_state.lock();
             if state.local_backup.is_none() {
                 self.daemon_history_records().ok().and_then(|records| {
                     records
@@ -304,7 +305,7 @@ impl Runtime {
                 None
             }
         };
-        let mut state = self.clipboard.restore_state.lock().unwrap();
+        let mut state = self.clipboard.restore_state.lock();
         if state.local_backup.is_none() {
             state.local_backup = fallback_local;
         }
@@ -317,7 +318,7 @@ impl Runtime {
         now: Instant,
     ) -> bool {
         let backup_to_restore = {
-            let mut state = self.clipboard.restore_state.lock().unwrap();
+            let mut state = self.clipboard.restore_state.lock();
             if state.data_source != ClipboardDataSource::Remote {
                 return false;
             }
@@ -333,12 +334,9 @@ impl Runtime {
         };
         match backup_to_restore {
             Some(LocalClipboardBackup::Text(text)) => {
-                let _ = self
-                    .clipboard
-                    .monitor
-                    .lock()
-                    .unwrap()
-                    .write_and_suppress(&text, Duration::from_secs(3));
+                if let Ok(monitor) = self.clipboard.monitor.lock() {
+                    let _ = monitor.write_and_suppress(&text, Duration::from_secs(3));
+                }
             }
             Some(LocalClipboardBackup::ImagePath(path)) => {
                 if self.write_clipboard_image_path(&path).is_err() {
@@ -349,12 +347,9 @@ impl Runtime {
                 let _ = self.write_clipboard_files(&paths);
             }
             None => {
-                let _ = self
-                    .clipboard
-                    .monitor
-                    .lock()
-                    .unwrap()
-                    .write_and_suppress("", Duration::from_secs(3));
+                if let Ok(monitor) = self.clipboard.monitor.lock() {
+                    let _ = monitor.write_and_suppress("", Duration::from_secs(3));
+                }
             }
         }
         true
@@ -373,7 +368,6 @@ impl Runtime {
             .clipboard
             .pending_screen_lock_events
             .lock()
-            .unwrap()
             .drain(..)
             .collect();
         let mut count = 0;
@@ -390,7 +384,7 @@ impl Runtime {
         stop: &interconnect_core::driver_api::StopToken,
         event: super::XiaomiInboundClipboardEvent,
     ) -> Option<super::XiaomiInboundClipboardEvent> {
-        let mut queue = self.clipboard.pending_screen_lock_events.lock().unwrap();
+        let mut queue = self.clipboard.pending_screen_lock_events.lock();
         if !self.is_screen_locked() {
             return Some(event);
         }
@@ -404,7 +398,7 @@ impl Runtime {
     }
 
     pub(super) fn clear_pending_screen_lock_events(&self) {
-        for pending in self.clipboard.pending_screen_lock_events.lock().unwrap().drain(..) {
+        for pending in self.clipboard.pending_screen_lock_events.lock().drain(..) {
             self.discard_pending_clipboard_file(&pending.event);
         }
     }
@@ -452,7 +446,7 @@ impl Runtime {
         if self.is_screen_locked() {
             return Ok(None);
         }
-        let Some(event) = self.clipboard.monitor.lock().unwrap().poll() else {
+        let Some(event) = self.clipboard.monitor.lock()?.poll() else {
             return Ok(None);
         };
         if !event.files.is_empty() {
@@ -463,17 +457,38 @@ impl Runtime {
                 return self.record_local_clipboard_paths(&paths);
             }
         }
-        let content = match (event.text, event.image) {
-            (Some(text), None) if !text.is_empty() => {
+        let (content, precomputed_thumbnail) = match (event.text, event.png_bytes, event.image) {
+            (Some(text), None, None) if !text.is_empty() => {
                 self.record_local_clipboard_backup(LocalClipboardBackup::Text(text.clone()));
-                text
+                (text, None)
             }
-            (None, Some(image)) => {
-                let path = self
-                    .history.persist_local_clipboard_image(&image)
+            (None, Some(png_bytes), None) => {
+                let persisted = self
+                    .history
+                    .persist_local_clipboard_png(&png_bytes)
+                    .context("store local clipboard PNG")?;
+                drop(png_bytes);
+                self.record_local_clipboard_backup(LocalClipboardBackup::ImagePath(
+                    persisted.path.clone(),
+                ));
+                (
+                    persisted.path.to_string_lossy().into_owned(),
+                    Some(persisted.thumbnail),
+                )
+            }
+            (None, None, Some(image)) => {
+                let persisted = self
+                    .history
+                    .persist_local_clipboard_image(&image)
                     .context("store local clipboard image")?;
-                self.record_local_clipboard_backup(LocalClipboardBackup::ImagePath(path.clone()));
-                path.to_string_lossy().into_owned()
+                drop(image);
+                self.record_local_clipboard_backup(LocalClipboardBackup::ImagePath(
+                    persisted.path.clone(),
+                ));
+                (
+                    persisted.path.to_string_lossy().into_owned(),
+                    Some(persisted.thumbnail),
+                )
             }
             _ => return Ok(None),
         };
@@ -488,12 +503,20 @@ impl Runtime {
             created_at_ms: event.timestamp_ms,
             is_favorite: false,
         })?;
-        self.forward_local_clipboard_record(&record);
+        self.forward_local_clipboard_record_with_thumbnail(&record, precomputed_thumbnail);
         Ok(Some(content))
     }
 
     /// 由运行时而非前端 UI 负责自动转发本机剪贴板变更，保证主窗口关闭常驻托盘时出站同步仍持续生效。
     pub(crate) fn forward_local_clipboard_record(self: &Arc<Self>, record: &ClipboardRecord) {
+        self.forward_local_clipboard_record_with_thumbnail(record, None);
+    }
+
+    fn forward_local_clipboard_record_with_thumbnail(
+        self: &Arc<Self>,
+        record: &ClipboardRecord,
+        precomputed_thumbnail: Option<Vec<u8>>,
+    ) {
         let message_center_ready = matches!(
             self.transport.client.state(),
             crate::runtime::sync_state::SyncState::MessageCenterReady { .. }
@@ -511,7 +534,11 @@ impl Runtime {
         }
         // 发送失败时仅记录有界诊断信息；即使对端断开，本机剪贴板事件仍须正常落库记录。
         let _ = if local_clipboard_record_uses_file_transport(record) {
-            self.send_xiaomi_file(&record.content, Some(&record.mime_type))
+            self.send_xiaomi_file_with_thumbnail(
+                &record.content,
+                Some(&record.mime_type),
+                precomputed_thumbnail,
+            )
         } else {
             self.send_xiaomi_text(&record.content)
         };
@@ -519,7 +546,7 @@ impl Runtime {
 
     pub(crate) fn start_clipboard_monitor_worker(self: &Arc<Self>) -> anyhow::Result<()> {
         let runtime = self;
-        let mut worker = runtime.clipboard.clipboard_monitor_thread.lock().unwrap();
+        let mut worker = runtime.clipboard.clipboard_monitor_thread.lock()?;
         if self.is_closed() {
             anyhow::bail!("runtime is closed");
         }
@@ -537,7 +564,13 @@ impl Runtime {
             .spawn(move || {
                 let wait_handle = {
                     let Some(owner) = weak_owner.upgrade() else { return; };
-                    let monitor = owner.clipboard.monitor.lock().unwrap();
+                    let Ok(monitor) = owner.clipboard.monitor.lock() else {
+                        owner
+                            .clipboard
+                            .clipboard_monitor_running
+                            .store(false, Ordering::Release);
+                        return;
+                    };
                     monitor.prime();
                     monitor.wait_handle()
                 };
@@ -593,13 +626,16 @@ impl Runtime {
 
     pub(crate) fn stop_clipboard_monitor(self: &Arc<Self>) {
         let runtime = self;
-        let mut worker = runtime.clipboard.clipboard_monitor_thread.lock().unwrap();
-        runtime
-            .clipboard
-            .clipboard_monitor_running
-            .store(false, Ordering::Release);
-        runtime.clipboard.monitor.lock().unwrap().wake();
-        if let Some(handle) = worker.take() {
+        let mut handle = None;
+        runtime.clipboard.clipboard_monitor_thread.teardown(|worker| {
+            runtime
+                .clipboard
+                .clipboard_monitor_running
+                .store(false, Ordering::Release);
+            runtime.clipboard.monitor.teardown(|monitor| monitor.wake());
+            handle = worker.take();
+        });
+        if let Some(handle) = handle {
             handle.thread().unpark();
             let _ = handle.join();
         }
@@ -616,8 +652,7 @@ impl Runtime {
     ) -> anyhow::Result<()> {
         self.clipboard
             .monitor
-            .lock()
-            .unwrap()
+            .lock()?
             .write_image_and_suppress(
                 image.width() as usize,
                 image.height() as usize,

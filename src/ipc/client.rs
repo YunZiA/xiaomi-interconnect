@@ -9,19 +9,22 @@ use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::application_api::{AppError, AppResult, Update};
 use crate::application_events::{Changes, Domain};
+use crate::host::lock_policy::{CacheMutex, LatchMutex};
 use crate::host::logging::{Stage, Trace};
 use super::observation::RequestTimer;
 use crate::runtime::runtime_build_id;
 
 use super::framing::{read_frame, write_frame};
-use super::protocol::{ClientRole, RpcRequest, RpcResponse, ServerEvent, WireMessage};
+use super::protocol::{
+    ClientRole, RpcRequest, RpcResponse, ServerEvent, SettingsRpc, TypedRpc, WireMessage,
+};
 use super::transport::IpcStream;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -50,14 +53,25 @@ struct CachedMeta {
     current_uid: Option<String>,
     history_ttl_seconds: i32,
     mishare_save_dir: PathBuf,
+    language: crate::i18n::LanguagePreference,
+}
+
+fn reset_cached_meta(meta: &mut CachedMeta) {
+    *meta = CachedMeta {
+        account_generation: 0,
+        current_uid: None,
+        history_ttl_seconds: 0,
+        mishare_save_dir: PathBuf::new(),
+        language: crate::i18n::LanguagePreference::System,
+    };
 }
 
 /// 驱动任务与客户端句柄共享的状态；不持有 `writer_tx`，确保最后一个 `Arc<IpcClient>` 释放时能自动断开。
 struct IpcClientInner {
     changes: Arc<Changes>,
-    pending: Mutex<HashMap<u64, PendingResponder>>,
+    pending: LatchMutex<HashMap<u64, PendingResponder>>,
     next_id: AtomicU64,
-    meta: RwLock<CachedMeta>,
+    meta: CacheMutex<CachedMeta, fn(&mut CachedMeta)>,
     data_dir: PathBuf,
     server_build_id: String,
     server_pid: u32,
@@ -65,27 +79,19 @@ struct IpcClientInner {
     disconnected_tx: watch::Sender<bool>,
     shutdown_tx: watch::Sender<bool>,
     activate_notify: Notify,
-    open_mishare_queue: Mutex<VecDeque<Vec<PathBuf>>>,
+    open_mishare_queue: LatchMutex<VecDeque<Vec<PathBuf>>>,
     open_mishare_notify: Notify,
 }
 
 impl IpcClientInner {
     fn remove_pending(&self, id: u64) {
-        let mut guard = self
-            .pending
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.remove(&id);
+        self.pending.with(|guard| {
+            guard.remove(&id);
+        });
     }
 
     fn resolve_response(&self, id: u64, result: AppResult<RpcResponse>) {
-        let responder = {
-            let mut guard = self
-                .pending
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.remove(&id)
-        };
+        let responder = self.pending.with(|guard| guard.remove(&id));
         if let Some(responder) = responder {
             responder.resolve(result);
         }
@@ -121,25 +127,21 @@ impl IpcClientInner {
                 current_uid,
                 history_ttl_seconds,
                 mishare_save_dir,
+                language,
             } => {
-                let mut meta = self
-                    .meta
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut meta = self.meta.lock();
                 Self::apply_authoritative_account_meta(&mut meta, account_generation, current_uid);
                 meta.history_ttl_seconds = history_ttl_seconds;
                 meta.mishare_save_dir = mishare_save_dir;
+                meta.language = language;
+                #[cfg(not(test))]
+                crate::i18n::set_language_preference(language);
             }
             ServerEvent::ActivateWindow => {
                 self.activate_notify.notify_one();
             }
             ServerEvent::OpenMiShareSend { paths } => {
-                let mut queue = self
-                    .open_mishare_queue
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                queue.push_back(paths);
-                drop(queue);
+                self.open_mishare_queue.with(|queue| queue.push_back(paths));
                 self.open_mishare_notify.notify_one();
             }
             ServerEvent::Shutdown => {
@@ -151,40 +153,34 @@ impl IpcClientInner {
     fn refresh_meta_after_response(&self, hint: &RequestCacheHint, response: &RpcResponse) {
         match (hint, response) {
             (_, RpcResponse::AccountState(state)) => {
-                let mut meta = self
-                    .meta
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut meta = self.meta.lock();
                 meta.current_uid = (state.logged_in && !state.account_user_id.is_empty())
                     .then(|| state.account_user_id.clone());
             }
             (_, RpcResponse::SettingsState(state)) => {
-                let mut meta = self
-                    .meta
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut meta = self.meta.lock();
                 meta.history_ttl_seconds = state.history_ttl_seconds;
                 if !state.mishare_save_dir.is_empty() {
                     meta.mishare_save_dir = PathBuf::from(&state.mishare_save_dir);
                 }
+                meta.language = state.language;
+                #[cfg(not(test))]
+                crate::i18n::set_language_preference(state.language);
             }
             (_, RpcResponse::Update(Update::Account(state))) => {
-                let mut meta = self
-                    .meta
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut meta = self.meta.lock();
                 meta.current_uid = (state.logged_in && !state.account_user_id.is_empty())
                     .then(|| state.account_user_id.clone());
             }
             (_, RpcResponse::Update(Update::Settings(state))) => {
-                let mut meta = self
-                    .meta
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut meta = self.meta.lock();
                 meta.history_ttl_seconds = state.history_ttl_seconds;
                 if !state.mishare_save_dir.is_empty() {
                     meta.mishare_save_dir = PathBuf::from(&state.mishare_save_dir);
                 }
+                meta.language = state.language;
+                #[cfg(not(test))]
+                crate::i18n::set_language_preference(state.language);
             }
             (
                 _,
@@ -203,10 +199,7 @@ impl IpcClientInner {
                     current_uid,
                 },
             ) => {
-                let mut meta = self
-                    .meta
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut meta = self.meta.lock();
                 Self::apply_authoritative_account_meta(
                     &mut meta,
                     *account_generation,
@@ -214,39 +207,32 @@ impl IpcClientInner {
                 );
             }
             (RequestCacheHint::SettingsSetHistoryTtl(seconds), RpcResponse::Unit) => {
-                let mut meta = self
-                    .meta
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut meta = self.meta.lock();
                 meta.history_ttl_seconds = *seconds;
             }
             (RequestCacheHint::SettingsSetMishareSaveDir(path), RpcResponse::Unit) => {
-                let mut meta = self
-                    .meta
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut meta = self.meta.lock();
                 meta.mishare_save_dir = path.clone();
+            }
+            (RequestCacheHint::SettingsSetLanguage(language), RpcResponse::Unit) => {
+                let mut meta = self.meta.lock();
+                meta.language = *language;
+                #[cfg(not(test))]
+                crate::i18n::set_language_preference(*language);
             }
             _ => {}
         }
     }
 
     fn pop_open_mishare_send(&self) -> Option<Vec<PathBuf>> {
-        self.open_mishare_queue
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .pop_front()
+        self.open_mishare_queue.with(|queue| queue.pop_front())
     }
 
     fn mark_disconnected(&self) {
-        let pending: Vec<PendingResponder> = {
-            let mut guard = self
-                .pending
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let pending: Vec<PendingResponder> = self.pending.with(|guard| {
             self.disconnected.store(true, Ordering::Release);
             guard.drain().map(|(_, responder)| responder).collect()
-        };
+        });
         for responder in pending {
             responder.resolve(Err(AppError::Cancelled));
         }
@@ -293,6 +279,18 @@ impl IpcClient {
         })?
     }
 
+    /// 发起编译期强类型异步 RPC 请求；响应前照常刷新本地元数据缓存。
+    pub(crate) async fn call_async<R: TypedRpc>(&self, req: R) -> AppResult<R::Output> {
+        let resp = self.request_async(req.into()).await?;
+        R::decode_response(resp)
+    }
+
+    /// 发起编译期强类型同步阻塞 RPC 请求（30 秒超时，不调用 `block_on`）。
+    pub(crate) fn call_blocking<R: TypedRpc>(&self, req: R) -> AppResult<R::Output> {
+        let resp = self.request_blocking(req.into())?;
+        R::decode_response(resp)
+    }
+
     /// 发起异步强类型 RPC 请求。
     pub(crate) async fn request_async(&self, op: RpcRequest) -> AppResult<RpcResponse> {
         let trace = op.trace(self.session_id);
@@ -321,10 +319,11 @@ impl IpcClient {
     /// 发起无需等待应答的异步通知类 RPC 请求（非阻塞，可在 GPUI 主线程与 `Drop` 中安全调用）。
     ///
     /// 请求不写入 `pending` 表，服务端回传对应编号应答时由 `resolve_response` 自动忽略。
-    pub(crate) fn send_unawaited(&self, op: RpcRequest) {
+    pub(crate) fn send_unawaited(&self, op: impl Into<RpcRequest>) {
         if self.inner.disconnected.load(Ordering::Acquire) {
             return;
         }
+        let op = op.into();
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let trace = op.trace(self.session_id);
         trace.run(|| {
@@ -366,37 +365,23 @@ impl IpcClient {
     }
 
     pub(crate) fn account_generation(&self) -> u64 {
-        self.inner
-            .meta
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .account_generation
+        self.inner.meta.lock().account_generation
     }
 
     pub(crate) fn current_uid(&self) -> Option<String> {
-        self.inner
-            .meta
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .current_uid
-            .clone()
+        self.inner.meta.lock().current_uid.clone()
     }
 
     pub(crate) fn history_ttl_seconds(&self) -> i32 {
-        self.inner
-            .meta
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .history_ttl_seconds
+        self.inner.meta.lock().history_ttl_seconds
     }
 
     pub(crate) fn mishare_save_dir(&self) -> PathBuf {
-        self.inner
-            .meta
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .mishare_save_dir
-            .clone()
+        self.inner.meta.lock().mishare_save_dir.clone()
+    }
+
+    pub(crate) fn language(&self) -> crate::i18n::LanguagePreference {
+        self.inner.meta.lock().language
     }
 
     pub(crate) fn data_dir(&self) -> &Path {
@@ -453,16 +438,15 @@ impl IpcClient {
         responder: PendingResponder,
     ) -> AppResult<u64> {
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
-        {
-            let mut guard = self
-                .inner
-                .pending
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let registered = self.inner.pending.with(|guard| {
             if self.inner.disconnected.load(Ordering::Acquire) {
-                return Err(AppError::Cancelled);
+                return false;
             }
             guard.insert(id, responder);
+            true
+        });
+        if !registered {
+            return Err(AppError::Cancelled);
         }
 
         if self
@@ -480,15 +464,21 @@ impl IpcClient {
 enum RequestCacheHint {
     SettingsSetHistoryTtl(i32),
     SettingsSetMishareSaveDir(PathBuf),
+    SettingsSetLanguage(crate::i18n::LanguagePreference),
     None,
 }
 
 impl RequestCacheHint {
     fn from_request(op: &RpcRequest) -> Self {
         match op {
-            RpcRequest::SettingsSetHistoryTtl { seconds } => Self::SettingsSetHistoryTtl(*seconds),
-            RpcRequest::SettingsSetMishareSaveDir { path } => {
+            RpcRequest::Settings(SettingsRpc::SetHistoryTtl { seconds }) => {
+                Self::SettingsSetHistoryTtl(*seconds)
+            }
+            RpcRequest::Settings(SettingsRpc::SetMishareSaveDir { path }) => {
                 Self::SettingsSetMishareSaveDir(path.clone())
+            }
+            RpcRequest::Settings(SettingsRpc::SetLanguage { language }) => {
+                Self::SettingsSetLanguage(*language)
             }
             _ => Self::None,
         }
@@ -516,6 +506,7 @@ async fn connect_on_shared_rt(data_dir: PathBuf, role: ClientRole) -> io::Result
         current_uid,
         history_ttl_seconds,
         mishare_save_dir,
+        language,
         server_pid,
     ) = match ack {
         Some(WireMessage::HelloAck {
@@ -525,6 +516,7 @@ async fn connect_on_shared_rt(data_dir: PathBuf, role: ClientRole) -> io::Result
             current_uid,
             history_ttl_seconds,
             mishare_save_dir,
+            language,
             server_pid,
         }) => (
             build_id,
@@ -533,6 +525,7 @@ async fn connect_on_shared_rt(data_dir: PathBuf, role: ClientRole) -> io::Result
             current_uid,
             history_ttl_seconds,
             mishare_save_dir,
+            language,
             server_pid,
         ),
         Some(_) => {
@@ -554,16 +547,24 @@ async fn connect_on_shared_rt(data_dir: PathBuf, role: ClientRole) -> io::Result
     let (shutdown_tx, _shutdown_rx) = watch::channel(false);
     let changes = Arc::new(Changes::default());
 
+    #[cfg(not(test))]
+    crate::i18n::set_language_preference(language);
+
     let inner = Arc::new(IpcClientInner {
         changes: Arc::clone(&changes),
-        pending: Mutex::new(HashMap::new()),
+        pending: LatchMutex::new(HashMap::new()),
         next_id: AtomicU64::new(1),
-        meta: RwLock::new(CachedMeta {
-            account_generation,
-            current_uid,
-            history_ttl_seconds,
-            mishare_save_dir,
-        }),
+        meta: CacheMutex::with_repair(
+            CachedMeta {
+                account_generation,
+                current_uid,
+                history_ttl_seconds,
+                mishare_save_dir,
+                language,
+            },
+            "IPC 客户端状态缓存",
+            reset_cached_meta as fn(&mut CachedMeta),
+        ),
         data_dir: ack_data_dir,
         server_build_id,
         server_pid,
@@ -571,7 +572,7 @@ async fn connect_on_shared_rt(data_dir: PathBuf, role: ClientRole) -> io::Result
         disconnected_tx,
         shutdown_tx,
         activate_notify: Notify::new(),
-        open_mishare_queue: Mutex::new(VecDeque::new()),
+        open_mishare_queue: LatchMutex::new(VecDeque::new()),
         open_mishare_notify: Notify::new(),
     });
 
@@ -632,6 +633,7 @@ mod tests {
             current_uid: Some("fixture-new".into()),
             history_ttl_seconds: 3600,
             mishare_save_dir: PathBuf::new(),
+            language: crate::i18n::LanguagePreference::System,
         };
 
         // 迟到的旧代次 StateSync 不得回滚较新的 account_generation 与 current_uid。

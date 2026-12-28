@@ -11,94 +11,31 @@
 
 ## 传输方式
 
-主实例在同一进程内持有 `Runtime`。GPUI 通过 [Application API](modules/12_application_api.md) 的 `AppClient` 发起 Rust 原生命令。Unix 下已有的 `ui.sock` 同时承担单实例唤醒和本地 v1 调试。Windows 的单实例唤醒使用会话内命名对象。
+主实例在同一进程内持有 `Runtime`。GPUI 与客户端业务调用统一通过 [Application API](modules/12_application_api.md) 的 `AppClient`（进程内或强类型本地 IPC）执行。Unix 下已有的 `ui.sock` 已收敛为**单实例唤醒（`"activate"`）+ 4 个只读诊断查询**；Windows 的单实例唤醒使用会话内命名对象。
 
-Unix 监听器将套接字权限设为 `0600`，读取命令前校验内核报告的对端 UID。每个连接只接受一条 `activate` 或 JSON 命令，推荐以换行结束。最多同时处理 16 个连接，命令上限为 1 MiB，读写分别限时 2 秒。读写超时不能作为业务取消的凭据。
+Unix 监听器将套接字权限设为 `0600`，读取命令前校验内核报告的对端 UID。每个连接只接受一条 `activate` 或 JSON 只读诊断请求，推荐以换行结束。最多同时处理 16 个连接，命令上限为 1 MiB，读写分别限时 2 秒。读写超时不能作为业务取消的凭据。
 
-同一用户的本地程序仍能查询历史和设备信息并执行写命令。不要转发到网络或共享给其他用户。套接字输出会清空热点口令和远程挂载口令，字段形状保留。诊断记录应避免收集原始请求、历史正文、设备标识和本地路径。
+JSON v1 控制面不再提供任何业务写命令；所有未列入下表的写方法或历史领域方法均统一返回 `{"version":1,"ok":false,"error":{"code":"unsupported_method","message":"Unsupported daemon API method"}}`（版本不匹配返回 `unsupported_version`，运行时已关闭返回 `runtime_closed`）。不要将 `ui.sock` 转发到网络或共享给其他用户。套接字输出会清空热点口令和远程挂载口令，字段形状保留。诊断记录应避免收集原始请求、历史正文、设备标识和本地路径。
 
 入站服务是同一进程内的线程（`src/runtime/service_threads.rs`，线程名
 `xiaomi-inbound-service`），事件与命令经 `src/runtime/service_bus.rs` 的强类型枚举
 （`XiaomiServiceMessage` 与 `XiaomiServiceCommand`）在内存通道中直接交换，无字符串前缀或
 Base64/JSON 二次编解码。
 
-两种入口共享 Runtime 的业务校验与状态写入。互传进度和通知状态经实例内业务接口更新，显式调用 `notify_trans.report` 仍经过统一过滤、去重和入库。
-
 ## 方法
 
-下表列出**稳定子集**。完整路由见 `src/runtime/control_plane/mod.rs` 中的
-`dispatch_daemon_request_typed`、`dispatch_service_api_typed` 及各领域子模块。
+JSON v1 控制面（`src/runtime/control_plane/mod.rs` 中的 `dispatch_daemon_request_typed`）仅保留以下 **4 个只读诊断方法**；其余一切写操作（服务启停、配置修改、账号操作、剪贴板/互传/投屏/响铃/热点/通知/远程文件控制等）均已裁剪，统一通过 `AppClient` / 强类型 IPC 执行。
 
 | 方法 | 预期阻塞 | 参数 | 结果 |
 | --- | --- | --- | --- |
-| `ui.full_snapshot` | ~2s | `{}` | 快照 + 历史、传输、通知、通知流转状态、设备档案、响铃状态与偏好设置 |
-| `service.start` | 2s | `{}` | 完整服务快照 |
-| `service.stop` | 2s | `{}` | 完整服务快照 |
-| `service.snapshot` | 2s | `{}` | 完整服务快照 |
-| `service.refresh_devices` | 2s | `{}` | 请求 BLE 运行时立即强制所有已知设备重做一次 `00150323` 设备信息交换（忽略门控间隔），返回即时快照；BLE 未运行时静默忽略 |
+| `service.snapshot` | 2s | `{}` | 完整服务与无线电诊断快照（来源：`src/runtime/radio_diagnostics.rs`） |
 | `service.capabilities` | 2s | `{}` | API/协议标识、内容类型、能力清单与宿主平台 |
-| `clipboard.send_text` | 2s | `{"text":"..."}` | `{"accepted":true}` |
-| `clipboard.send_file` | 2s | `{"path":"/abs/file","mime_type":"..."}` | `{"accepted":true}` |
-| `clipboard.send_files` | 2s | `{"paths":["/abs/a","/abs/b"]}` | `{"accepted":true}` |
-| `clipboard.write_text` | 2s | `{"text":"..."}` | `{"accepted":true}`（本地写入，3 秒自抑制） |
-| `clipboard.history` | 2s | `{}` | 剪贴板记录数组（持久化 DB 或内存快照） |
-| `clipboard.clear_history` | 2s | `{}` | `{"deleted":<count>}` |
-| `remote_file.rename` | 等待挂载或 SMB 返回 | `{"device_id":"fixture-peer","src_path":"/sdcard/示例.txt","dst_path":"/sdcard/新名称.txt"}` | 成功返回 `{"ok":true}`。仅允许同一设备内的文件或目录重命名和移动。确认目标重名时返回 `remote_file_already_exists`，其他失败返回 `remote_file_rename_failed` |
-| `mishare.prepare_send` | 2s | `{"path":"/abs/file"}` | 出站元数据（`transfer_id`、`file_name`、`file_size`、`mime_type`、`sha256_hash`、`total_chunks`、`chunk_size`） |
-| `mishare.send` | 立即返回 | `{"path":"/abs/file","paths":["/abs/a",...],"target":"device_id_or_name"}` | `{"status":"accepted","transfer_id":"...","transfer_ids":["...",...],"file_name":"...","file_size":N,"target":"...","transport":"initiating","ble_only_hint":false}` |
-| `mishare.cancel` | 2s | `{"task_id":"..."}`（或 `transfer_id`，使用本地进度编号） | `{"status":"cancelled","task_id":"...","packet_len":N}`，停止本地任务，工作线程按实际协议通知对端。长度为 v1 参考包长度。任务不存在或已结束时返回错误。 |
-| `mishare.status` | 2s | `{}` | `{"enabled":true,"service":"com.xiaomi.mirror:CrossFileShare","active_transfers":[...],"download_dir":"..."}` |
-| `mishare.transfers` | 2s | `{}` | 传输记录组成的**裸 JSON 数组** |
-| `ringfind.start` | 2s | `{"device_id":"...","device_name":"...","user_name":"..."}` | `{"status":<响铃状态>}` |
-| `ringfind.stop` | 2s | `{"device_id":"..."}` | `{"status":<响铃状态>}` |
-| `notify_trans.status` | 2s | `{}` | `{peer_id, phase, attempts, error_code, apps, channel_ready, subscription_delivery}` 数组，`phase` ∈ `disconnected`/`exchanging_key`/`subscribing`/`ready`/`permission_denied`/`switch_off`/`failed`/`timed_out` |
-| `notify_trans.history` | 2s | `{}` | `{"notifications":[...]}` |
-| `notify_trans.delete` | 2s | `{"id":123}` | `{"deleted":true}` |
-| `notify_trans.clear` | 2s | `{}` | `{"cleared":true}` |
 | `plugin.capabilities` | 2s | `{}` | 网卡、地址、属性、支持的业务服务及当前 BLE 角色状态（`ble`） |
-| `config.device_name.set` | 2s | `{"device_name":str}` | `{"device_name":str}`；首尾空白会去除，名称须为 1–64 个 UTF-8 字节且不含控制字符；写入配置后更新运行中的 BLE 广播，入站 Lyra 广播线程最多每 30 秒读取一次新名称，不会主动断开现有设备连接。 |
-| `config.device_profile.get` | 即时 | `{}` | 返回当前 `mode`、`identity_ready`、`macbook_credentials`、`preferences` 与 `confirm_network_switch`。 |
-| `config.device_mode.set` | 等待服务切换 | `{"mode":"macbook"}` | 可选 `xiaomi_pc`、`macbook`、`xiaomi_pad`。只读取已有证书，不申请。预检失败保留当前服务，启动失败尝试回滚。成功返回身份状态。 |
-| `config.transfer_preferences.set` | 等待配置落盘 | `{"mode":"macbook","preferences":{"prefer_lan":true,"prevent_wifi_switch":true,"allow_cross_network":false}}` | 仅更新当前身份，必须给出三个布尔值。禁止切网优先。失败返回 `invalid_params` 或 `device_profile_failed`。 |
-| `mirror.status` | 2s | `{}` | 投屏会话状态、协议、本机 `miplay_id`、当前活跃投屏设备列表（`active_devices`）、按设备索引的 RTSP/MPEG-TS 统计（`device_streams` / `stream_stats`）与信令会话列表。`mirror_cast_sessions[].file_server.status` 为 `unobserved`（未收到认证握手）、`not_advertised`（未声明端口）、`invalid_port`（端口越界）或 `advertised`（同时返回 `file_server.port`）。端口声明不能证明远程目录已授权。 |
-| `mirror.cast` | 2s | `{"device_key":"<ip[:port]>","device_id":"..."}` | 启动指定设备的 WFD RTSP Sink 连接手机 `WifiDisplaySource`（默认端口 `7236`）并接收 MPEG-2 TS 流（支持多设备并发） |
-| `mirror.open_screen` | 2s | `{"device_id":"...","ip":"...","session_id":0,"screen_id":0}` | 发送 `ProtoScreenAction(OPEN_SCREEN)` 控制消息并在提供 IP 时拉起 RTSP 会话（不影响其他已投屏设备） |
-| `mirror.inject_touch` | 2s | `{"device_id":"...","action":"down\|move\|up\|scroll","x":f64,"y":f64,"window_w":f64,"window_h":f64}` | 编码并注入多指触控或滚轮事件至指定设备的投屏控制通道 |
-| `mirror.inject_command` | 2s | `{"device_id":"...","command":"back\|home\|menu\|power","key_code":u32,"down":bool}` | 向指定设备的投屏通道注入系统导航指令或 Android KeyEvent 按键消息 |
-| `mirror.stop` | 2s | `{"device_id":"..."}`（可选） | 若指定 `device_id`/`ip` 则仅终止该设备的投屏会话与窗口；未指定则终止全部投屏会话 |
-| `mirror.request_idr` | 2s | `{"device_id":"..."}`（可选） | 通过 RTSP `SET_PARAMETER`（`wfd_idr_request`）请求指定设备的关键帧。空目标请求全部流，非空目标未匹配时不广播 |
-| `mirror.set_audio_routing` | 2s | `{"device_id":"...","ip":"...","audio_to_pc":bool,"toggle":bool}` | 切换指定设备投屏声音输出端（下发 `EVENT_PAD_SOUND_ON (32)` 并同步桌面音频播放器静音/恢复），返回 `{"audio_to_pc":bool,"delivered":N}` |
-| `config.notifications.get` / `.set` | 2s | `{}` / `{"enabled":bool}` | `{"enabled":bool}` |
-| `config.tray_flash.get` / `.set` | 2s | `{}` / `{"enabled":bool}` | `{"enabled":bool}` |
-| `config.cross_device_flow.get` / `.set` | 2s | `{}` / `{"enabled":bool}` | `{"enabled":bool}`；跨设备流转总开关，持久化到 `config.json` 并即时启停本地发现、广播与全部跨设备互联服务 |
-| `config.notification_relay.get` / `.set` | 2s | `{}` / `{"enabled":bool}` | `{"enabled":bool}`；跨设备通知流转分项开关，关闭时向活跃设备退订并清理内存密钥，重开时触发新一轮密钥协商 |
-| `config.mirror_relay.get` / `.set` | 2s | `{}` / `{"enabled":bool}` | `{"enabled":bool}`；投屏与应用流转分项开关，关闭时终止活跃投屏会话并拒绝入站投屏/应用流转请求 |
-| `account.load` | 2s | `{}` | `{"logged_in":bool}` |
-| `account.logged_in` | 2s | `{}` | `{"logged_in":bool}` |
-| `account.logout` | 2s | `{}` | `{"accepted":true}` |
-| `account.store` | 2s | `{"user_id":"...","service_token":"...","c_user_id":"...","ssecurity":"...","pass_token":"..."}` | `{"accepted":true}` |
-| `account.user_name` | 2s | `{}` | `{"name":"<显示名>"}`（未登录时为 `"未登录"`） |
+| `ui.full_snapshot` | ~2s | `{}` | `service.snapshot` + 剪贴板历史、互传进度、通知历史与流转状态、设备档案、响铃/投屏/热点状态与偏好设置 |
 
-所有 `account.*` 方法都只是本地凭据保管箱操作，从不等待网络往返。
+`ui.full_snapshot.history` 会按 `source_device_id` 精确匹配设备列表及本地已知设备信息，补全缺失或 BLE 占位来源名。已有的非占位名称保持不变；找不到对应设备时保留原值，读取不会改写历史数据库。
 
-`clipboard.history` 与 `ui.full_snapshot.history` 会按 `source_device_id` 精确匹配设备列表及本地已知设备信息，补全缺失或 BLE 占位来源名。已有的非占位名称保持不变；找不到对应设备时保留原值，读取不会改写历史数据库。
-
-### `mishare.send`
-
-处理函数先为全部文件准备元数据和各自的传输记录，再启动
-`mishare-send-batch` 工作线程并立即返回。批次内文件顺序发送，跨批次也不会并发占用手机互传通道。
-返回的 `transfer_id`、`file_name` 和 `file_size` 保留首文件的兼容字段，
-`transfer_ids` 包含本批次全部任务。返回的 `status` 恒为
-`"accepted"`，仅表示已登记任务，不表示连接、许可或传输已经开始。初始 `transport` 为 `"initiating"`；`ble_only_hint` 为发现信息给出的介质提示，不是最终介质选择结果。
-
-完成、失败与进度都通过 `mishare.transfers` 观察。传输完成后记录的真实通道标签为
-`continuity_kcp`、`express_channel`、`continuity_p2p_kcp`、`continuity_ble_gatt`。
-参数接受 `path`（单文件）和/或 `paths`（多文件）；两者都为空时返回
-`invalid_params`。
-
-### `mishare.transfers`
-
-返回裸 JSON 数组（没有对象包装）。每条记录是一个 `TransferProgress`：
+完整快照的 `transfers` 中每条记录是一个 `TransferProgress`：
 
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
@@ -114,13 +51,9 @@ Base64/JSON 二次编解码。
 | `transport_channel` | string | `Wi-Fi`、`蓝牙` 等 |
 | `local_path` | string | 已知时保存的文件路径 |
 
-### `ringfind.start` / `ringfind.stop`
+完整快照的 `clipboard_apply_outcomes` 分别记录系统写入与历史保存（含领取中的 `pending`，重复投递仅重试失败落点），`clipboard_publications` 记录每个对端的交付状态；`mirror_operation_states` 区分投屏协商、播放、暂停及终止，`mirror_devices` 仍描述已打开的实际窗口；`ringfind_operations` 展示按设备、操作 ID 维护的手机响铃确认结果。
 
-两者都返回 `{"status": ...}`。空 `device_id` 操作本机音频，返回本机结果；非空目标则登记独立远端操作，返回协议常量 `OK` 仅表示已受理，不表示手机已经开始或停止响铃。读取 `ringfind.status.remote_operations` 或完整快照的 `ringfind_operations` 查看按设备、操作 ID 维护的手机确认结果。
-
-完整快照的 `clipboard_apply_outcomes` 分别记录系统写入与历史保存（含领取中的 `pending`，重复投递仅重试失败落点），`clipboard_publications` 记录每个对端的交付状态；`mirror_operation_states` 区分投屏协商、播放、暂停及终止，`mirror_devices` 仍描述已打开的实际窗口。`mirror.status` 的全局阶段、活跃设备及 `operation_states` 取自同一操作快照；直接 `mirror.cast` 返回当前实际阶段，TCP 连接成功时不再固定返回 `streaming`。
-
-`notify_trans.history` 与 `ui.full_snapshot.notifications` 的每条历史记录都含
+`ui.full_snapshot.notifications` 的每条历史记录都含
 `app_icon_path` 字段：可用的本地 PNG 绝对路径，或不可用时的 `null`。图标按 Android
 包名从小米公开应用商店解析，磁盘缓存 30 天。查询/刷新在后台线程执行，客户端在下一次
 快照中取到结果。历史文件无需迁移。

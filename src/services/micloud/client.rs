@@ -50,11 +50,17 @@ mod models;
 pub use models::*;
 mod cache;
 pub use cache::*;
+mod content_access;
+mod e2ee;
+pub(crate) use content_access::CloudContentAccess;
 mod find;
 mod gallery;
+mod kss;
+mod thumbnails;
 mod note_images;
 mod notes;
 mod request;
+pub(crate) use request::{cloud_e2ee_notice, cloud_edit_notice};
 mod snapshot;
 mod todo;
 
@@ -62,6 +68,10 @@ mod todo;
 pub struct MiCloudAccountClient {
     data_dir: PathBuf,
     cache_gate: Option<super::passport::CacheWriteGate>,
+    content_access: std::sync::Arc<CloudContentAccess>,
+    content_state: std::sync::Arc<tokio::sync::OnceCell<std::sync::Arc<e2ee::State>>>,
+    #[cfg(test)]
+    keybag_loopback: Option<std::net::SocketAddr>,
     pub user_id: String,
     pub pass_token: String,
     pub c_user_id: String,
@@ -73,13 +83,23 @@ impl MiCloudAccountClient {
         Self {
             data_dir,
             cache_gate: None,
+            content_access: Default::default(),
+            content_state: Default::default(),
+            #[cfg(test)]
+            keybag_loopback: None,
             user_id,
             pass_token,
             c_user_id,
             e2ee_enabled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
-    pub(crate) fn with_cache_gate(mut self, gate: super::passport::CacheWriteGate) -> Self {
+    /// 运行时为同一账号代次的所有请求注入共享的写入限制和缓存校验。
+    pub(crate) fn with_account_session(
+        mut self,
+        access: std::sync::Arc<CloudContentAccess>,
+        gate: super::passport::CacheWriteGate,
+    ) -> Self {
+        self.content_access = access;
         self.cache_gate = Some(gate);
         self
     }
@@ -141,7 +161,7 @@ mod tests {
     #[test]
     fn failed_snapshot_module_retains_existing_data() {
         let previous = vec!["mock-note"];
-        let mut errors = Vec::new();
+        let mut errors = CloudSyncErrors::default();
         let kept = keep_previous_on_error(
             Err(anyhow::anyhow!("mock failure")),
             previous,
@@ -150,7 +170,9 @@ mod tests {
             &mut errors,
         );
         assert_eq!(kept, vec!["mock-note"]);
-        assert_eq!(errors, vec!["笔记"]);
+        assert_eq!(errors.modules, vec!["笔记"]);
+        assert!(errors.retained_cache);
+        assert!(errors.e2ee_modules.is_empty());
         let empty = keep_previous_on_error(Ok(Vec::<&str>::new()), kept, "笔记", 4, &mut errors);
         assert!(empty.is_empty());
     }
@@ -215,7 +237,7 @@ mod tests {
     }
 
     #[test]
-    fn micloud_request_omits_toxic_e2ee_header_and_handles_hex_framing_and_80005() {
+    fn micloud_request_retries_80005_but_stops_on_11008_with_either_header_state() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let ssecurity = base64::engine::general_purpose::STANDARD.encode(b"1234567890abcdef");
@@ -246,7 +268,7 @@ mod tests {
 
             let server = tokio::spawn(async move {
                 let mut seen = Vec::<(String, Option<String>, Option<String>)>::new();
-                for idx in 0..3 {
+                for idx in 0..5 {
                     let (mut stream, _) = listener.accept().await.expect("accept");
                     let mut buf = vec![0u8; 8192];
                     let n = stream.read(&mut buf).await.expect("read req");
@@ -290,6 +312,8 @@ mod tests {
                     // 模拟真实小米云网关：一旦携带 X-E2EE，立即返回“服务维护中,请等待”
                     let resp_json = if x_e2ee.is_some() {
                         json!({"code": -1, "reason": "服务维护中,请等待"})
+                    } else if parsed.path() == "/mic/todo/pc/v1/user/records" {
+                        json!({"code": 11008, "description": "模拟云端原文", "retriable": false})
                     } else if parsed.path() == "/mic/note/pc/v3.1/user/full" {
                         json!({"code": 0, "data": {"entries": [{"id": "42"}], "lastPage": true}})
                     } else if parsed.path() == "/mic/gallery/pc/v3/user/full"
@@ -326,6 +350,7 @@ mod tests {
                 "fixture-cuid-01".into(),
                 root.clone(),
             );
+            client.use_plain_fixture();
             let base = format!("http://{addr}");
 
             // 1. 常规同步请求：不带 X-E2EE 和 X-E2EE-STATUS，多帧响应正常解包
@@ -340,7 +365,24 @@ mod tests {
             assert_eq!(note_data["entries"][0]["id"], "42");
             assert!(!client.e2ee_enabled.load(std::sync::atomic::Ordering::Acquire));
 
-            // 2. 遇 80005 时自动翻转 e2ee_enabled 仅补发 X-E2EE-STATUS: true（仍不带 X-E2EE）
+            let error = client.list_todos_from_host(&base).await.unwrap_err();
+            assert_eq!(classify_cloud_error(&error), CloudSyncReason::E2eeRequired);
+            assert_eq!(classify_cloud_error(&error).as_log_code(), "not_supported");
+            let wrapped = error.context("模拟请求上下文");
+            let notice = cloud_e2ee_notice(&wrapped).unwrap();
+            assert!(notice.contains("端到端加密") && notice.contains("11008"));
+            assert!(!notice.contains("模拟"));
+            assert!(!client.e2ee_enabled.load(std::sync::atomic::Ordering::Acquire));
+
+            // 受限后的普通写入必须在本地终止，不占用模拟服务端的下一次请求。
+            let denied = client
+                .clone()
+                .micloud_request("POST", &base, "/mic/todo/pc/v1/user/records", &BTreeMap::new())
+                .await
+                .unwrap_err();
+            assert!(cloud_e2ee_notice(&denied).unwrap().contains("已停止普通写入"));
+
+            // 遇 80005 时自动翻转 e2ee_enabled 仅补发 X-E2EE-STATUS: true（仍不带 X-E2EE）
             let gal_params = BTreeMap::from([("limit".into(), "50".into())]);
             let gal_data = client
                 .micloud_request("GET", &base, "/mic/gallery/pc/v3/user/full", &gal_params)
@@ -349,12 +391,18 @@ mod tests {
             assert_eq!(gal_data["content"][0]["id"], "88");
             assert!(client.e2ee_enabled.load(std::sync::atomic::Ordering::Acquire));
 
+            let error = client.list_todos_from_host(&base).await.unwrap_err();
+            assert_eq!(classify_cloud_error(&error), CloudSyncReason::E2eeRequired);
+            assert!(client.e2ee_enabled.load(std::sync::atomic::Ordering::Acquire));
+
             let seen = server.await.expect("server join");
-            assert_eq!(seen.len(), 3);
+            assert_eq!(seen.len(), 5);
             assert!(seen.iter().all(|(_, e2ee, _)| e2ee.is_none()));
             assert_eq!(seen[0].2, None);
             assert_eq!(seen[1].2, None);
-            assert_eq!(seen[2].2.as_deref(), Some("true"));
+            assert_eq!(seen[2].2, None);
+            assert_eq!(seen[3].2.as_deref(), Some("true"));
+            assert_eq!(seen[4].2.as_deref(), Some("true"));
         });
 
         let _ = fs::remove_dir_all(root);
@@ -492,6 +540,7 @@ mod tests {
                 "fixture-cuid-02".into(),
                 root.clone(),
             );
+            client.use_plain_fixture();
             let todos = client
                 .list_todos_from_host(&format!("http://{addr}"))
                 .await

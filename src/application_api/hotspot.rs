@@ -1,15 +1,14 @@
-use super::{client::HotspotApi, AppClient, AppResult, HotspotDeviceView, HotspotState};
-use crate::ipc::protocol::{RpcRequest, RpcResponse};
+use super::{client::HotspotApi, AppResult, HotspotDeviceView, HotspotState};
+use crate::ipc::protocol::hotspot_rpc;
 
 impl HotspotApi<'_> {
     pub(crate) fn snapshot(&self) -> HotspotState {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc.request_blocking(RpcRequest::HotspotSnapshot) {
-                Ok(RpcResponse::HotspotState(state)) => state,
-                _ => HotspotState {
+            return ipc
+                .call_blocking(hotspot_rpc::Snapshot)
+                .unwrap_or_else(|_| HotspotState {
                     hotspot_devices: Vec::new(),
-                },
-            };
+                });
         }
         HotspotState {
             hotspot_devices: self
@@ -27,13 +26,9 @@ impl HotspotApi<'_> {
 
     pub(crate) async fn set_enabled(&self, device_id: String, enabled: bool) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::HotspotSetEnabled { device_id, enabled })
-                .await?
-            {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc
+                .call_async(hotspot_rpc::SetEnabled { device_id, enabled })
+                .await;
         }
         self.0
             .run(move |rt| {
@@ -50,13 +45,7 @@ impl HotspotApi<'_> {
     /// 手动请求本机连接指定设备已开启的个人热点 Wi-Fi。
     pub(crate) async fn connect_wifi(&self, device_id: String) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
-            return match ipc
-                .request_async(RpcRequest::HotspotConnectWifi { device_id })
-                .await?
-            {
-                RpcResponse::Unit => Ok(()),
-                _ => Err(AppClient::unexpected_ipc_response()),
-            };
+            return ipc.call_async(hotspot_rpc::ConnectWifi { device_id }).await;
         }
         self.0
             .run(move |rt| {

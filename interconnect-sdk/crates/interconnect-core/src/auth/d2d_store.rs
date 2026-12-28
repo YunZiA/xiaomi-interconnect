@@ -10,10 +10,11 @@
 //! 缓存共享已解码的紧凑记录切片，避免每次握手重复读盘、反序列化及椭圆曲线校验。
 //! 本模块刻意不为含密钥类型实现 `Debug`。
 
+use crate::util::lock_policy::{CacheMutex, CriticalMutex};
 use std::{
     collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use anyhow::{bail, Context};
@@ -193,15 +194,13 @@ impl StoredD2dKey {
     }
 }
 
-static D2D_STORE_IO_LOCK: Mutex<()> = Mutex::new(());
+static D2D_STORE_IO_LOCK: CriticalMutex<()> = CriticalMutex::new((), "D2D 密钥事务");
 /// 仅在持有 `D2D_STORE_IO_LOCK` 时读写，按路径缓存最新已校验的只读快照。
-static D2D_PARSED_CACHE: Mutex<Vec<(PathBuf, FileStamp, Arc<ParsedD2dStore>)>> =
-    Mutex::new(Vec::new());
+static D2D_PARSED_CACHE: CacheMutex<Vec<(PathBuf, FileStamp, Arc<ParsedD2dStore>)>> =
+    CacheMutex::with_repair(Vec::new(), "D2D 密钥解析缓存", Vec::clear);
 
 fn cache_get(path: &Path, stamp: FileStamp) -> Option<Arc<ParsedD2dStore>> {
-    let mut cache = D2D_PARSED_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cache = D2D_PARSED_CACHE.lock();
     let pos = cache.iter().position(|(p, _, _)| p == path)?;
     if cache[pos].1 != stamp {
         cache.remove(pos);
@@ -214,9 +213,7 @@ fn cache_get(path: &Path, stamp: FileStamp) -> Option<Arc<ParsedD2dStore>> {
 }
 
 fn cache_put(path: &Path, stamp: FileStamp, store: Arc<ParsedD2dStore>) {
-    let mut cache = D2D_PARSED_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cache = D2D_PARSED_CACHE.lock();
     if let Some(pos) = cache.iter().position(|(p, _, _)| p == path) {
         cache.remove(pos);
     }
@@ -227,9 +224,7 @@ fn cache_put(path: &Path, stamp: FileStamp, store: Arc<ParsedD2dStore>) {
 }
 
 fn cache_remove(path: &Path) {
-    let mut cache = D2D_PARSED_CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cache = D2D_PARSED_CACHE.lock();
     cache.retain(|(p, _, _)| p != path);
 }
 
@@ -298,7 +293,7 @@ impl D2dKeyStore {
         path: &Path,
         target_peer_key_index: u32,
     ) -> Vec<(u32, u32, DirectionalD2dKeys)> {
-        if let Ok(_guard) = crate::util::lock_policy::lock_required(&D2D_STORE_IO_LOCK, "D2D 密钥事务") {
+        if let Ok(_guard) = D2D_STORE_IO_LOCK.lock() {
             match load_cached_validated_locked(path) {
                 Ok(Some(store)) => {
                     let mut list: Vec<(bool, i64, u32, u32, [u8; D2D_KEY_LEN])> = store
@@ -359,7 +354,7 @@ impl D2dKeyStore {
 
     /// 读取每个对端 DID 最新一条 D2D 密钥与 `peer_key_index`，供 BLE 入站解密使用。
     pub fn load_all_newest_by_peer(path: &Path) -> HashMap<String, ([u8; D2D_KEY_LEN], u32)> {
-        if let Ok(_guard) = crate::util::lock_policy::lock_required(&D2D_STORE_IO_LOCK, "D2D 密钥事务") {
+        if let Ok(_guard) = D2D_STORE_IO_LOCK.lock() {
             match load_cached_validated_locked(path) {
                 Ok(Some(store)) => {
                     let mut map: HashMap<String, ([u8; D2D_KEY_LEN], u32, i64)> = HashMap::new();
@@ -422,7 +417,7 @@ impl D2dKeyStore {
 
     /// 读取指定对端 DID 最新一条 D2D 会话密钥及 `peer_key_index`。
     pub fn load_newest_for_peer(path: &Path, peer_did: &str) -> Option<([u8; D2D_KEY_LEN], u32)> {
-        if let Ok(_guard) = crate::util::lock_policy::lock_required(&D2D_STORE_IO_LOCK, "D2D 密钥事务") {
+        if let Ok(_guard) = D2D_STORE_IO_LOCK.lock() {
             match load_cached_validated_locked(path) {
                 Ok(Some(store)) => {
                     if peer_did == store.local_did.as_ref() {
@@ -487,7 +482,7 @@ impl D2dKeyStore {
         if peer_did.is_empty() || peer_key_index == 0 {
             return false;
         }
-        let Ok(_guard) = crate::util::lock_policy::lock_required(&D2D_STORE_IO_LOCK, "D2D 密钥事务") else {
+        let Ok(_guard) = D2D_STORE_IO_LOCK.lock() else {
             return false;
         };
         let Ok(Some(current)) = load_cached_validated_locked(path) else {
@@ -542,7 +537,7 @@ impl D2dKeyStore {
         trusted_peers: &TrustedPeerStore,
     ) -> anyhow::Result<Self> {
         let path = path.into();
-        let _guard = crate::util::lock_policy::lock_required(&D2D_STORE_IO_LOCK, "D2D 密钥事务")?;
+        let _guard = D2D_STORE_IO_LOCK.lock()?;
         Self::load_locked(path, &identity.uid, &identity.did, trusted_peers)
     }
 
@@ -634,7 +629,7 @@ impl D2dKeyStore {
 
         // 每条握手持有自己的快照；提交前在同一事务门禁中刷新最新共享缓存，
         // 避免覆盖并发快速连接持久化的有效上下文。
-        let _guard = crate::util::lock_policy::lock_required(&D2D_STORE_IO_LOCK, "D2D 密钥事务")?;
+        let _guard = D2D_STORE_IO_LOCK.lock()?;
         let current = Self::load_locked(
             self.path.clone(),
             &self.store.account_uid,

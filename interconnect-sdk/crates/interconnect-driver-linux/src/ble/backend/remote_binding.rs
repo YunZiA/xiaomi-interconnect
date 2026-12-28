@@ -13,6 +13,10 @@ macro_rules! implement_remote_binding {
         use uuid::Uuid;
 
         impl DiscoveryBackend for $binding::Adapter {
+            fn le_initiating(&self, address: BleAddress) -> Option<bool> {
+                super::controller::initiating(self.name(), address)
+            }
+
             fn set_discovery_filter(&self, duplicate_data: bool) -> BoxFuture<'_, Result<()>> {
                 Box::pin(async move {
                     Ok(self

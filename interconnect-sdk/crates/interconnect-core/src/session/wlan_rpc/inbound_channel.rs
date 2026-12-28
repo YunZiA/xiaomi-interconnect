@@ -5,7 +5,7 @@
 //! 统一驱动，不在物理 KCP 轮询线程同步调用业务 Handler。
 
 use super::{
-    complete_route, send_packet, AuthenticatedWlan, NegotiatedRpc, Route, RouteStage,
+    complete_route, send_packet, AuthPhase, AuthenticatedWlan, NegotiatedRpc, Route, RouteStage,
     SocketJobKind,
 };
 use crate::{
@@ -85,7 +85,7 @@ pub(super) fn activate_inbound_server(
             inbound_tx,
             outbound_rx,
         };
-        route.stage = RouteStage::Proxy(Box::new(active));
+        route.stage = RouteStage::EstablishedProxy(Box::new(active));
         tracing::info!(
             service = %route.service,
             server_channel_id,
@@ -103,7 +103,7 @@ pub(super) fn activate_inbound_server(
     } else {
         let socket = server.take_socket_job().context("数据 Socket 已交付")?;
         tracing::info!(service = %route.service, "WLAN RPC 已发送入站数据端口");
-        route.stage = RouteStage::Socket;
+        route.stage = RouteStage::AwaitingSocket;
         Ok(complete_route(route, peer_ip, SocketJobKind::Accept(socket)))
     }
 }
@@ -127,7 +127,7 @@ pub(super) fn handle_inbound_channel_payload(
         body.to_vec()
     };
     match &mut route.stage {
-        RouteStage::AwaitingChannelProtocol => {
+        RouteStage::Handshaking(AuthPhase::AwaitingChannelProtocol) => {
             let Some(server) = ChannelRpcServer::from_channel_protocol_request(&clear)? else {
                 bail!(
                     "入站延迟协商路由收到非 ChannelProtocol 请求 (service={})",
@@ -137,7 +137,7 @@ pub(super) fn handle_inbound_channel_payload(
             let job = activate_inbound_server(auth, route, server, data_type, registry)?;
             Ok(Some(job))
         }
-        RouteStage::Proxy(active) => {
+        RouteStage::EstablishedProxy(active) => {
             if let Ok(Some(dup)) = ChannelRpcServer::from_channel_protocol_request(&clear) {
                 if active.server.matches_proxy_request(&dup) {
                     let response = active.server.open_response()?;
@@ -175,7 +175,7 @@ pub(super) fn flush_proxy_outbound_for_route(
     let Some(peer_id) = route.peer_id else {
         return Ok(false);
     };
-    let RouteStage::Proxy(active) = &mut route.stage else {
+    let RouteStage::EstablishedProxy(active) = &mut route.stage else {
         return Ok(false);
     };
     let mut sent_any = false;

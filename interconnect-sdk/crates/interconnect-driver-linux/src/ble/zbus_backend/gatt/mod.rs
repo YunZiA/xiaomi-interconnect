@@ -66,7 +66,7 @@ fn notification_socket(
     mtu: u16,
 ) -> Result<(zbus::zvariant::OwnedFd, CharacteristicWriter)> {
     let mut fds = [-1; 2];
-    // SAFETY：socketpair 成功时原子创建两个独立 fd；均立即转移给 RAII 所有者。
+    // SAFETY: `fds` 为 2 元素有效可写栈数组；`libc::socketpair` 成功时原子创建两个已设置 CLOEXEC 的独立文件描述符。
     let result = unsafe {
         libc::socketpair(
             libc::AF_UNIX,
@@ -78,6 +78,7 @@ fn notification_socket(
     if result != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
+    // SAFETY: `socketpair` 已返回 0，`fds[0]` 与 `fds[1]` 均为本次独占拥有的有效文件描述符，立即交由 `OwnedFd` RAII 管理。
     let (bluez, local) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
     let socket = UnixDatagram::from_std(std::os::unix::net::UnixDatagram::from(local))?;
     // 与 bluer 0.17.4 的 MTU 兼容余量保持一致，不再次扣除 ATT 开销。

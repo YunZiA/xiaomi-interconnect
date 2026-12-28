@@ -486,17 +486,20 @@ impl MirrorAudioPlayer {
         }
         if !self.audio_enabled.load(Ordering::Acquire) {
             let (lock, cvar) = &*self.queue;
-            let mut guard = lock.lock().unwrap();
-            if !guard.packets.is_empty() || !guard.flush_pending {
-                guard.packets.clear();
-                guard.flush_pending = true;
-                cvar.notify_one();
+            if let Ok(mut guard) = lock.lock() {
+                if !guard.packets.is_empty() || !guard.flush_pending {
+                    guard.packets.clear();
+                    guard.flush_pending = true;
+                    cvar.notify_one();
+                }
             }
             return;
         }
 
         let (lock, cvar) = &*self.queue;
-        let mut guard = lock.lock().unwrap();
+        let Ok(mut guard) = lock.lock() else {
+            return;
+        };
         if guard.stopped {
             return;
         }
@@ -516,10 +519,11 @@ impl Drop for MirrorAudioPlayer {
     fn drop(&mut self) {
         {
             let (lock, cvar) = &*self.queue;
-            let mut guard = lock.lock().unwrap();
-            guard.packets.clear();
-            guard.stopped = true;
-            cvar.notify_all();
+            if let Ok(mut guard) = lock.lock() {
+                guard.packets.clear();
+                guard.stopped = true;
+                cvar.notify_all();
+            }
         }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -540,11 +544,15 @@ fn run_audio_worker_loop(
     let (lock, cvar) = &*queue;
     while !stop_flag.load(Ordering::Acquire) {
         let (pkt_opt, do_flush) = {
-            let mut guard = lock.lock().unwrap();
+            let Ok(mut guard) = lock.lock() else {
+                break;
+            };
             while guard.packets.is_empty() && !guard.flush_pending && !guard.stopped {
-                let (next_guard, _) = cvar
-                    .wait_timeout(guard, std::time::Duration::from_millis(100))
-                    .unwrap();
+                let Ok((next_guard, _)) =
+                    cvar.wait_timeout(guard, std::time::Duration::from_millis(100))
+                else {
+                    return;
+                };
                 guard = next_guard;
                 if stop_flag.load(Ordering::Acquire) {
                     return;

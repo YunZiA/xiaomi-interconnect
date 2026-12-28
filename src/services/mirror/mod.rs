@@ -10,6 +10,9 @@
 //! - `audio_sink`：桌面端低延迟音频解码（ADTS AAC / 小米 LPCM）与系统声卡播放
 //! - `touch_injector`：反向多指触控、鼠标、按键与 `ControlMessage` 事件编码器
 
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod audio_sink;
 pub mod lyra_adv;
 mod media;

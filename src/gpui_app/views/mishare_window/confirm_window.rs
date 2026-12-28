@@ -31,6 +31,12 @@ pub enum ConfirmPhase {
     Completed {
         saved_path: PathBuf,
     },
+    /// 接收失败、进度长时间无响应或打开已接收路径失败时保留明确结果页，等待用户处理或手动关闭。
+    Failed {
+        reason: String,
+        saved_path: Option<PathBuf>,
+        save_dir: PathBuf,
+    },
 }
 
 pub struct MiShareConfirmWindow {
@@ -147,6 +153,120 @@ impl MiShareConfirmWindow {
         } else {
             cx.quit();
         }
+    }
+
+    fn current_save_dir(&self) -> PathBuf {
+        self.client.as_ref().map_or_else(
+            TransferApi::default_save_dir,
+            |client| client.transfer().save_dir(),
+        )
+    }
+
+    fn enter_failed(
+        &mut self,
+        reason: String,
+        saved_path: Option<PathBuf>,
+        save_dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.phase = ConfirmPhase::Failed {
+            reason,
+            saved_path,
+            save_dir,
+        };
+        cx.notify();
+    }
+
+    /// 尝试打开本地文件或目录；失败时不静默关闭窗口，而是转入失败结果页展示原因与后续操作。
+    fn open_path_or_fail(
+        &mut self,
+        target: &std::path::Path,
+        saved_path: Option<PathBuf>,
+        save_dir: PathBuf,
+        close_on_ok: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !target.exists() {
+            let reason = match crate::i18n::current_locale() {
+                crate::i18n::Locale::ZhCn => format!("目标路径不存在：{}", target.display()),
+                crate::i18n::Locale::EnUs => {
+                    format!("Target path does not exist: {}", target.display())
+                }
+            };
+            self.enter_failed(reason, saved_path, save_dir, cx);
+            return;
+        }
+        match SystemApi::open_local_path(target) {
+            Ok(()) => {
+                if close_on_ok {
+                    self.close_window_or_quit(cx);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    ?err,
+                    path = %target.display(),
+                    "failed to open received MiShare path"
+                );
+                let reason = match crate::i18n::current_locale() {
+                    crate::i18n::Locale::ZhCn => format!("无法打开目标路径：{err}"),
+                    crate::i18n::Locale::EnUs => format!("Failed to open path: {err}"),
+                };
+                self.enter_failed(reason, saved_path, save_dir, cx);
+            }
+        }
+    }
+
+    /// 进程内模式优先唤起主窗口查看传输记录，否则回退打开接收目录。
+    fn view_records(
+        &mut self,
+        save_dir: PathBuf,
+        saved_path: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.in_process {
+            let current = self.window_handle;
+            let other_window = cx.windows().into_iter().find(|&w| w != current);
+            if let Some(handle) = other_window {
+                cx.defer(move |cx| {
+                    cx.activate(true);
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.activate_window();
+                    });
+                });
+                return;
+            }
+        }
+        self.open_path_or_fail(&save_dir, saved_path, save_dir.clone(), false, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn phase_for_test(&self) -> &ConfirmPhase {
+        &self.phase
+    }
+
+    #[cfg(test)]
+    pub(crate) fn enter_failed_for_test(
+        &mut self,
+        reason: String,
+        saved_path: Option<PathBuf>,
+        save_dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.enter_failed(reason, saved_path, save_dir, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_completed_path_for_test(
+        &mut self,
+        path: PathBuf,
+        save_dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.phase = ConfirmPhase::Completed {
+            saved_path: path.clone(),
+        };
+        self.open_path_or_fail(&path, Some(path.clone()), save_dir, true, cx);
     }
 
     fn reject_and_quit(&self, cx: &mut Context<Self>) {
@@ -310,7 +430,20 @@ impl MiShareConfirmWindow {
                         }) {
                             if tr.failed {
                                 finished = true;
-                                this.close_window_or_quit(cx);
+                                let reason = tr
+                                    .error
+                                    .as_ref()
+                                    .map(|err| err.to_string())
+                                    .filter(|msg| !msg.trim().is_empty())
+                                    .unwrap_or_else(|| match crate::i18n::current_locale() {
+                                        crate::i18n::Locale::ZhCn => {
+                                            format!("文件接收失败（{}）", tr.phase_label())
+                                        }
+                                        crate::i18n::Locale::EnUs => {
+                                            format!("File receive failed ({})", tr.phase_label())
+                                        }
+                                    });
+                                this.enter_failed(reason, None, dl_dir.clone(), cx);
                                 return;
                             }
                             if tr.transferred_bytes > 0 {
@@ -349,7 +482,12 @@ impl MiShareConfirmWindow {
                         }
                         if !finished && last_progress_at.elapsed() >= PROGRESS_IDLE_TIMEOUT {
                             finished = true;
-                            this.close_window_or_quit(cx);
+                            let reason = crate::i18n::tr(
+                                "接收进度已连续 60 秒无更新，可能已中断，请检查设备连接或接收目录",
+                                "No transfer progress for 60 seconds. Check your device connection or receive folder.",
+                            )
+                            .to_string();
+                            this.enter_failed(reason, None, dl_dir.clone(), cx);
                         }
                     })
                     .is_ok();
@@ -371,19 +509,26 @@ impl MiShareConfirmWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match &self.phase {
+        match self.phase.clone() {
             ConfirmPhase::Confirming => self.accept_and_track_progress(cx),
             ConfirmPhase::Receiving { .. } => {}
             ConfirmPhase::Completed { saved_path } => {
-                if let Err(err) = SystemApi::open_local_path(saved_path) {
-                    tracing::warn!(
-                        ?err,
-                        path = %saved_path.display(),
-                        "failed to open received MiShare file"
-                    );
-                }
-                self.close_window_or_quit(cx);
+                let save_dir = saved_path
+                    .parent()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.current_save_dir());
+                self.open_path_or_fail(&saved_path, Some(saved_path.clone()), save_dir, true, cx);
             }
+            ConfirmPhase::Failed {
+                saved_path: Some(saved_path),
+                save_dir,
+                ..
+            } => {
+                self.open_path_or_fail(&saved_path, Some(saved_path.clone()), save_dir, true, cx);
+            }
+            ConfirmPhase::Failed {
+                saved_path: None, ..
+            } => {}
         }
     }
 }
@@ -403,28 +548,56 @@ impl Render for MiShareConfirmWindow {
             }),
         );
         let icon_path = file_type_icon_path(&[PathBuf::from(&self.file_name)]);
-        let sender_line = if self.network_switch {
-            "上网可能中断，结束后将尝试恢复原网络".into()
+        let headline = if self.network_switch {
+            crate::i18n::tr("允许临时切换 Wi-Fi？", "Allow temporary Wi-Fi switch?")
         } else {
-            format!("{} · {}", self.sender_name, self.size_label)
+            &self.file_name
         };
-        let headline = if self.network_switch { "允许临时切换 Wi-Fi？" } else { &self.file_name };
         let title_str = match &self.phase {
-            ConfirmPhase::Confirming if self.network_switch => "网络切换",
-            ConfirmPhase::Confirming => "接收文件",
-            ConfirmPhase::Receiving { .. } => "正在接收",
-            ConfirmPhase::Completed { .. } => "接收完成",
+            ConfirmPhase::Confirming if self.network_switch => {
+                crate::i18n::tr("网络切换", "Network Switch")
+            }
+            ConfirmPhase::Confirming => crate::i18n::tr("接收文件", "Receive File"),
+            ConfirmPhase::Receiving { .. } => crate::i18n::tr("正在接收", "Receiving"),
+            ConfirmPhase::Completed { .. } => crate::i18n::tr("接收完成", "Received"),
+            ConfirmPhase::Failed { .. } => crate::i18n::tr("接收失败", "Receive Failed"),
         };
-        window.set_window_title(&format!("{title_str} · {headline}"));
+        window.set_window_title(&format!("{title_str} {headline}"));
 
         let sub_content = match &self.phase {
-            ConfirmPhase::Confirming | ConfirmPhase::Completed { .. } => div()
-                .w_full()
-                .truncate()
-                .text_size(px(FONT_CAPTION))
-                .text_color(palette.text_secondary)
-                .child(sender_line)
-                .into_any_element(),
+            ConfirmPhase::Confirming | ConfirmPhase::Completed { .. } => {
+                let line = div()
+                    .w_full()
+                    .text_size(px(FONT_CAPTION))
+                    .text_color(palette.text_secondary);
+                if self.network_switch {
+                    line.truncate().child(crate::i18n::tr(
+                        "上网可能中断，结束后将尝试恢复原网络",
+                        "Internet may briefly disconnect and will attempt to restore afterward",
+                    ))
+                } else {
+                    line.flex()
+                        .items_center()
+                        .gap_2()
+                        .when(!self.sender_name.trim().is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .debug_selector(|| "mishare-confirm-sender".into())
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(self.sender_name.clone()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .debug_selector(|| "mishare-confirm-size".into())
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .child(self.size_label.clone()),
+                        )
+                }
+                .into_any_element()
+            }
             ConfirmPhase::Receiving {
                 transferred_bytes,
                 total_bytes,
@@ -451,11 +624,21 @@ impl Render for MiShareConfirmWindow {
                     .child(ui_progress_bar(*pct, palette))
                     .into_any_element()
             }
+            ConfirmPhase::Failed { reason, .. } => div()
+                .debug_selector(|| "mishare-confirm-failed-reason".into())
+                .w_full()
+                .text_size(px(FONT_CAPTION))
+                .text_color(palette.danger)
+                .child(reason.clone())
+                .into_any_element(),
         };
 
         let bottom_actions = match &self.phase {
             ConfirmPhase::Confirming => {
-                let reject_label = format!("拒绝 ({}s)", self.remaining_secs);
+                let reject_label = match crate::i18n::current_locale() {
+                    crate::i18n::Locale::ZhCn => format!("拒绝 ({}s)", self.remaining_secs),
+                    crate::i18n::Locale::EnUs => format!("Decline ({}s)", self.remaining_secs),
+                };
                 Some(
                     div()
                         .w_full()
@@ -480,7 +663,11 @@ impl Render for MiShareConfirmWindow {
                         .child(
                             ui_button(
                                 "mishare-confirm-accept",
-                                if self.network_switch { "仅允许这一次" } else { "接受" },
+                                if self.network_switch {
+                                    crate::i18n::tr("仅允许这一次", "Allow Once")
+                                } else {
+                                    crate::i18n::tr("接受", "Accept")
+                                },
                                 ButtonVariant::Primary,
                                 ButtonSize::Md,
                                 palette,
@@ -494,12 +681,12 @@ impl Render for MiShareConfirmWindow {
             ConfirmPhase::Receiving { .. } => None,
             ConfirmPhase::Completed { saved_path } => {
                 let file_to_open = saved_path.clone();
-                let folder_to_open = saved_path.parent().map(PathBuf::from).unwrap_or_else(|| {
-                    self.client.as_ref().map_or_else(
-                        TransferApi::default_save_dir,
-                        |client| client.transfer().save_dir(),
-                    )
-                });
+                let file_for_folder = saved_path.clone();
+                let folder_to_open = saved_path
+                    .parent()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| self.current_save_dir());
+                let folder_for_file = folder_to_open.clone();
                 Some(
                     div()
                         .w_full()
@@ -512,38 +699,134 @@ impl Render for MiShareConfirmWindow {
                         .child(
                             ui_button(
                                 "mishare-open-folder",
-                                "打开文件夹",
+                                crate::i18n::tr("打开文件夹", "Open Folder"),
                                 ButtonVariant::Subtle,
                                 ButtonSize::Md,
                                 palette,
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Err(err) = SystemApi::open_local_path(&folder_to_open) {
-                                    tracing::warn!(
-                                        ?err,
-                                        path = %folder_to_open.display(),
-                                        "failed to open MiShare receive folder"
-                                    );
-                                }
-                                this.close_window_or_quit(cx);
+                                this.open_path_or_fail(
+                                    &folder_to_open,
+                                    Some(file_for_folder.clone()),
+                                    folder_to_open.clone(),
+                                    true,
+                                    cx,
+                                );
                             })),
                         )
                         .child(
                             ui_button(
                                 "mishare-open-file",
-                                "打开文件",
+                                crate::i18n::tr("打开文件", "Open File"),
                                 ButtonVariant::Primary,
                                 ButtonSize::Md,
                                 palette,
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Err(err) = SystemApi::open_local_path(&file_to_open) {
-                                    tracing::warn!(
-                                        ?err,
-                                        path = %file_to_open.display(),
-                                        "failed to open received MiShare file"
+                                this.open_path_or_fail(
+                                    &file_to_open,
+                                    Some(file_to_open.clone()),
+                                    folder_for_file.clone(),
+                                    true,
+                                    cx,
+                                );
+                            })),
+                        ),
+                )
+            }
+            ConfirmPhase::Failed {
+                saved_path,
+                save_dir,
+                ..
+            } => {
+                let dir_for_open = save_dir.clone();
+                let saved_for_open_dir = saved_path.clone();
+                let dir_for_records = save_dir.clone();
+                let saved_for_records = saved_path.clone();
+                let has_saved_path = saved_path.is_some();
+                let retry_pair = saved_path.clone().map(|path| (path, save_dir.clone()));
+                Some(
+                    div()
+                        .debug_selector(|| "mishare-confirm-failed-actions".into())
+                        .w_full()
+                        .px_4()
+                        .pb_3p5()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_end()
+                        .gap_1p5()
+                        .child(
+                            ui_button(
+                                "mishare-failed-open-dir",
+                                crate::i18n::tr("打开目录", "Open Folder"),
+                                ButtonVariant::Subtle,
+                                ButtonSize::Sm,
+                                palette,
+                            )
+                            .debug_selector(|| "mishare-failed-open-dir".into())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_path_or_fail(
+                                    &dir_for_open,
+                                    saved_for_open_dir.clone(),
+                                    dir_for_open.clone(),
+                                    false,
+                                    cx,
+                                );
+                            })),
+                        )
+                        .child(
+                            ui_button(
+                                "mishare-failed-view-records",
+                                crate::i18n::tr("查看记录", "View History"),
+                                ButtonVariant::Subtle,
+                                ButtonSize::Sm,
+                                palette,
+                            )
+                            .debug_selector(|| "mishare-failed-view-records".into())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.view_records(
+                                    dir_for_records.clone(),
+                                    saved_for_records.clone(),
+                                    cx,
+                                );
+                            })),
+                        )
+                        .when_some(retry_pair, |row, (path, dir)| {
+                            row.child(
+                                ui_button(
+                                    "mishare-failed-retry-open",
+                                    crate::i18n::tr("重试打开", "Retry Open"),
+                                    ButtonVariant::Primary,
+                                    ButtonSize::Sm,
+                                    palette,
+                                )
+                                .debug_selector(|| "mishare-failed-retry-open".into())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_path_or_fail(
+                                        &path,
+                                        Some(path.clone()),
+                                        dir.clone(),
+                                        true,
+                                        cx,
                                     );
-                                }
+                                })),
+                            )
+                        })
+                        .child(
+                            ui_button(
+                                "mishare-failed-close",
+                                crate::i18n::tr("关闭", "Close"),
+                                if has_saved_path {
+                                    ButtonVariant::Subtle
+                                } else {
+                                    ButtonVariant::Primary
+                                },
+                                ButtonSize::Sm,
+                                palette,
+                            )
+                            .debug_selector(|| "mishare-failed-close".into())
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_window_or_quit(cx);
                             })),
                         ),

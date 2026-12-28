@@ -21,8 +21,9 @@ pub fn shared_runtime() -> &'static Runtime {
             .unwrap_or(2);
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(workers)
-            .max_blocking_threads(6)
+            .max_blocking_threads(32)
             .thread_keep_alive(std::time::Duration::from_secs(3))
+            .thread_stack_size(1024 * 1024)
             .thread_name("xiaomi-async")
             .enable_all()
             .build()

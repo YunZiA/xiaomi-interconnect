@@ -28,6 +28,7 @@ pub fn persist_received_clipboard_file(
     data_dir: &Path,
     received: ReceivedClipboardFile,
 ) -> anyhow::Result<(PathBuf, String, String)> {
+    let _heavy = crate::host::memory::begin_heavy_work("clipboard_inbound_file_persist");
     if received.data.is_empty() || received.data.len() > MAX_CHANNEL_FILE_LEN {
         bail!("received Xiaomi clipboard file size is invalid");
     }

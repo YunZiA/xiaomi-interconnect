@@ -7,8 +7,12 @@
 //! | `uinput` | 全平台（Windows 为空实现） | 虚拟输入设备 |
 //! 投屏媒体解码及音频输出由 `services::mirror` 持有。
 
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub(crate) mod net_interfaces;
 pub(crate) mod battery;
+pub(crate) mod bluetooth_identity;
 #[cfg(target_os = "windows")]
 pub(crate) use interconnect_driver_windows::com;
 pub mod firewall;

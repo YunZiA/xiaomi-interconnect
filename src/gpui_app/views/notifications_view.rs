@@ -14,8 +14,8 @@ use gpui::{
 
 use crate::application_api::{events::Domain, HistoryQuery};
 use crate::gpui_app::components::{
-    ui_button, ui_clear_history_button, ButtonSize, ButtonVariant, MeasuredList, FONT_CAPTION,
-    RADIUS_CARD_SM,
+    ui_button, ui_clear_history_button_with_scope, ButtonSize, ButtonVariant, MeasuredList,
+    FONT_CAPTION, RADIUS_CARD_SM,
 };
 use crate::gpui_app::store::{ConfirmGuard, Confirmable, ViewServices};
 use crate::gpui_app::text_input::{TextInput, TextInputEvent};
@@ -23,6 +23,7 @@ use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::page::{impl_page_services, PageEvent, WorkspacePage};
 use crate::gpui_app::views::page_layout::PageLayout;
 use crate::gpui_app::workspace::{ControlTab, SidebarNavItem};
+use crate::i18n::{current_locale, tr, Locale};
 use scope::{resolve_empty_state_copy, NotificationDeviceScope, ScopeIndex};
 
 pub(crate) struct NotificationsView {
@@ -34,6 +35,8 @@ pub(crate) struct NotificationsView {
     scope_index: ScopeIndex,
     list: MeasuredList,
     list_dirty: bool,
+    /// 已点击展开完整正文的通知记录 ID 集合。
+    expanded_ids: std::collections::HashSet<i64>,
     #[cfg(test)]
     cards_built: std::cell::Cell<usize>,
     device_menu_open: bool,
@@ -42,11 +45,14 @@ pub(crate) struct NotificationsView {
 impl_page_services!(NotificationsView);
 impl NotificationsView {
     pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
-        let notification_search_input =
-            cx.new(|cx| TextInput::new(cx, "搜索通知…", false).with_tab_index(10));
+        let notification_search_input = cx.new(|cx| {
+            TextInput::new_localized(cx, || tr("搜索通知…", "Search notifications…"), false)
+                .with_tab_index(10)
+        });
         cx.subscribe(
             &notification_search_input,
             |this, _, _: &TextInputEvent, cx| {
+                this.confirm.clear();
                 this.update_query(cx);
                 this.list.top();
                 cx.notify();
@@ -78,6 +84,7 @@ impl NotificationsView {
                 this.selected_device = NotificationDeviceScope::All;
                 this.device_menu_open = false;
                 this.confirm.clear();
+                this.expanded_ids.clear();
                 this.notification_search_input
                     .update(cx, |i, cx| i.set_text_silent("", cx));
             }
@@ -99,6 +106,7 @@ impl NotificationsView {
             scope_index: ScopeIndex::default(),
             list: MeasuredList::default(),
             list_dirty: true,
+            expanded_ids: std::collections::HashSet::new(),
             #[cfg(test)]
             cards_built: Default::default(),
             device_menu_open: false,
@@ -163,6 +171,7 @@ impl WorkspacePage for NotificationsView {
         if self.notification_search_input.read(cx).text().is_empty() {
             return false;
         }
+        self.confirm.clear();
         self.notification_search_input
             .update(cx, |input, cx| input.clear(cx));
         cx.notify();
@@ -178,7 +187,7 @@ impl WorkspacePage for NotificationsView {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh_now(Domain::Notification, cx);
         self.refresh_now(Domain::Relay, cx);
-        self.show_toast("正在刷新状态", cx);
+        self.show_toast(tr("正在刷新状态", "Refreshing…"), cx);
     }
 }
 impl Render for NotificationsView {
@@ -201,11 +210,6 @@ impl NotificationsView {
         let snap = self.snapshot(cx);
         let device_options = &self.scope_index.options;
         let scope_label = self.scope_title().to_string();
-        let can_clear = self
-            .scope_index
-            .ids
-            .as_ref()
-            .map_or(!snap.notification_sources.is_empty(), |ids| !ids.is_empty());
         let show_device_name = self.scope_index.show_device_names();
 
         let query_empty = self
@@ -214,6 +218,10 @@ impl NotificationsView {
             .text()
             .trim()
             .is_empty();
+        let total_count = snap.notification_sources.len().max(snap.notifications.len());
+        let can_clear = query_empty
+            && matches!(self.selected_device, NotificationDeviceScope::All)
+            && total_count > 0;
         let notifications = snap.notifications.clone();
         let more = snap.notifications_more;
         let today = chrono::Local::now().date_naive();
@@ -221,13 +229,19 @@ impl NotificationsView {
         let clear_confirming = self.confirm.as_deref() == Some("clear_notifications");
         let banner_info: Option<(&'static str, &'static str)> = if !snap.cross_device_flow_enabled {
             Some((
-                "跨设备流转已关闭",
-                "在「设置 → 设备互联」中开启后即可同步手机通知",
+                tr("跨设备流转已关闭", "Cross-Device Continuity Is Off"),
+                tr(
+                    "在「设置 → 设备互联」中开启后即可同步手机通知",
+                    "Enable in Settings → Interconnect to sync phone notifications",
+                ),
             ))
         } else if !snap.notification_relay_enabled {
             Some((
-                "跨设备通知流转已关闭",
-                "在「设置 → 设备互联」中开启后即可同步手机通知",
+                tr("跨设备通知流转已关闭", "Notification Sync Is Off"),
+                tr(
+                    "在「设置 → 设备互联」中开启后即可同步手机通知",
+                    "Enable in Settings → Interconnect to sync phone notifications",
+                ),
             ))
         } else {
             None
@@ -257,61 +271,64 @@ impl NotificationsView {
                 palette,
                 cx,
             ))
-            .when(can_clear, |tools| {
-                let ids_to_clear = self.scope_index.ids.clone();
-                let action = ui_clear_history_button(
-                    "notif-view-clear-btn",
-                    "清空当前设备范围的通知历史",
-                    clear_confirming,
-                    palette,
-                )
-                .when(!clear_confirming, PageLayout::trailing_icon)
-                .debug_selector(|| "notif-clear".into())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !this.request_confirm("clear_notifications", cx) {
-                        return;
-                    }
-                    let client = this.client.clone();
-                    let ids = ids_to_clear.clone();
-                    let toast_msg = if ids.is_none() {
-                        "已清空通知历史"
-                    } else {
-                        "已清空该设备通知"
-                    };
-                    this.update_snapshot(Domain::Notification, cx, |snapshot| {
-                        if let Some(id_set) = &ids {
-                            snapshot.notifications.retain(|n| !id_set.contains(&n.id));
-                            snapshot
-                                .notification_sources
-                                .retain(|n| !id_set.contains(&n.id));
-                        } else {
+            .when(total_count > 0, |tools| {
+                let action = if can_clear {
+                    let confirm_label = notifications_clear_confirm_label(total_count);
+                    ui_clear_history_button_with_scope(
+                        "notif-view-clear-btn",
+                        tr("清空全部通知历史", "Clear all notification history"),
+                        confirm_label,
+                        clear_confirming,
+                        palette,
+                    )
+                    .when(!clear_confirming, |button| {
+                        PageLayout::trailing_icon(button).debug_selector(|| "notif-clear".into())
+                    })
+                    .when(clear_confirming, |button| {
+                        button.debug_selector(|| "notif-clear-confirm".into())
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.request_confirm("clear_notifications", cx) {
+                            return;
+                        }
+                        let client = this.client.clone();
+                        let toast_msg = tr("已清空通知历史", "Notification history cleared");
+                        this.expanded_ids.clear();
+                        this.list_dirty = true;
+                        this.update_snapshot(Domain::Notification, cx, |snapshot| {
                             snapshot.notifications.clear();
                             snapshot.notification_sources.clear();
-                        }
-                        snapshot.notifications_more = false;
-                    });
-                    cx.notify();
-                    let command = this.begin_snapshot_command(Domain::Notification, cx);
-                    cx.spawn(async move |this, cx| {
-                        let result = if let Some(ids) = ids {
-                            client
-                                .notification()
-                                .delete(ids.iter().copied().collect())
-                                .await
-                        } else {
-                            client.notification().clear().await
-                        };
-                        drop(command);
-                        let _ = this.update(cx, |this, cx| {
-                            match result {
-                                Ok(()) => this.show_toast(toast_msg, cx),
-                                Err(err) => this.show_toast(format!("清理通知失败：{err}"), cx),
-                            }
-                            cx.notify();
+                            snapshot.notifications_more = false;
                         });
-                    })
-                    .detach();
-                }));
+                        cx.notify();
+                        let command = this.begin_snapshot_command(Domain::Notification, cx);
+                        cx.spawn(async move |this, cx| {
+                            let result = client.notification().clear().await;
+                            drop(command);
+                            let _ = this.update(cx, |this, cx| {
+                                match result {
+                                    Ok(()) => this.show_toast(toast_msg, cx),
+                                    Err(err) => this.show_toast(
+                                        match current_locale() {
+                                            Locale::ZhCn => format!("清理通知失败：{err}"),
+                                            Locale::EnUs => {
+                                                format!("Failed to clear notifications: {err}")
+                                            }
+                                        },
+                                        cx,
+                                    ),
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }))
+                    .into_any_element()
+                } else {
+                    // 筛选单设备或搜索隐藏全局清空入口时保留等宽占位，避免搜索框横向跳动。
+                    PageLayout::trailing_icon(div().size(px(28.0)).flex_shrink_0())
+                        .into_any_element()
+                };
                 tools.child(PageLayout::actions().child(action))
             });
         let list = self.list.render_parts(
@@ -333,7 +350,7 @@ impl NotificationsView {
                     }
                     let load_more = ui_button(
                         "notif-load-more",
-                        "加载更多通知",
+                        tr("加载更多通知", "Load More"),
                         ButtonVariant::Subtle,
                         ButtonSize::Sm,
                         palette,
@@ -390,9 +407,16 @@ impl NotificationsView {
                                         .min_w_0()
                                         .text_size(px(FONT_CAPTION))
                                         .text_color(palette.warning)
-                                        .child(format!("{title}，不再接收新的手机通知")),
+                                        .child(match current_locale() {
+                                            Locale::ZhCn => {
+                                                format!("{title}，不再接收新的手机通知")
+                                            }
+                                            Locale::EnUs => {
+                                                format!("{title}. New phone notifications are paused.")
+                                            }
+                                        }),
                                 )
-                                .child(settings("设置", ButtonVariant::Subtle)),
+                                .child(settings(tr("设置", "Settings"), ButtonVariant::Subtle)),
                         )
                     })
                     .when(notifications.is_empty(), |el| {
@@ -403,11 +427,10 @@ impl NotificationsView {
                                 subtitle,
                                 palette,
                             )
-                            .child(
-                                div()
-                                    .pt_3()
-                                    .child(settings("前往开启", ButtonVariant::AccentTint)),
-                            ),
+                            .child(div().pt_3().child(settings(
+                                tr("前往开启", "Enable"),
+                                ButtonVariant::AccentTint,
+                            ))),
                             None => PageLayout::empty_state(
                                 SidebarNavItem::Notifications,
                                 empty_title.clone(),
@@ -427,10 +450,18 @@ impl NotificationsView {
     }
 }
 
+/// 生成写明全部通知条数的清空确认文案。
+fn notifications_clear_confirm_label(total_count: usize) -> String {
+    match current_locale() {
+        Locale::ZhCn => format!("确认清空全部 {total_count} 条通知"),
+        Locale::EnUs => format!("Clear All {total_count} Notifications"),
+    }
+}
+
 #[cfg(test)]
 mod entity_tests {
     use super::*;
-    use crate::application_api::{AppSnapshot, NotificationHistoryView};
+    use crate::application_api::{AppSnapshot, NotificationHistoryView, NotificationSource};
     use crate::gpui_app::store::test_support::TestBackend;
     use gpui::TestAppContext;
 
@@ -512,5 +543,92 @@ mod entity_tests {
                 assert!(!view.handle_escape(window, cx));
             });
         });
+    }
+
+    #[test]
+    fn clear_confirm_label_reports_total_count() {
+        let label = notifications_clear_confirm_label(7);
+        assert!(label.contains('7'));
+        assert!(label.contains("全部") || label.contains("All"));
+    }
+
+    #[gpui::test]
+    fn clear_button_hides_on_device_scope_or_search_and_resets_confirm(cx: &mut TestAppContext) {
+        let backend = TestBackend::new();
+        backend.client.system().shutdown();
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            let mut snapshot = AppSnapshot {
+                cross_device_flow_enabled: true,
+                notification_relay_enabled: true,
+                ..Default::default()
+            };
+            for (id, device) in [(1, "示例手机"), (2, "示例平板")] {
+                snapshot
+                    .notifications
+                    .push(NotificationHistoryView::from_json(&serde_json::json!({
+                        "id": id,
+                        "device_name": device,
+                        "title": format!("示例通知 {id}"),
+                        "content": "示例正文",
+                    })));
+                snapshot.notification_sources.push(NotificationSource {
+                    id,
+                    peer_id: format!("example-peer-{id}"),
+                    device_name: device.into(),
+                });
+            }
+            NotificationsView::new(
+                ViewServices::with_snapshot(backend.client.clone(), snapshot, cx),
+                cx,
+            )
+        });
+        view.update(cx, |view, cx| view.on_activate(cx));
+        cx.simulate_resize(gpui::size(px(850.0), px(510.0)));
+        cx.run_until_parked();
+
+        // 全部设备且无搜索词时展示全局清空入口，点击后进入确认态。
+        let clear = cx.debug_bounds("notif-clear").unwrap();
+        cx.simulate_click(clear.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("notif-clear").is_none());
+        assert!(cx.debug_bounds("notif-clear-confirm").is_some());
+
+        // 切换为单设备筛选时隐藏全局清空入口并重置确认态。
+        let scope = cx.debug_bounds("page-scope").unwrap();
+        cx.simulate_click(scope.center(), Default::default());
+        cx.run_until_parked();
+        let device = cx.debug_bounds("notif-scope-device-0").unwrap();
+        cx.simulate_click(device.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("notif-clear").is_none());
+        assert!(cx.debug_bounds("notif-clear-confirm").is_none());
+
+        // 切回全部设备后恢复图标态，不再保留旧确认态。
+        let scope = cx.debug_bounds("page-scope").unwrap();
+        cx.simulate_click(scope.center(), Default::default());
+        cx.run_until_parked();
+        let all = cx.debug_bounds("notif-scope-all").unwrap();
+        cx.simulate_click(all.center(), Default::default());
+        cx.run_until_parked();
+        let clear = cx.debug_bounds("notif-clear").unwrap();
+        assert!(cx.debug_bounds("notif-clear-confirm").is_none());
+
+        // 再次进入确认态后输入搜索词，清空入口隐藏并重置确认态。
+        cx.simulate_click(clear.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("notif-clear-confirm").is_some());
+        let search = cx.debug_bounds("page-search").unwrap();
+        cx.simulate_click(search.center(), Default::default());
+        cx.simulate_keystrokes("x");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("notif-clear").is_none());
+        assert!(cx.debug_bounds("notif-clear-confirm").is_none());
+
+        // 清空搜索词后恢复图标态。
+        let search_clear = cx.debug_bounds("page-search-clear").unwrap();
+        cx.simulate_click(search_clear.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("notif-clear").is_some());
+        assert!(cx.debug_bounds("notif-clear-confirm").is_none());
     }
 }

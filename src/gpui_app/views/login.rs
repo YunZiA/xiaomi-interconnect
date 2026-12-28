@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{prelude::*, Context, Entity};
+use gpui::{prelude::*, Context, Entity, FocusHandle, Focusable, Window};
 
 use crate::application_api::{
     AppError, LoginAction, LoginOutcome, LoginSession, QrCodeChallenge, QrImageFormat,
@@ -12,6 +12,7 @@ use crate::application_api::{
 use crate::gpui_app::store::{ConfirmGuard, ViewServices};
 use crate::gpui_app::text_input::{TextInput, TextInputEvent};
 use crate::gpui_app::views::page::{impl_page_services, PageEvent, WorkspacePage};
+use crate::i18n::tr;
 
 mod form;
 mod layout;
@@ -21,7 +22,7 @@ mod qr;
 
 /// 登录方式切换枚举，默认优先使用手机扫码登录。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum LoginMode {
+pub(super) enum LoginMode {
     #[default]
     Qr,
     Password,
@@ -85,14 +86,27 @@ pub(crate) struct LoginView {
     account_input: Entity<TextInput>,
     password_input: Entity<TextInput>,
     code_input: Entity<TextInput>,
+    root_focus: FocusHandle,
+    qr_refresh_focus: FocusHandle,
+    remember_focus: FocusHandle,
+    submit_focus: FocusHandle,
+    mode_switch_focus: FocusHandle,
 }
 impl_page_services!(LoginView);
 
 impl LoginView {
     pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
-        let account_input = cx.new(|cx| TextInput::new(cx, "小米账号", false).with_tab_index(1));
-        let password_input = cx.new(|cx| TextInput::new(cx, "密码", true).with_tab_index(2));
-        let code_input = cx.new(|cx| TextInput::new(cx, "6 位验证码", false).with_tab_index(3));
+        let account_input = cx.new(|cx| {
+            TextInput::new_localized(cx, || tr("小米账号", "Xiaomi Account"), false)
+                .with_tab_index(1)
+        });
+        let password_input = cx.new(|cx| {
+            TextInput::new_localized(cx, || tr("密码", "Password"), true).with_tab_index(2)
+        });
+        let code_input = cx.new(|cx| {
+            TextInput::new_localized(cx, || tr("6 位验证码", "6-digit code"), false)
+                .with_tab_index(3)
+        });
         // 监听账号框内容变化，确保右侧一键清空按钮即时显隐。
         cx.subscribe(&account_input, |_, _, event: &TextInputEvent, cx| {
             if matches!(event, TextInputEvent::Changed(_)) {
@@ -134,6 +148,11 @@ impl LoginView {
             account_input,
             password_input,
             code_input,
+            root_focus: cx.focus_handle(),
+            qr_refresh_focus: cx.focus_handle(),
+            remember_focus: cx.focus_handle(),
+            submit_focus: cx.focus_handle(),
+            mode_switch_focus: cx.focus_handle(),
         }
     }
 
@@ -332,6 +351,50 @@ impl LoginView {
         .detach();
     }
 
+    /// 底部模式切换或验证码页返回统一入口；切入密码模式时主动聚焦账号输入框。
+    pub(super) fn activate_footer_switch(
+        &mut self,
+        target: Option<LoginMode>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy_message(cx).is_some() {
+            return;
+        }
+        if let Some(mode) = target {
+            self.switch_login_mode(mode, cx);
+            if mode == LoginMode::Password {
+                let focus = self.account_input.read(cx).focus_handle(cx);
+                window.focus(&focus, cx);
+            }
+        } else {
+            self.login_attempt_epoch = self.login_attempt_epoch.wrapping_add(1);
+            self.login_stage = LoginStage::Credentials;
+            self.login_error = None;
+            let focus = self.account_input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            cx.notify();
+        }
+    }
+
+    /// 单源切换「记住密码」勾选状态，取消勾选时同步清理系统密钥环凭据。
+    pub(super) fn toggle_remember_password(&mut self, cx: &mut Context<Self>) {
+        self.remember_password = !self.remember_password;
+        if !self.remember_password {
+            self.saved_credentials = SavedCredentialsState::Unloaded;
+            let acc = self.account_input.read(cx).text();
+            let client = self.client.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    if let Err(error) = client.account().forget_saved_password(acc).await {
+                        tracing::warn!(%error, "无法清理系统密钥环中的已记忆密码");
+                    }
+                })
+                .detach();
+        }
+        cx.notify();
+    }
+
     fn switch_login_mode(&mut self, mode: LoginMode, cx: &mut Context<Self>) {
         if self.busy_message(cx).is_some() || self.login_mode == mode {
             return;
@@ -397,12 +460,19 @@ impl LoginView {
         if matches!(stage, LoginStage::Credentials)
             && (account.trim().is_empty() || password.is_empty())
         {
-            self.login_error = Some("请输入小米账号和密码".to_owned());
+            self.login_error = Some(
+                tr(
+                    "请输入小米账号和密码",
+                    "Please enter your Xiaomi Account and password",
+                )
+                .to_owned(),
+            );
             cx.notify();
             return;
         }
         if matches!(stage, LoginStage::EnterCode(_)) && code.trim().is_empty() {
-            self.login_error = Some("请输入收到的验证码".to_owned());
+            self.login_error =
+                Some(tr("请输入收到的验证码", "Please enter the verification code").to_owned());
             cx.notify();
             return;
         }
@@ -426,9 +496,9 @@ impl LoginView {
         let resend = matches!(action, LoginAction::Resend);
         self.login_error = None;
         let message = if resend {
-            "正在重新发送验证码…"
+            tr("正在重新发送验证码…", "Resending verification code…")
         } else {
-            "正在连接小米账号服务…"
+            tr("正在连接小米账号服务…", "Connecting to Xiaomi Account…")
         };
         self.set_busy_message(Some(message.into()), cx);
         cx.notify();
@@ -457,12 +527,21 @@ impl LoginView {
                         this.login_stage = LoginStage::EnterCode(channel);
                         this.start_resend_countdown(cooldown_secs, cx);
                         if rate_limited {
-                            this.login_error = Some("请使用已收到的验证码".into());
+                            this.login_error = Some(
+                                tr("请使用已收到的验证码", "Please use the code already sent")
+                                    .into(),
+                            );
                         } else if resend {
                             this.code_input.update(cx, |i, cx| i.clear(cx));
-                            this.show_toast("验证码已重新发送，请查收", cx);
+                            this.show_toast(
+                                tr("验证码已重新发送，请查收", "Verification code resent"),
+                                cx,
+                            );
                         } else {
-                            this.show_toast("验证码已发送，请查收", cx);
+                            this.show_toast(
+                                tr("验证码已发送，请查收", "Verification code sent"),
+                                cx,
+                            );
                         }
                     }
                     Err(err) => {
@@ -686,10 +765,9 @@ mod tests {
         ) -> Pin<Box<dyn Future<Output = AppResult<QrTestWaitDecision>> + Send + 'static>> {
             let cancel_count = self.cancel_count.clone();
             Box::pin(async move {
-                if *cancel_rx.borrow() || cancel_rx.changed().await.is_ok() {
-                    if *cancel_rx.borrow() {
-                        cancel_count.fetch_add(1, Ordering::SeqCst);
-                    }
+                if (*cancel_rx.borrow() || cancel_rx.changed().await.is_ok()) && *cancel_rx.borrow()
+                {
+                    cancel_count.fetch_add(1, Ordering::SeqCst);
                 }
                 Ok(QrTestWaitDecision::Cancelled)
             })

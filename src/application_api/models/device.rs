@@ -250,46 +250,24 @@ impl DeviceInfo {
     }
 
     pub fn channel_label(&self) -> &'static str {
-        if !self.connected() {
-            return "未连接";
-        }
-        if self.has_wlan() && self.has_ble() {
-            "Wi-Fi + 蓝牙"
-        } else if self.has_wlan() {
-            "Wi-Fi"
-        } else if self.has_ble() {
-            "蓝牙"
-        } else {
-            "局域网"
-        }
+        crate::i18n::device::channel_label(self.connected(), self.has_wlan(), self.has_ble())
     }
 
     pub fn channel_detail_label(&self) -> &'static str {
-        if !self.connected() {
-            return "无在线认证通道";
-        }
-        if self.has_wlan() && self.has_ble() {
-            "Wi-Fi 局域网与蓝牙双通道"
-        } else if self.has_wlan() {
-            "Wi-Fi 局域网通道"
-        } else if self.has_ble() {
-            "低功耗蓝牙 (BLE) 通道"
-        } else {
-            "局域网发现"
-        }
+        crate::i18n::device::channel_detail_label(
+            self.connected(),
+            self.has_wlan(),
+            self.has_ble(),
+        )
     }
 
     /// 首页只说明当前连接。离线时快照中可能仍有上次连接的地址和通道。
     pub fn status_label(&self) -> &'static str {
-        if !self.connected() {
-            return "未连接";
-        }
-        match (self.has_wlan(), self.has_ble()) {
-            (true, true) => "已通过 Wi-Fi 和蓝牙连接",
-            (true, false) => "已通过 Wi-Fi 连接",
-            (false, true) => "已通过蓝牙连接",
-            (false, false) => "已连接",
-        }
+        crate::i18n::device::connection_status_label(
+            self.connected(),
+            self.has_wlan(),
+            self.has_ble(),
+        )
     }
 
     /// 返回该设备的规范类型分类（全仓单一事实源）。
@@ -311,7 +289,17 @@ impl DeviceInfo {
     }
 
     pub fn category_label(&self) -> &'static str {
-        self.kind().category_label()
+        crate::i18n::device::device_category_label(self.kind())
+    }
+
+    /// 面向界面展示的设备名称（空值或默认占位符按当前语言投影）。
+    pub fn display_name(&self) -> &str {
+        let trimmed = self.name.trim();
+        if trimmed.is_empty() || trimmed == "小米设备" {
+            crate::i18n::device::default_device_name()
+        } else {
+            trimmed
+        }
     }
 
     pub fn supports_mirror(&self) -> bool {
@@ -359,8 +347,12 @@ impl DeviceInfo {
             return None;
         }
         match self.screen_state {
-            Some(screen_state::ON | screen_state::UNLOCK) => Some(("屏幕已点亮", true)),
-            Some(screen_state::OFF) => Some(("已息屏", false)),
+            Some(screen_state::ON | screen_state::UNLOCK) => {
+                Some((crate::i18n::device::screen_state_label(true), true))
+            }
+            Some(screen_state::OFF) => {
+                Some((crate::i18n::device::screen_state_label(false), false))
+            }
             _ => None,
         }
     }
@@ -385,24 +377,26 @@ impl DeviceInfo {
         let supported = || all_known().filter(|label| is_allowed(label));
         // 顺序固定为白名单顺序（复用 `HUMAN_CAPABILITY_ORDER` 并追加桌面端镜像能力），
         // 防止手机侧因机型不同返回乱序列表导致徽章排列抖动。
-        let filtered: Vec<String> = if kind == DeviceKind::Unknown && !self.capabilities.is_empty() {
+        let filtered: Vec<&str> = if kind == DeviceKind::Unknown && !self.capabilities.is_empty() {
             all_known()
                 .filter(|label| self.capabilities.iter().any(|reported| reported == label))
-                .map(str::to_owned)
                 .collect()
         } else {
             supported()
                 .filter(|label| self.capabilities.iter().any(|reported| reported == label))
-                .map(str::to_owned)
                 .collect()
         };
-        if !filtered.is_empty() {
+        let canonical = if !filtered.is_empty() {
             filtered
         } else if self.connected() {
-            supported().map(str::to_owned).collect()
+            supported().collect()
         } else {
             Vec::new()
-        }
+        };
+        canonical
+            .into_iter()
+            .map(|label| crate::i18n::device::capability_label(label).to_owned())
+            .collect()
     }
 }
 

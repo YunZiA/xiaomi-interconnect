@@ -313,12 +313,17 @@ unsafe fn copy_cv_attachment_string(
     image_buffer: CVImageBufferRef,
     key: CFStringRef,
 ) -> Option<String> {
+    // SAFETY: 调用方保证 `image_buffer` 为回调期间有效的 `CVImageBufferRef`，`key` 为系统静态 `CFStringRef`；
+    // 返回的非空 `CFTypeRef` 由本函数按 Create/Copy 规则在返回前 `CFRelease`。
     let val = unsafe { CVBufferCopyAttachment(image_buffer, key, ptr::null_mut()) };
     if val.is_null() {
         return None;
     }
-    let result = if unsafe { CFGetTypeID(val) == CFStringGetTypeID() } {
+    // SAFETY: `val` 已校验非空，对比其 CoreFoundation 类型 ID 是否为 `CFString`。
+    let is_cf_string = unsafe { CFGetTypeID(val) == CFStringGetTypeID() };
+    let result = if is_cf_string {
         let mut buf = [0 as c_char; 128];
+        // SAFETY: `val` 已确认是 `CFString`，`buf` 容量为 128 字节，返回非零时写入 NUL 结尾 UTF-8 字符串。
         let ok = unsafe {
             CFStringGetCString(
                 val,
@@ -328,6 +333,7 @@ unsafe fn copy_cv_attachment_string(
             )
         };
         if ok != 0 {
+            // SAFETY: `CFStringGetCString` 成功保证 `buf` 内含 NUL 结尾有效 C 字符串。
             unsafe { CStr::from_ptr(buf.as_ptr()) }
                 .to_str()
                 .ok()
@@ -338,6 +344,7 @@ unsafe fn copy_cv_attachment_string(
     } else {
         None
     };
+    // SAFETY: 释放由 `CVBufferCopyAttachment` 复制持有的 `val`。
     unsafe { CFRelease(val) };
     result
 }
@@ -370,14 +377,20 @@ unsafe extern "C" fn vt_decompression_output_callback(
     if status != 0 || image_buffer.is_null() || source_frame_ref_con.is_null() {
         return;
     }
+    // SAFETY: `source_frame_ref_con` 由 `decode_opts_inner` 以同步解码标志 `0` 传入栈上 `DecodeCallbackContext`，
+    // 在 `VTDecompressionSessionDecodeFrame` 返回前始终有效且无并发访问。
     let ctx = unsafe { &mut *(source_frame_ref_con as *mut DecodeCallbackContext<'_>) };
     if !*ctx.color_metadata_logged {
         *ctx.color_metadata_logged = true;
+        // SAFETY: `image_buffer` 已校验非空且在回调期间由 VideoToolbox 保持有效。
         let pixel_format = unsafe { CVPixelBufferGetPixelFormatType(image_buffer) };
+        // SAFETY: 同上，`kCVImageBuffer*Key` 为 CoreVideo 静态常量键。
         let ycbcr_matrix =
             unsafe { copy_cv_attachment_string(image_buffer, kCVImageBufferYCbCrMatrixKey) };
+        // SAFETY: 同上，读取色彩原色附件。
         let color_primaries =
             unsafe { copy_cv_attachment_string(image_buffer, kCVImageBufferColorPrimariesKey) };
+        // SAFETY: 同上，读取传输特性附件。
         let transfer_function =
             unsafe { copy_cv_attachment_string(image_buffer, kCVImageBufferTransferFunctionKey) };
         info!(
@@ -392,24 +405,28 @@ unsafe extern "C" fn vt_decompression_output_callback(
         return;
     }
 
-    if unsafe { CVPixelBufferLockBaseAddress(image_buffer, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY) } != 0
-    {
+    // SAFETY: 以只读模式锁定 `CVPixelBuffer` 基址，下方在返回前严格配对 `CVPixelBufferUnlockBaseAddress`。
+    let lock_status =
+        unsafe { CVPixelBufferLockBaseAddress(image_buffer, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY) };
+    if lock_status != 0 {
         return;
     }
 
-    let width = unsafe { CVPixelBufferGetWidth(image_buffer) };
-    let height = unsafe { CVPixelBufferGetHeight(image_buffer) };
-    let y_ptr = unsafe { CVPixelBufferGetBaseAddressOfPlane(image_buffer, 0) as *const u8 };
-    let y_stride = unsafe { CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 0) };
-    let uv_ptr = unsafe { CVPixelBufferGetBaseAddressOfPlane(image_buffer, 1) as *const u8 };
-    let uv_stride = unsafe { CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 1) };
-
-    if let Some(frame) =
-        unsafe { nv12_planes_to_yuv420p(width, height, y_ptr, y_stride, uv_ptr, uv_stride) }
-    {
+    // SAFETY: `image_buffer` 已加只读锁，查询 NV12 平面宽高、基址与行步长并在解锁前完成拷贝。
+    let frame = unsafe {
+        let width = CVPixelBufferGetWidth(image_buffer);
+        let height = CVPixelBufferGetHeight(image_buffer);
+        let y_ptr = CVPixelBufferGetBaseAddressOfPlane(image_buffer, 0) as *const u8;
+        let y_stride = CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 0);
+        let uv_ptr = CVPixelBufferGetBaseAddressOfPlane(image_buffer, 1) as *const u8;
+        let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 1);
+        nv12_planes_to_yuv420p(width, height, y_ptr, y_stride, uv_ptr, uv_stride)
+    };
+    if let Some(frame) = frame {
         ctx.out.push(frame);
     }
 
+    // SAFETY: 与上方成功的 `CVPixelBufferLockBaseAddress` 严格配对解锁。
     unsafe {
         let _ = CVPixelBufferUnlockBaseAddress(image_buffer, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY);
     }
@@ -433,6 +450,7 @@ unsafe fn nv12_planes_to_yuv420p(
 
     let mut y_plane = vec![0u8; w * h];
     for row in 0..h {
+        // SAFETY: 调用方保证 `y_ptr` 指向已锁定的 NV12 Y 平面且至少含 `h` 行、行步长 `y_stride >= w`。
         let src = unsafe { std::slice::from_raw_parts(y_ptr.add(row * y_stride), w) };
         y_plane[row * w..(row + 1) * w].copy_from_slice(src);
     }
@@ -440,6 +458,7 @@ unsafe fn nv12_planes_to_yuv420p(
     let mut u_plane = vec![128u8; cw * ch];
     let mut v_plane = vec![128u8; cw * ch];
     for row in 0..ch {
+        // SAFETY: 调用方保证 `uv_ptr` 指向已锁定的 NV12 交织 UV 平面且至少含 `ch` 行、行步长 `uv_stride >= cw * 2`。
         let src = unsafe { std::slice::from_raw_parts(uv_ptr.add(row * uv_stride), cw * 2) };
         let u_row = &mut u_plane[row * cw..(row + 1) * cw];
         let v_row = &mut v_plane[row * cw..(row + 1) * cw];
@@ -480,6 +499,8 @@ pub struct VideoToolboxDecoder {
     force_session_init_fail: bool,
 }
 
+// SAFETY: `VideoToolboxDecoder` 独占 `VTDecompressionSessionRef` 与 `CMVideoFormatDescriptionRef` 句柄，
+// 解码采用同步模式且所有访问经由 `&mut self` 串行进行，跨线程转移所有权安全。
 unsafe impl Send for VideoToolboxDecoder {}
 
 impl VideoToolboxDecoder {
@@ -507,15 +528,18 @@ impl VideoToolboxDecoder {
     }
 
     fn destroy_session(&mut self) {
-        autoreleasepool(|_| unsafe {
-            if !self.session.is_null() {
-                VTDecompressionSessionInvalidate(self.session);
-                CFRelease(self.session as CFTypeRef);
-                self.session = ptr::null_mut();
-            }
-            if !self.format_desc.is_null() {
-                CFRelease(self.format_desc as CFTypeRef);
-                self.format_desc = ptr::null();
+        autoreleasepool(|_| {
+            // SAFETY: 先使 `session` 失效并释放，再释放 `format_desc` 并全部置空，确保每个 CF 引用仅释放一次。
+            unsafe {
+                if !self.session.is_null() {
+                    VTDecompressionSessionInvalidate(self.session);
+                    CFRelease(self.session as CFTypeRef);
+                    self.session = ptr::null_mut();
+                }
+                if !self.format_desc.is_null() {
+                    CFRelease(self.format_desc as CFTypeRef);
+                    self.format_desc = ptr::null();
+                }
             }
         });
     }
@@ -539,6 +563,7 @@ impl VideoToolboxDecoder {
                 };
                 let ptrs = [sps.as_ptr(), pps.as_ptr()];
                 let sizes = [sps.len(), pps.len()];
+                // SAFETY: `ptrs` 与 `sizes` 长度均为 2，指向有效 SPS/PPS 字节切片，按 CoreMedia 契约创建格式描述。
                 unsafe {
                     CMVideoFormatDescriptionCreateFromH264ParameterSets(
                         kCFAllocatorDefault,
@@ -558,6 +583,7 @@ impl VideoToolboxDecoder {
                 };
                 let ptrs = [vps.as_ptr(), sps.as_ptr(), pps.as_ptr()];
                 let sizes = [vps.len(), sps.len(), pps.len()];
+                // SAFETY: `ptrs` 与 `sizes` 长度均为 3，指向有效 VPS/SPS/PPS 字节切片，按 CoreMedia 契约创建格式描述。
                 unsafe {
                     CMVideoFormatDescriptionCreateFromHEVCParameterSets(
                         kCFAllocatorDefault,
@@ -582,6 +608,7 @@ impl VideoToolboxDecoder {
         }
 
         let pixel_format_i32 = K_CV_PIXEL_FORMAT_NV12_VIDEO_RANGE as i32;
+        // SAFETY: `&pixel_format_i32` 为有效 `i32` 指针，匹配 `K_CF_NUMBER_SINT32_TYPE` 类型。
         let pixel_format_num = unsafe {
             CFNumberCreate(
                 kCFAllocatorDefault,
@@ -590,24 +617,28 @@ impl VideoToolboxDecoder {
             )
         };
         if pixel_format_num.is_null() {
+            // SAFETY: 释放上方成功创建的 `format_desc`。
             unsafe { CFRelease(format_desc as CFTypeRef) };
             return false;
         }
 
-        let keys = [unsafe { kCVPixelBufferPixelFormatTypeKey as *const c_void }];
-        let values = [pixel_format_num as *const c_void];
+        // SAFETY: 读取 CoreVideo 静态键常量指针并构造 1 项 `CFDictionary`，完成后立即释放临时 `pixel_format_num`。
         let dest_attrs = unsafe {
-            CFDictionaryCreate(
+            let keys = [kCVPixelBufferPixelFormatTypeKey as *const c_void];
+            let values = [pixel_format_num as *const c_void];
+            let dict = CFDictionaryCreate(
                 kCFAllocatorDefault,
                 keys.as_ptr(),
                 values.as_ptr(),
                 1,
                 &kCFTypeDictionaryKeyCallBacks as *const c_void,
                 &kCFTypeDictionaryValueCallBacks as *const c_void,
-            )
+            );
+            CFRelease(pixel_format_num as CFTypeRef);
+            dict
         };
-        unsafe { CFRelease(pixel_format_num as CFTypeRef) };
         if dest_attrs.is_null() {
+            // SAFETY: 释放上方成功创建的 `format_desc`。
             unsafe { CFRelease(format_desc as CFTypeRef) };
             return false;
         }
@@ -618,17 +649,20 @@ impl VideoToolboxDecoder {
         };
 
         let mut session: VTDecompressionSessionRef = ptr::null_mut();
+        // SAFETY: `format_desc` 与 `dest_attrs` 均为有效 CF 对象，`callback_record` 与 `session` 为有效栈指针；
+        // 创建完成后立即释放 `dest_attrs`。
         let create_status = unsafe {
-            VTDecompressionSessionCreate(
+            let st = VTDecompressionSessionCreate(
                 kCFAllocatorDefault,
                 format_desc,
                 ptr::null(),
                 dest_attrs,
                 &callback_record,
                 &mut session,
-            )
+            );
+            CFRelease(dest_attrs as CFTypeRef);
+            st
         };
-        unsafe { CFRelease(dest_attrs as CFTypeRef) };
 
         if create_status != 0 || session.is_null() {
             debug!(
@@ -636,11 +670,13 @@ impl VideoToolboxDecoder {
                 codec = ?self.codec,
                 "VideoToolbox 创建 VTDecompressionSession 失败"
             );
+            // SAFETY: 会话创建失败，释放 `format_desc` 防止泄漏。
             unsafe { CFRelease(format_desc as CFTypeRef) };
             return false;
         }
 
         // 开启实时低延迟模式。
+        // SAFETY: `session` 为刚创建成功的有效 `VTDecompressionSessionRef`，键值为系统静态常量。
         unsafe {
             let _ = VTSessionSetProperty(
                 session as CFTypeRef,
@@ -732,6 +768,7 @@ impl VideoToolboxDecoder {
         let mut avcc = parsed.avcc_payload;
         let payload_len = avcc.len();
         let mut block_buf: CMBlockBufferRef = ptr::null_mut();
+        // SAFETY: `avcc` 在下方 `CFRelease(block_buf)` 前保持存活且不重分配；传入 `kCFAllocatorNull` 表示由 Rust 管理内存。
         let block_status = unsafe {
             CMBlockBufferCreateWithMemoryBlock(
                 kCFAllocatorDefault,
@@ -750,6 +787,7 @@ impl VideoToolboxDecoder {
         }
 
         let mut sample_buf: CMSampleBufferRef = ptr::null_mut();
+        // SAFETY: `block_buf` 与 `self.format_desc` 均已校验非空有效，`&payload_len` 为 1 项样本尺寸数组。
         let sample_status = unsafe {
             CMSampleBufferCreateReady(
                 kCFAllocatorDefault,
@@ -764,6 +802,7 @@ impl VideoToolboxDecoder {
             )
         };
         if sample_status != 0 || sample_buf.is_null() {
+            // SAFETY: 释放已创建的 `block_buf`。
             unsafe { CFRelease(block_buf as CFTypeRef) };
             return VideoToolboxDecodeStatus::FrameError;
         }
@@ -775,20 +814,20 @@ impl VideoToolboxDecoder {
         };
         let mut info_flags: VTDecodeInfoFlags = 0;
         // `decode_flags = 0` 表示同步解码：回调在函数返回前完成执行。
+        // SAFETY: `self.session` 与 `sample_buf` 均非空有效；同步标志 `0` 保证 `callback_ctx` 与 `avcc`
+        // 在回调执行完毕后才释放；随后立即释放 `sample_buf` 与 `block_buf`。
         let decode_status = unsafe {
-            VTDecompressionSessionDecodeFrame(
+            let st = VTDecompressionSessionDecodeFrame(
                 self.session,
                 sample_buf,
                 0,
                 (&mut callback_ctx as *mut DecodeCallbackContext<'_>).cast(),
                 &mut info_flags,
-            )
-        };
-
-        unsafe {
+            );
             CFRelease(sample_buf as CFTypeRef);
             CFRelease(block_buf as CFTypeRef);
-        }
+            st
+        };
 
         if decode_status != 0 {
             debug!(

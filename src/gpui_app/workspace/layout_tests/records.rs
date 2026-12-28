@@ -121,6 +121,10 @@ fn main_lists_align_record_columns_and_controls(cx: &mut TestAppContext) {
                 let history_title = cx.debug_bounds("mishare-history-title").unwrap();
                 assert_eq!(page_title.left(), history_title.left());
             }
+            if nav == Notifications {
+                let copy = cx.debug_bounds("notif-copy-0").unwrap();
+                assert!(title.right() < copy.left() && copy.right() < action.left());
+            }
             assert_eq!(row.size.height, px(RECORD_HEIGHT_PX), "{nav:?} {row:?}");
             assert!(
                 title.size.width > px(0.) && title.right() < action.left(),

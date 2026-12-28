@@ -72,7 +72,9 @@ try {
 } catch {
     # 非 git 检出目录也能打包。
 }
-$BuildId = if ($env:CLIPBOARD_SYNC_BUILD_ID) {
+$BuildId = if ($env:INTERCONNECT_BUILD_ID) {
+    $env:INTERCONNECT_BUILD_ID
+} elseif ($env:CLIPBOARD_SYNC_BUILD_ID) {
     $env:CLIPBOARD_SYNC_BUILD_ID
 } else {
     "$PackageVersion+$GitRevision.$((Get-Date).ToUniversalTime().ToString('yyyyMMddHHmmss'))"
@@ -80,7 +82,7 @@ $BuildId = if ($env:CLIPBOARD_SYNC_BUILD_ID) {
 
 if (-not $SkipBuild) {
     Write-Host '构建 Rust 原生二进制与 GPUI 客户端...'
-    $env:CLIPBOARD_SYNC_BUILD_ID = $BuildId
+    $env:INTERCONNECT_BUILD_ID = $BuildId
     Push-Location $RootDir
     try {
         & cargo build --release `

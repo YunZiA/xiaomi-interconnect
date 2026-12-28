@@ -2,6 +2,7 @@
 //! 与本机手动或自动连接热点 Wi-Fi 的调度。
 
 use super::ble_credentials::BleBusinessCredentials;
+use super::ServiceGeneration;
 use crate::application_events::Domain;
 use crate::host::logging::{FallbackRoute, Reason, Stage, Timer, Trace};
 use crate::continuity::identity::bootstrap::BootstrapPaths;
@@ -22,38 +23,42 @@ mod restore;
 pub(in crate::runtime) use restore::HotspotReturn;
 
 struct BleHotspotSessionGuard {
-    runtime: Arc<Runtime>,
+    generation: Arc<ServiceGeneration>,
     device_id_upper: String,
     attempt: Arc<BleHotspotAttempt>,
 }
 
 impl Drop for BleHotspotSessionGuard {
     fn drop(&mut self) {
-        let mut sessions = self.runtime.transport.ble_hotspot_sessions.lock().unwrap();
-        if sessions
-            .get(&self.device_id_upper)
-            .is_some_and(|existing| Arc::ptr_eq(existing, &self.attempt))
-        {
-            sessions.remove(&self.device_id_upper);
-        }
+        self.generation.sessions.with(|sessions| {
+            if sessions
+                .ble_hotspot_sessions
+                .get(&self.device_id_upper)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.attempt))
+            {
+                sessions.ble_hotspot_sessions.remove(&self.device_id_upper);
+            }
+        });
     }
 }
 
 struct HotspotWifiTaskGuard {
-    runtime: Arc<Runtime>,
+    generation: Arc<ServiceGeneration>,
     device_id_upper: String,
     cancel: Arc<AtomicBool>,
 }
 
 impl Drop for HotspotWifiTaskGuard {
     fn drop(&mut self) {
-        let mut tasks = self.runtime.transport.hotspot_wifi_tasks.lock().unwrap();
-        if tasks
-            .get(&self.device_id_upper)
-            .is_some_and(|existing| Arc::ptr_eq(existing, &self.cancel))
-        {
-            tasks.remove(&self.device_id_upper);
-        }
+        self.generation.sessions.with(|sessions| {
+            if sessions
+                .hotspot_wifi_tasks
+                .get(&self.device_id_upper)
+                .is_some_and(|existing| Arc::ptr_eq(existing, &self.cancel))
+            {
+                sessions.hotspot_wifi_tasks.remove(&self.device_id_upper);
+            }
+        });
     }
 }
 
@@ -61,32 +66,14 @@ impl Runtime {
     /// 取消指定设备在途的系统 Wi-Fi 自动连接任务。
     pub(in crate::runtime) fn cancel_hotspot_wifi_task(&self, device_id: &str) {
         let key = crate::continuity::netbus::peer::canonical_peer_key(device_id);
-        if let Some(flag) = self
-            .transport
-            .hotspot_wifi_tasks
-            .lock()
-            .unwrap()
-            .remove(&key)
-        {
-            flag.store(true, Ordering::Release);
+        if let Some(generation) = self.transport.current_generation() {
+            if let Some(flag) = generation
+                .sessions
+                .with(|sessions| sessions.hotspot_wifi_tasks.remove(&key))
+            {
+                flag.store(true, Ordering::Release);
+            }
         }
-    }
-
-    /// 取消全部在途的系统 Wi-Fi 自动连接任务（用于服务停止或账号切换清理）。
-    pub(in crate::runtime) fn cancel_all_hotspot_wifi_tasks(&self) {
-        let flags: Vec<_> = self
-            .transport
-            .hotspot_wifi_tasks
-            .lock()
-            .unwrap()
-            .drain()
-            .map(|(_, flag)| flag)
-            .collect();
-        for flag in flags {
-            flag.store(true, Ordering::Release);
-        }
-        #[cfg(target_os = "macos")]
-        self.transport.hotspot_return.lock().unwrap().take();
     }
 
     fn try_queue_hotspot_wlan(
@@ -96,8 +83,12 @@ impl Runtime {
         trust: u32,
         token: &HotspotToken,
     ) -> bool {
-        let _account = self.account.credential_update.lock().unwrap();
-        let mut slot = self.transport.xiaomi_inbound.lock().unwrap();
+        let Ok(_account) = self.account.credential_update.lock() else {
+            return false;
+        };
+        let Ok(mut slot) = self.transport.xiaomi_inbound.lock() else {
+            return false;
+        };
         if !self.plugin_host.hotspot.is_operation_current(token)
             || !self.inbound_service_is_running(&mut slot)
         {
@@ -217,11 +208,12 @@ impl Runtime {
 
         let active_ble = self
             .transport
-            .ble_hotspot_sessions
-            .lock()
-            .unwrap()
-            .get(&dev_id_upper)
-            .cloned();
+            .current_generation()
+            .and_then(|generation| {
+                generation.sessions.with(|sessions| {
+                    sessions.ble_hotspot_sessions.get(&dev_id_upper).cloned()
+                })
+            });
         if active_ble.is_some_and(|attempt| attempt.request_close(token.clone())) {
             tracing::info!(%dev_id_upper, "已唤醒在途 BLE 热点会话发送关闭请求");
             return Ok(1);
@@ -367,7 +359,10 @@ impl Runtime {
         let ble_endpoint = self.admitted_ble_route_endpoint(&dev_id_upper);
         let adapter = self.ble_central();
         let stop = self.engine.stop_token();
-        let (Some(endpoint), Some(adapter), Some(stop)) = (ble_endpoint, adapter, stop) else {
+        let generation = self.transport.current_generation();
+        let (Some(endpoint), Some(adapter), Some(stop), Some(generation)) =
+            (ble_endpoint, adapter, stop, generation)
+        else {
             return Err("未找到可用的蓝牙连接，无法通过蓝牙发送热点指令".to_owned());
         };
         self.plugin_host.hotspot.mark_ble_attempt(&token);
@@ -380,13 +375,14 @@ impl Runtime {
             is_open,
         ));
         if is_open {
-            self.transport
-                .ble_hotspot_sessions
-                .lock()
-                .unwrap()
-                .insert(dev_id_upper.clone(), attempt.clone());
+            generation.sessions.with(|sessions| {
+                sessions
+                    .ble_hotspot_sessions
+                    .insert(dev_id_upper.clone(), attempt.clone());
+            });
         }
         let worker_attempt = attempt.clone();
+        let worker_generation = Arc::clone(&generation);
         let thread_dev_id = dev_id_upper.clone();
         let initial_service = self
             .plugin_host
@@ -399,7 +395,7 @@ impl Runtime {
                 let timer = Timer::start(Stage::Ble);
                 let dev_id_upper = thread_dev_id;
                 let _session_guard = is_open.then(|| BleHotspotSessionGuard {
-                    runtime: Arc::clone(&runtime),
+                    generation: Arc::clone(&worker_generation),
                     device_id_upper: dev_id_upper.clone(),
                     attempt: worker_attempt.clone(),
                 });
@@ -492,18 +488,11 @@ impl Runtime {
                                 runtime.account_session_generation() == account_generation,
                                 "热点任务所属账号代次已撤销"
                             );
-                            runtime
-                                .transport
-                                .ble_authenticated_devices
-                                .lock()
-                                .unwrap()
-                                .insert(dev_id_upper.clone());
+                            let mut peers = worker_generation.peers.write()?;
+                            peers.ble_authenticated_devices.insert(dev_id_upper.clone());
                             if let Some(learned) = learned_auth {
-                                runtime
-                                    .transport
+                                peers
                                     .ble_learned_d2d
-                                    .lock()
-                                    .unwrap()
                                     .insert(dev_id_upper, (learned.session_key, learned.peer_key_index));
                             }
                             Ok(())
@@ -517,13 +506,15 @@ impl Runtime {
                 }
             }));
         if let Err(err) = spawned {
-            let mut sessions = self.transport.ble_hotspot_sessions.lock().unwrap();
-            if sessions
-                .get(&dev_id_upper)
-                .is_some_and(|current| Arc::ptr_eq(current, &attempt))
-            {
-                sessions.remove(&dev_id_upper);
-            }
+            generation.sessions.with(|sessions| {
+                if sessions
+                    .ble_hotspot_sessions
+                    .get(&dev_id_upper)
+                    .is_some_and(|current| Arc::ptr_eq(current, &attempt))
+                {
+                    sessions.ble_hotspot_sessions.remove(&dev_id_upper);
+                }
+            });
             return Err(format!("无法启动蓝牙热点后台任务：{err}"));
         }
         Ok(())
@@ -572,28 +563,35 @@ impl Runtime {
         {
             return;
         }
+        let Some(generation) = self.transport.current_generation() else {
+            self.plugin_host.hotspot.mark_wifi_failed(
+                &dev_id_upper,
+                token_id,
+                "互联服务未运行，无法连接手机个人热点 Wi-Fi".to_string(),
+            );
+            return;
+        };
         let cancel = Arc::new(AtomicBool::new(false));
-        if let Some(previous) = self
-            .transport
-            .hotspot_wifi_tasks
-            .lock()
-            .unwrap()
-            .insert(dev_id_upper.clone(), cancel.clone())
-        {
+        if let Some(previous) = generation.sessions.with(|sessions| {
+            sessions
+                .hotspot_wifi_tasks
+                .insert(dev_id_upper.clone(), cancel.clone())
+        }) {
             previous.store(true, Ordering::Release);
         }
         let runtime = Arc::clone(self);
         let account_generation = self.account_session_generation();
-        let stop = self.engine.stop_token();
+        let stop = Some(generation.stop.clone());
         let security = WifiSecurity::from_hotspot_encrypt_type(encrypt_type, &password);
         let request = WifiJoinRequest::new(ssid.clone(), password, security);
         let worker_cancel = cancel.clone();
         let worker_dev_id = dev_id_upper.clone();
+        let worker_generation = Arc::clone(&generation);
         let spawned = std::thread::Builder::new()
             .name("xiaomi-hotspot-wifi".into())
             .spawn(Trace::inherit(move || {
                 let _guard = HotspotWifiTaskGuard {
-                    runtime: Arc::clone(&runtime),
+                    generation: Arc::clone(&worker_generation),
                     device_id_upper: worker_dev_id.clone(),
                     cancel: worker_cancel.clone(),
                 };
@@ -624,10 +622,11 @@ impl Runtime {
                     Ok(()) => {
                         #[cfg(target_os = "macos")]
                         if let Some(path) = previous {
-                            let mut slot = runtime.transport.hotspot_return.lock().unwrap();
-                            if !is_cancelled() {
-                                *slot = Some(HotspotReturn::new(worker_dev_id.clone(), path));
-                            }
+                            runtime.transport.hotspot_return.with(|slot| {
+                                if !is_cancelled() {
+                                    *slot = Some(HotspotReturn::new(worker_dev_id.clone(), path));
+                                }
+                            });
                         }
                         tracing::info!("已连接手机个人热点 Wi-Fi");
                         runtime
@@ -645,14 +644,15 @@ impl Runtime {
                 }
             }));
         if let Err(err) = spawned {
-            let mut tasks = self.transport.hotspot_wifi_tasks.lock().unwrap();
-            if tasks
-                .get(&dev_id_upper)
-                .is_some_and(|current| Arc::ptr_eq(current, &cancel))
-            {
-                tasks.remove(&dev_id_upper);
-            }
-            drop(tasks);
+            generation.sessions.with(|sessions| {
+                if sessions
+                    .hotspot_wifi_tasks
+                    .get(&dev_id_upper)
+                    .is_some_and(|current| Arc::ptr_eq(current, &cancel))
+                {
+                    sessions.hotspot_wifi_tasks.remove(&dev_id_upper);
+                }
+            });
             self.plugin_host.hotspot.mark_wifi_failed(
                 &dev_id_upper,
                 token_id,

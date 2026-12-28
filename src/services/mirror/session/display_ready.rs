@@ -130,10 +130,12 @@ pub(crate) fn register_screen_ready(
                 }
                 // 尺寸与密钥都随本次操作传递，同端点的其他屏幕不参与选择。
                 let endpoint = format!("{ip}:{}", cfg.rtsp_port);
-                if let Some(record) = cast.operations.lock().unwrap().by_token(&operation) {
-                    *record.aspect_ratio.lock().unwrap() = Some(cfg.aspect_ratio());
-                    if screen.screen_id == 0 {
-                        record.audio_enabled.store(service.is_audio_to_sink_for(&peer), Ordering::Release);
+                if let Ok(book) = cast.operations.lock() {
+                    if let Some(record) = book.by_token(&operation) {
+                        record.aspect_ratio.with(|slot| *slot = Some(cfg.aspect_ratio()));
+                        if screen.screen_id == 0 {
+                            record.audio_enabled.store(service.is_audio_to_sink_for(&peer), Ordering::Release);
+                        }
                     }
                 }
                 if let Err(error) = cast.start_cast_for_operation_with_auth(

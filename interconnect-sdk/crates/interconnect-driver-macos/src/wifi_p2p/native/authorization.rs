@@ -23,9 +23,15 @@ pub(super) fn request_for_scan() {
             };
             MANAGER.with(|slot| {
                 // CLLocationManager.h 中 CLAuthorizationStatus 是 int，0 表示尚未作出选择。
-                let manager = slot.get_or_init(|| unsafe { msg_send![class, new] });
+                let manager = slot.get_or_init(|| {
+                    // SAFETY: CoreLocation 框架已链接，当前闭包在主线程 GCD 队列的 `autoreleasepool` 内执行；
+                    // `new` 遵循 Create Rule 返回 +1 所有权的 `CLLocationManager`，由 `Retained<AnyObject>` 接管并缓存于主线程 TLS。
+                    unsafe { msg_send![class, new] }
+                });
+                // SAFETY: `manager` 为主线程 TLS 持有的有效 `CLLocationManager`，`authorizationStatus` 返回 `CLAuthorizationStatus`（C `int`）。
                 let status: i32 = unsafe { msg_send![&**manager, authorizationStatus] };
                 if status == 0 {
+                    // SAFETY: `manager` 为主线程持有的有效 `CLLocationManager`，在主线程触发异步授权提示安全。
                     let _: () = unsafe { msg_send![&**manager, requestWhenInUseAuthorization] };
                 }
             });

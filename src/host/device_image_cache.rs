@@ -9,8 +9,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
+
+use crate::host::lock_policy::{CacheMutex, CriticalMutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -70,18 +72,23 @@ fn default_ttl_ms() -> i64 {
 /// 实例独占型号图缓存与有限数量的后台任务，快照只读取内存。
 pub(crate) struct DeviceImageCache {
     data_dir: PathBuf,
-    disk_lock: Mutex<()>,
-    memory: Mutex<BTreeMap<String, CachedDeviceModelEntry>>,
-    negative: Mutex<BTreeMap<String, i64>>,
-    in_flight: Mutex<BTreeSet<String>>,
+    disk_lock: CacheMutex<()>,
+    memory: CacheMutex<BTreeMap<String, CachedDeviceModelEntry>>,
+    negative: CacheMutex<BTreeMap<String, i64>>,
+    in_flight: CriticalMutex<BTreeSet<String>>,
     workers: Arc<tokio::sync::Semaphore>,
 }
 
 impl DeviceImageCache {
     pub(crate) fn new(data_dir: &Path) -> Arc<Self> {
-        Arc::new(Self { data_dir: data_dir.to_path_buf(), disk_lock: Mutex::new(()),
-            memory: Mutex::new(BTreeMap::new()), negative: Mutex::new(BTreeMap::new()),
-            in_flight: Mutex::new(BTreeSet::new()), workers: Arc::new(tokio::sync::Semaphore::new(2)) })
+        Arc::new(Self {
+            data_dir: data_dir.to_path_buf(),
+            disk_lock: CacheMutex::new((), "设备型号图磁盘缓存"),
+            memory: CacheMutex::new_default("设备型号图"),
+            negative: CacheMutex::new_default("设备型号图失败冷却"),
+            in_flight: CriticalMutex::new(BTreeSet::new(), "设备型号图调度"),
+            workers: Arc::new(tokio::sync::Semaphore::new(2)),
+        })
     }
 
     pub(crate) fn lookup(&self, model: &str, market: &str, name: &str) -> Option<CachedDeviceModelEntry> {
@@ -90,7 +97,7 @@ impl DeviceImageCache {
 
     fn lookup_candidates(&self, candidates: &[String]) -> Option<CachedDeviceModelEntry> {
         let now = now_unix_ms();
-        let memory = crate::host::lock_policy::reset_cache(&self.memory, "设备型号图");
+        let memory = self.memory.lock();
         candidates.iter().find_map(|candidate| memory.get(candidate)
             .filter(|entry| entry.expires_at_ms > now && !entry.local_image_path.is_empty()).cloned())
     }
@@ -445,8 +452,7 @@ fn lookup_cached_device_model(
                 let png_path = cache_dir.join(format!("{}.png", entry.cache_key));
                 if let Some(usable_path) = ensure_png_alias(&raw_path, &png_path) {
                     entry.local_image_path = usable_path.to_string_lossy().into_owned();
-                    crate::host::lock_policy::reset_cache(&cache.memory, "设备型号图")
-                        .insert(candidate.clone(), entry.clone());
+                    cache.memory.lock().insert(candidate.clone(), entry.clone());
                     return Some(entry);
                 }
             } else if now_ms >= entry.expires_at_ms {
@@ -586,7 +592,7 @@ fn fetch_and_cache_from_cloud(
     let worker_cache = cache.clone();
 
     let result = crate::host::async_rt::block_on(async move {
-        let client = crate::tls::client_builder()
+        let client = crate::host::tls::client_builder()
             .timeout(Duration::from_secs(6))
             .build()?;
         let resp = client
@@ -650,7 +656,7 @@ fn fetch_and_cache_from_cloud(
         };
 
         // 锁本身无状态，每次进入均重新读取原子替换后的缓存文件。
-        let _disk_guard = crate::host::lock_policy::reset_cache(&worker_cache.disk_lock, "设备型号图磁盘缓存");
+        let _disk_guard = worker_cache.disk_lock.lock();
         let mut disk = load_disk_cache(&data_dir_owned);
         let mut keys_to_store = candidates_owned.clone();
         if !model_code.is_empty() && !keys_to_store.contains(&model_code) {
@@ -665,7 +671,7 @@ fn fetch_and_cache_from_cloud(
         save_disk_cache(&data_dir_owned, &disk);
 
         {
-            let mut mem = crate::host::lock_policy::reset_cache(&worker_cache.memory, "设备型号图");
+            let mut mem = worker_cache.memory.lock();
             for key in keys_to_store {
                 mem.insert(key, entry.clone());
             }
@@ -678,7 +684,7 @@ fn fetch_and_cache_from_cloud(
     if result.is_none() {
         let now_ms = now_unix_ms();
         {
-            let mut neg = crate::host::lock_policy::reset_cache(&cache.negative, "设备型号图失败冷却");
+            let mut neg = cache.negative.lock();
             for candidate in candidates {
                 neg.insert(candidate.clone(), now_ms);
             }
@@ -694,14 +700,14 @@ impl DeviceImageCache {
         if candidates.is_empty() || self.lookup_candidates(&candidates).is_some() { return; }
         let now = now_unix_ms();
         let actionable = {
-            let mut negative = crate::host::lock_policy::reset_cache(&self.negative, "设备型号图失败冷却");
+            let mut negative = self.negative.lock();
             negative.retain(|_, ts| now.saturating_sub(*ts) < NEGATIVE_CACHE_COOLDOWN_MS);
             candidates.into_iter().filter(|candidate| !negative.contains_key(candidate)).collect::<Vec<_>>()
         };
         if actionable.is_empty() { return; }
         {
             // 不清空仍有工作线程持有的任务登记，否则旧任务可能错误撤销新登记。
-            let Ok(mut pending) = crate::host::lock_policy::lock_required(&self.in_flight, "设备型号图调度") else {
+            let Ok(mut pending) = self.in_flight.lock() else {
                 return;
             };
             if pending.len().saturating_add(actionable.len()) > 64 || actionable.iter().any(|candidate| pending.contains(candidate)) { return; }
@@ -715,11 +721,12 @@ impl DeviceImageCache {
             let worker = cache.clone();
             let candidates = actionable.clone();
             let _ = tokio::task::spawn_blocking(move || {
+                let _heavy = crate::host::memory::begin_heavy_work("device_image_cache_fetch");
                 if lookup_cached_device_model(&worker, &candidates).is_none() {
                     let _ = fetch_and_cache_from_cloud(worker, &candidates);
                 }
             }).await;
-            let Ok(mut pending) = crate::host::lock_policy::lock_required(&cache.in_flight, "设备型号图调度") else {
+            let Ok(mut pending) = cache.in_flight.lock() else {
                 return;
             };
             for candidate in actionable { pending.remove(&candidate); }
@@ -771,10 +778,10 @@ mod tests {
             updated_at_ms: now,
             expires_at_ms: i64::MAX,
         };
-        first.memory.lock().unwrap().insert(entry.model.clone(), entry.clone());
+        first.memory.lock().insert(entry.model.clone(), entry.clone());
         assert_eq!(first.lookup(&entry.model, "", ""), Some(entry.clone()));
         assert_eq!(second.lookup(&entry.model, "", ""), None);
-        first.memory.lock().unwrap().get_mut(&entry.model).unwrap().expires_at_ms = 0;
+        first.memory.lock().get_mut(&entry.model).unwrap().expires_at_ms = 0;
         assert_eq!(first.lookup(&entry.model, "", ""), None);
     }
 

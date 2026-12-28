@@ -670,3 +670,280 @@ fn interconnect_hub_artwork_renders_synchronously_without_async_resource_loader(
         }
     });
 }
+
+#[gpui::test]
+fn focus_search_stays_in_place_on_device_hub_and_device_detail(cx: &mut TestAppContext) {
+    let backend = TestBackend::new();
+    cx.update(bind_workspace_keys);
+    let (workspace, cx) = cx.add_window_view(|_, cx| {
+        let snapshot = AppSnapshot {
+            logged_in: true,
+            cross_device_flow_enabled: true,
+            devices: vec![sample_device()].into(),
+            ..Default::default()
+        };
+        let services = ViewServices::with_snapshot(backend.client.clone(), snapshot, cx);
+        InterconnectWorkspace::with_services(services, cx)
+    });
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
+    cx.update(|window, app| {
+        window.activate_window();
+        let focus = workspace.read(app).focus_handle.clone();
+        window.focus(&focus, app);
+    });
+    cx.run_until_parked();
+
+    // 在设备互联首页触发 ⌘F：原地不动，不跳转到剪贴板。
+    cx.dispatch_action(shortcuts::FocusSearch);
+    cx.run_until_parked();
+    workspace.read_with(cx, |root, _| {
+        assert_eq!(root.route.nav, SidebarNavItem::FindDevice);
+        assert_eq!(root.route.detail, None);
+    });
+
+    // 进入设备详情页后触发 ⌘F：不退出详情，也不跳转到剪贴板。
+    workspace.update(cx, |root, cx| {
+        root.on_page_event(PageEvent::OpenDeviceDetail("example-phone".into()), cx);
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(shortcuts::FocusSearch);
+    cx.run_until_parked();
+    workspace.read_with(cx, |root, _| {
+        assert_eq!(root.route.nav, SidebarNavItem::FindDevice);
+        assert_eq!(root.route.detail, Some(InlineSubpage::DeviceDetail));
+    });
+    assert!(cx.debug_bounds("dev-detail-toggle-info").is_some());
+}
+
+/// 收集辅助功能树中未被 `workspace-base-inert` 隔离容器遮蔽的可见节点（返回 element_id 与 aria.role）。
+fn collect_visible_a11y_nodes(tree: &serde_json::Value) -> Vec<(Option<String>, Option<String>)> {
+    let Some(root_key) = tree.get("root").and_then(|v| v.as_str()) else {
+        return Vec::new();
+    };
+    let Some(nodes) = tree.get("nodes").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    let mut visible = Vec::new();
+    let mut stack = vec![root_key];
+    while let Some(key) = stack.pop() {
+        let Some(node) = nodes.get(key) else {
+            continue;
+        };
+        let element_id = node
+            .get("element_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        if element_id
+            .as_deref()
+            .is_some_and(|id| id.contains("workspace-base-inert"))
+        {
+            continue;
+        }
+        let role = node
+            .get("aria")
+            .and_then(|aria| aria.get("role"))
+            .and_then(|v| v.as_str())
+            .map(str::to_owned);
+        visible.push((element_id, role));
+        if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+            for child in children {
+                if let Some(child_key) = child.as_str() {
+                    stack.push(child_key);
+                }
+            }
+        }
+    }
+    visible
+}
+
+#[gpui::test]
+fn opening_diagnostics_modal_hides_background_a11y_tree_and_exposes_modal_controls(
+    cx: &mut TestAppContext,
+) {
+    let backend = TestBackend::new();
+    let (workspace, cx) = cx.add_window_view(|_, cx| {
+        let snapshot = AppSnapshot {
+            logged_in: true,
+            cross_device_flow_enabled: true,
+            devices: vec![sample_device()].into(),
+            ..Default::default()
+        };
+        let services = ViewServices::with_snapshot(backend.client.clone(), snapshot, cx);
+        InterconnectWorkspace::with_services(services, cx)
+    });
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).0);
+    cx.simulate_accessibility_activation();
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+
+    let baseline_json = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .expect("开启辅助功能后应输出 A11y 树 JSON");
+    let baseline: serde_json::Value = serde_json::from_str(&baseline_json).unwrap();
+    let baseline_has_inert = baseline
+        .get("nodes")
+        .and_then(|v| v.as_object())
+        .is_some_and(|nodes| {
+            nodes.values().any(|node| {
+                node.get("element_id")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|id| id.contains("workspace-base-inert"))
+            })
+        });
+    assert!(
+        !baseline_has_inert,
+        "无模态弹窗时不应挂载 workspace-base-inert 隔离节点"
+    );
+    let baseline_visible = collect_visible_a11y_nodes(&baseline);
+    assert!(
+        baseline_visible
+            .iter()
+            .any(|(id, _)| id.as_deref().is_some_and(|id| id.contains("sb-interconnect"))),
+        "无模态弹窗时侧栏导航应暴露在可见辅助功能树中"
+    );
+    assert!(
+        baseline_visible
+            .iter()
+            .any(|(id, _)| id.as_deref().is_some_and(|id| id.contains("sb-cloud-todos"))),
+        "侧栏显式「待办」入口应暴露在可见辅助功能树中"
+    );
+
+    workspace.update(cx, |root, cx| {
+        root.open_control_modal(ControlTab::Diagnostics, cx);
+    });
+    cx.refresh().unwrap();
+    cx.run_until_parked();
+
+    let modal_json = cx
+        .update(|window, _| window.debug_a11y_tree_json())
+        .expect("打开诊断弹窗后应输出 A11y 树 JSON");
+    let modal_tree: serde_json::Value = serde_json::from_str(&modal_json).unwrap();
+    let has_inert_container = modal_tree
+        .get("nodes")
+        .and_then(|v| v.as_object())
+        .is_some_and(|nodes| {
+            nodes.values().any(|node| {
+                node.get("element_id")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|id| id.contains("workspace-base-inert"))
+                    && node
+                        .get("aria")
+                        .and_then(|aria| aria.get("role"))
+                        .and_then(|v| v.as_str())
+                        == Some("GenericContainer")
+            })
+        });
+    assert!(
+        has_inert_container,
+        "打开弹窗时底层主工作区必须由 workspace-base-inert 隔离容器包裹"
+    );
+
+    let modal_visible = collect_visible_a11y_nodes(&modal_tree);
+    for hidden_id in [
+        "sb-interconnect",
+        "sb-clipboard",
+        "sb-cloud-todos",
+        "sidebar-account-footer",
+    ] {
+        assert!(
+            !modal_visible
+                .iter()
+                .any(|(id, _)| id.as_deref().is_some_and(|id| id.contains(hidden_id))),
+            "弹窗打开后底层元素 {hidden_id} 不应继续暴露在可见辅助功能树中"
+        );
+    }
+    assert!(
+        modal_visible
+            .iter()
+            .any(|(_, role)| role.as_deref() == Some("Dialog")),
+        "诊断弹窗应以 Dialog 角色暴露在可见辅助功能树中"
+    );
+    assert!(
+        modal_visible
+            .iter()
+            .any(|(_, role)| role.as_deref() == Some("Button")),
+        "诊断弹窗内的可交互按钮仍应暴露在可见辅助功能树中"
+    );
+}
+
+#[gpui::test]
+fn empty_discovery_state_renders_actionable_buttons_across_four_states(cx: &mut TestAppContext) {
+    use crate::application_api::{BleView, DeviceMode, DeviceProfileState};
+
+    let backend = TestBackend::new();
+    let (workspace, cx) = cx.add_window_view(|_, cx| {
+        let mut snapshot = AppSnapshot {
+            logged_in: true,
+            cross_device_flow_enabled: true,
+            devices: Vec::new().into(),
+            ..Default::default()
+        };
+        snapshot.ble = BleView {
+            radio_on: Some(false),
+            ..Default::default()
+        };
+        snapshot.device_profile = DeviceProfileState {
+            mode: DeviceMode::XiaomiPc,
+            identity_ready: true,
+            ..Default::default()
+        };
+        let services = ViewServices::with_snapshot(backend.client.clone(), snapshot, cx);
+        InterconnectWorkspace::with_services(services, cx)
+    });
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
+    cx.run_until_parked();
+
+    // 1. 蓝牙关闭（非 MacBook）：展示「连接诊断」。
+    assert!(cx.debug_bounds("find-dev-empty-diag-btn").is_some());
+    assert!(cx.debug_bounds("find-dev-empty-qr-btn").is_none());
+    assert!(cx.debug_bounds("find-dev-empty-cert-btn").is_none());
+
+    // 1b. 蓝牙关闭但同时满足 MacBook 扫码条件：并列展示「扫码添加设备」与「连接诊断」。
+    workspace.update(cx, |root, cx| {
+        root.update_snapshot(Domain::Settings, cx, |snap| {
+            snap.device_profile.mode = DeviceMode::MacBook;
+            snap.device_profile.identity_ready = true;
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("find-dev-empty-qr-btn").is_some());
+    assert!(cx.debug_bounds("find-dev-empty-diag-btn").is_some());
+
+    // 2. 证书未就绪：展示「前往处理证书」与「连接诊断」。
+    workspace.update(cx, |root, cx| {
+        root.update_snapshot(Domain::Device, cx, |snap| {
+            snap.ble.radio_on = Some(true);
+        });
+        root.update_snapshot(Domain::Settings, cx, |snap| {
+            snap.device_profile.identity_ready = false;
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("find-dev-empty-cert-btn").is_some());
+    assert!(cx.debug_bounds("find-dev-empty-diag-btn").is_some());
+    assert!(cx.debug_bounds("find-dev-empty-qr-btn").is_none());
+
+    // 3. MacBook 扫码就绪：展示「扫码添加设备」与「连接诊断」。
+    workspace.update(cx, |root, cx| {
+        root.update_snapshot(Domain::Settings, cx, |snap| {
+            snap.device_profile.mode = DeviceMode::MacBook;
+            snap.device_profile.identity_ready = true;
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("find-dev-empty-qr-btn").is_some());
+    assert!(cx.debug_bounds("find-dev-empty-diag-btn").is_some());
+    assert!(cx.debug_bounds("find-dev-empty-cert-btn").is_none());
+
+    // 4. 无法确定原因（非 MacBook 且蓝牙/证书均正常）：展示「连接诊断」。
+    workspace.update(cx, |root, cx| {
+        root.update_snapshot(Domain::Settings, cx, |snap| {
+            snap.device_profile.mode = DeviceMode::XiaomiPc;
+            snap.device_profile.identity_ready = true;
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("find-dev-empty-diag-btn").is_some());
+    assert!(cx.debug_bounds("find-dev-empty-qr-btn").is_none());
+    assert!(cx.debug_bounds("find-dev-empty-cert-btn").is_none());
+}

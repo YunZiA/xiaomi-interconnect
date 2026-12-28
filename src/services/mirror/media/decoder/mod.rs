@@ -158,6 +158,7 @@ pub(super) unsafe fn copy_avframe_to_yuv420p(
     }
     let mut y_plane = vec![0u8; w * h];
     for row in 0..h {
+        // SAFETY: 调用方保证 `data[0]` 指向至少 `h` 行、行步长 `y_stride >= w` 的有效 Y 平面内存。
         let src = unsafe { std::slice::from_raw_parts(data[0].add(row * y_stride), w) };
         y_plane[row * w..(row + 1) * w].copy_from_slice(src);
     }
@@ -170,6 +171,7 @@ pub(super) unsafe fn copy_avframe_to_yuv420p(
         let uv_stride = linesize[1] as usize;
         if uv_stride >= cw * 2 {
             for row in 0..ch {
+                // SAFETY: `data[1]` 非空且行步长 `uv_stride >= cw * 2`，调用方保证 NV12 UV 交织平面至少含 `ch` 行有效像素。
                 let src =
                     unsafe { std::slice::from_raw_parts(data[1].add(row * uv_stride), cw * 2) };
                 let u_row = &mut u_plane[row * cw..(row + 1) * cw];
@@ -186,7 +188,9 @@ pub(super) unsafe fn copy_avframe_to_yuv420p(
         let v_stride = linesize[2] as usize;
         if u_stride >= cw && v_stride >= cw {
             for row in 0..ch {
+                // SAFETY: `data[1]` 非空且行步长 `u_stride >= cw`，调用方保证 U 平面至少含 `ch` 行有效像素。
                 let u_src = unsafe { std::slice::from_raw_parts(data[1].add(row * u_stride), cw) };
+                // SAFETY: `data[2]` 非空且行步长 `v_stride >= cw`，调用方保证 V 平面至少含 `ch` 行有效像素。
                 let v_src = unsafe { std::slice::from_raw_parts(data[2].add(row * v_stride), cw) };
                 u_plane[row * cw..(row + 1) * cw].copy_from_slice(u_src);
                 v_plane[row * cw..(row + 1) * cw].copy_from_slice(v_src);

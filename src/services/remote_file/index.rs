@@ -77,7 +77,7 @@ impl RemoteFileService {
 
     /// 原子保存 `generateDb` 推送的 Android MediaStore SQLite 数据库并流式导入按需索引。
     pub fn ingest_sqlite_media_db(&self, device_id: &str, sqlite_bytes: &[u8]) -> Result<usize> {
-        let _cache = self.cache_lock.lock().unwrap();
+        let _cache = self.cache_lock.lock()?;
         let norm_id = canonical_peer_key(device_id);
         std::fs::create_dir_all(&self.cache_dir)?;
         let db_path = self.mediastore_db_path(&norm_id);
@@ -148,10 +148,10 @@ impl RemoteFileService {
             });
         }
         let count = results.len();
-        self.search_results
-            .write()
-            .unwrap()
-            .insert(device_id, results);
+        self.session
+            .write()?
+            .device_mut(&device_id)
+            .search_results = results;
         Ok(count)
     }
 

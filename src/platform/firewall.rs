@@ -164,8 +164,9 @@ pub(crate) fn format_firewall_summary(
 #[cfg(target_os = "windows")]
 mod platform_impl {
     use super::*;
+    use crate::host::lock_policy::CacheMutex;
     use std::os::windows::ffi::OsStrExt;
-    use std::sync::Mutex;
+    use std::sync::LazyLock;
     use std::time::{Duration, Instant};
     use windows::core::{w, Interface, BSTR, PCWSTR};
     use windows::Win32::Foundation::{
@@ -190,7 +191,8 @@ mod platform_impl {
     /// 只读探测结果的短周期缓存（3 秒），避免高频刷新重复遍历系统防火墙规则表。
     const CACHE_TTL: Duration = Duration::from_secs(3);
 
-    static FIREWALL_CACHE: Mutex<Option<(Instant, FirewallProfileSnapshot)>> = Mutex::new(None);
+    static FIREWALL_CACHE: LazyLock<CacheMutex<Option<(Instant, FirewallProfileSnapshot)>>> =
+        LazyLock::new(|| CacheMutex::new(None, "Windows 防火墙规则缓存"));
 
     /// COM STA 初始化 RAII 守卫；仅在本守卫实际初始化成功时才在析构中调用 `CoUninitialize`。
     struct ComAptGuard {
@@ -199,6 +201,7 @@ mod platform_impl {
 
     impl ComAptGuard {
         fn init() -> anyhow::Result<Self> {
+            // SAFETY: 在当前线程初始化 COM STA 套间；若已初始化为其他模式返回 `RPC_E_CHANGED_MODE`，析构时不会错误调用 `CoUninitialize`。
             let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
             if hr == RPC_E_CHANGED_MODE {
                 return Ok(Self {
@@ -217,6 +220,7 @@ mod platform_impl {
     impl Drop for ComAptGuard {
         fn drop(&mut self) {
             if self.should_uninit {
+                // SAFETY: 仅在同线程 `CoInitializeEx` 成功递增初始化计数时配对调用一次 `CoUninitialize`。
                 unsafe {
                     CoUninitialize();
                 }
@@ -235,6 +239,7 @@ mod platform_impl {
 
     impl Drop for VariantGuard {
         fn drop(&mut self) {
+            // SAFETY: `self.0` 为本守卫独占的有效 `VARIANT`，在析构时仅清理一次以释放内部 COM 引用。
             unsafe {
                 let _ = VariantClear(&mut self.0);
             }
@@ -247,6 +252,7 @@ mod platform_impl {
     impl Drop for HandleGuard {
         fn drop(&mut self) {
             if !self.0.is_invalid() {
+                // SAFETY: `self.0` 由 `HandleGuard` 独占所有权且已判非无效，仅在析构时关闭一次。
                 unsafe {
                     let _ = CloseHandle(self.0);
                 }
@@ -255,17 +261,13 @@ mod platform_impl {
     }
 
     pub fn invalidate_firewall_cache() {
-        let mut guard = FIREWALL_CACHE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = FIREWALL_CACHE.lock();
         *guard = None;
     }
 
     pub fn inspect_current_exe_firewall() -> FirewallProfileSnapshot {
         {
-            let guard = FIREWALL_CACHE
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let guard = FIREWALL_CACHE.lock();
             if let Some((captured_at, snapshot)) = guard.as_ref() {
                 if captured_at.elapsed() < CACHE_TTL {
                     return snapshot.clone();
@@ -287,9 +289,7 @@ mod platform_impl {
             }
         };
 
-        let mut guard = FIREWALL_CACHE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut guard = FIREWALL_CACHE.lock();
         *guard = Some((Instant::now(), snapshot.clone()));
         snapshot
     }
@@ -300,23 +300,29 @@ mod platform_impl {
         let target_exe_norm = normalize_windows_exe_path(&exe_path.to_string_lossy());
 
         let _com = ComAptGuard::init()?;
+        // SAFETY: 当前线程已通过 `_com` 完成 COM 套间初始化，`NetFwPolicy2` 为系统标准进程内 COM 类。
         let policy: INetFwPolicy2 =
             unsafe { CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)? };
 
+        // SAFETY: `policy` 为有效 COM 接口指针且处于已初始化的当前线程 COM 套间内。
         let private_fw_enabled =
             unsafe { policy.get_FirewallEnabled(WIN_PROFILE_PRIVATE)? } == VARIANT_TRUE;
+        // SAFETY: `policy` 为有效 COM 接口指针且处于当前线程 COM 套间内。
         let public_fw_enabled =
             unsafe { policy.get_FirewallEnabled(WIN_PROFILE_PUBLIC)? } == VARIANT_TRUE;
 
         let mut parsed_rules = Vec::new();
         if private_fw_enabled || public_fw_enabled {
+            // SAFETY: `policy` 为有效 COM 接口指针，返回的 `INetFwRules` 由智能指针托管引用计数。
             let rules = unsafe { policy.Rules()? };
+            // SAFETY: `rules` 为有效 COM 接口指针，返回的枚举器 `IUnknown` 由智能指针托管。
             let enum_unk = unsafe { rules._NewEnum()? };
             let enum_var: IEnumVARIANT = enum_unk.cast()?;
 
             loop {
                 let mut guard = VariantGuard::new();
                 let mut fetched = 0u32;
+                // SAFETY: `enum_var` 为有效 COM 枚举器，传入长度为 1 的可写 `VARIANT` 切片与有效 `&mut fetched`，结果由 `VariantGuard` 析构清理。
                 let hr = unsafe {
                     enum_var.Next(std::slice::from_mut(&mut guard.0), &mut fetched)
                 };
@@ -335,16 +341,22 @@ mod platform_impl {
                     continue;
                 };
 
+                // SAFETY: `rule` 为有效的 `INetFwRule` COM 接口指针，以下各只读属性查询均在同线程 COM 套间内执行。
                 let enabled = unsafe { rule.Enabled() }.is_ok_and(|v| v == VARIANT_TRUE);
+                // SAFETY: `rule` 为有效 COM 接口指针，只读查询规则方向。
                 let direction_inbound =
                     unsafe { rule.Direction() }.is_ok_and(|d| d == NET_FW_RULE_DIR_IN);
+                // SAFETY: `rule` 为有效 COM 接口指针，只读查询规则动作。
                 let action_allow =
                     unsafe { rule.Action() }.is_ok_and(|a| a == NET_FW_ACTION_ALLOW);
+                // SAFETY: `rule` 为有效 COM 接口指针，返回的 `BSTR` 由 `windows::core::BSTR` RAII 管理释放。
                 let application_name = unsafe { rule.ApplicationName() }
                     .ok()
                     .map(|bstr| bstr.to_string())
                     .filter(|s| !s.is_empty());
+                // SAFETY: `rule` 为有效 COM 接口指针，只读查询协议号。
                 let protocol = unsafe { rule.Protocol() }.unwrap_or(0);
+                // SAFETY: `rule` 为有效 COM 接口指针，只读查询适用配置文件位掩码。
                 let profiles = unsafe { rule.Profiles() }.unwrap_or(0);
 
                 parsed_rules.push(ParsedFwRule {
@@ -388,21 +400,27 @@ mod platform_impl {
 
         {
             let _com = ComAptGuard::init()?;
+            // SAFETY: 当前线程已通过 `_com` 完成 COM 套间初始化，`NetFwPolicy2` 为系统进程内 COM 类。
             let policy: INetFwPolicy2 =
                 unsafe { CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)? };
+            // SAFETY: `policy` 为有效 COM 接口指针，在当前线程套间内获取规则集合。
             let rules = unsafe { policy.Rules()? };
 
             let rule_name = BSTR::from(FIREWALL_RULE_NAME);
             // `INetFwRules::Remove` 在规则不存在时仍返回 S_OK，须先用 `Item` 检查存在性并限制循环上限。
             for _ in 0..16 {
+                // SAFETY: `rules` 与 `rule_name` 均有效，按名称查询已有规则。
                 if unsafe { rules.Item(&rule_name) }.is_err() {
                     break;
                 }
+                // SAFETY: `rules` 与 `rule_name` 均有效，删除同名旧规则以实现幂等覆盖。
                 unsafe { rules.Remove(&rule_name)? };
             }
 
+            // SAFETY: 当前线程已初始化 COM，`NetFwRule` 为系统进程内 COM 类。
             let rule: INetFwRule =
                 unsafe { CoCreateInstance(&NetFwRule, None, CLSCTX_INPROC_SERVER)? };
+            // SAFETY: `rule`、`rules` 与所有临时 `BSTR` 均在当前同步调用块内有效，且处于已初始化的 COM 套间。
             unsafe {
                 rule.SetName(&rule_name)?;
                 rule.SetDescription(&BSTR::from(
@@ -447,6 +465,7 @@ mod platform_impl {
             ..Default::default()
         };
 
+        // SAFETY: `&mut sei` 已正确填充 `cbSize`，`lpVerb`/`lpFile`/`lpParameters` 均指向当前栈帧存活的以 NUL 结尾 UTF-16 字符串；成功返回的 `hProcess` 立即交由 `HandleGuard` 管理。
         if let Err(err) = unsafe { ShellExecuteExW(&mut sei) } {
             if err.code() == ERROR_CANCELLED.to_hresult() {
                 anyhow::bail!("已取消管理员授权，未修改 Windows 防火墙规则");
@@ -456,11 +475,13 @@ mod platform_impl {
 
         let _proc_guard = HandleGuard(sei.hProcess);
         if !sei.hProcess.is_invalid() {
+            // SAFETY: `sei.hProcess` 已判非无效且在 `_proc_guard` 存活期内有效。
             let wait_result = unsafe { WaitForSingleObject(sei.hProcess, 15_000) };
             if wait_result != WAIT_OBJECT_0 {
                 anyhow::bail!("等待管理员防火墙配置进程超时");
             }
             let mut exit_code = 1u32;
+            // SAFETY: `sei.hProcess` 仍有效，`&mut exit_code` 为有效可写栈变量指针。
             unsafe { GetExitCodeProcess(sei.hProcess, &mut exit_code)? };
             if exit_code != 0 {
                 anyhow::bail!("防火墙配置子进程执行失败（退出码 {exit_code}）");

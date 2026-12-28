@@ -2,11 +2,12 @@
 
 use super::GattClient;
 use crate::driver_api::{BleAddress, BleEndpoint, BlePeripheralId, ConnectionAdmission, GattConnector, GattLink};
+use crate::util::lock_policy::{CacheMutex, LatchMutex};
 use anyhow::{ensure, Result};
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc, Mutex, Weak,
+    Arc, Weak,
 };
 use std::time::Instant;
 use tokio::sync::{watch, Mutex as AsyncMutex, OwnedMutexGuard};
@@ -15,9 +16,9 @@ use tokio::sync::{watch, Mutex as AsyncMutex, OwnedMutexGuard};
 pub struct BleSessionManager {
     connector: Arc<dyn GattConnector>,
     stopped: watch::Sender<bool>,
-    locks: Mutex<HashMap<EndpointLockKey, Weak<AsyncMutex<()>>>>,
-    observed: Mutex<HashMap<BleAddress, (Instant, BleEndpoint)>>,
-    links: Mutex<Vec<Weak<dyn GattLink>>>,
+    locks: LatchMutex<HashMap<EndpointLockKey, Weak<AsyncMutex<()>>>>,
+    observed: CacheMutex<HashMap<BleAddress, (Instant, BleEndpoint)>>,
+    links: LatchMutex<Vec<Weak<dyn GattLink>>>,
     interactive: Arc<AtomicUsize>,
     interactive_notify: watch::Sender<u64>,
 }
@@ -36,9 +37,9 @@ impl BleSessionManager {
         Self {
             connector,
             stopped,
-            locks: Mutex::new(HashMap::new()),
-            observed: Mutex::new(HashMap::new()),
-            links: Mutex::new(Vec::new()),
+            locks: LatchMutex::new(HashMap::new()),
+            observed: CacheMutex::new_default("BLE 端点观察缓存"),
+            links: LatchMutex::new(Vec::new()),
             interactive: Arc::new(AtomicUsize::new(0)),
             interactive_notify,
         }
@@ -52,12 +53,12 @@ impl BleSessionManager {
     /// 此入口不等待驱动中的阻塞原生调用退出。
     pub fn request_stop(&self) {
         self.deactivate();
-        let links = std::mem::take(&mut *self.links.lock().unwrap());
+        let links = self.links.with(std::mem::take);
         for link in links.into_iter().filter_map(|link| link.upgrade()) {
             link.invalidate();
         }
-        self.locks.lock().unwrap().clear();
-        self.observed.lock().unwrap().clear();
+        self.locks.with(HashMap::clear);
+        self.observed.lock().clear();
     }
 
     /// 同步撤销新操作的准入，原生资源释放可在所有者锁之外执行。
@@ -81,7 +82,7 @@ impl BleSessionManager {
             return false;
         }
         let Some(address) = endpoint.address else { return true; };
-        let mut observed = self.observed.lock().unwrap();
+        let mut observed = self.observed.lock();
         if !self.is_active() { return false; }
         if observed.len() >= 1024 && !observed.contains_key(&address) {
             if let Some(oldest) = observed.iter().min_by_key(|(_, (at, _))| *at).map(|(addr, _)| *addr) {
@@ -94,7 +95,7 @@ impl BleSessionManager {
 
     pub fn endpoint_for_address(&self, address: BleAddress) -> Option<BleEndpoint> {
         if !self.is_active() { return None; }
-        self.observed.lock().unwrap().get(&address).map(|(_, endpoint)| endpoint.clone())
+        self.observed.lock().get(&address).map(|(_, endpoint)| endpoint.clone())
             .or_else(|| self.connector.endpoint_for_address(address))
             .filter(|endpoint| self.connector.owns_endpoint(endpoint))
     }
@@ -112,8 +113,7 @@ impl BleSessionManager {
         ensure!(self.is_active(), "BLE 运行代次已结束");
         let key = endpoint.address.map(EndpointLockKey::Address)
             .unwrap_or_else(|| EndpointLockKey::Peripheral(endpoint.peripheral_id.clone()));
-        let lock = {
-            let mut locks = self.locks.lock().unwrap();
+        let lock = self.locks.with(|locks| {
             locks.retain(|_, lock| lock.strong_count() > 0);
             match locks.get(&key).and_then(Weak::upgrade) {
                 Some(lock) => lock,
@@ -123,7 +123,7 @@ impl BleSessionManager {
                     lock
                 }
             }
-        };
+        });
         let mut stopped = self.stopped.subscribe();
         let guard = tokio::select! {
             biased;
@@ -158,13 +158,18 @@ impl BleSessionManager {
             client.invalidate_link();
             anyhow::bail!("BLE 实际端点不属于当前运行代次");
         }
-        let mut links = self.links.lock().unwrap();
-        if !self.is_active() {
+        let accepted = self.links.with(|links| {
+            if !self.is_active() {
+                return false;
+            }
+            links.retain(|link| link.strong_count() > 0);
+            links.push(client.bind_generation(self.stopped.subscribe()));
+            true
+        });
+        if !accepted {
             client.invalidate_link();
             anyhow::bail!("BLE 运行代次已结束");
         }
-        links.retain(|link| link.strong_count() > 0);
-        links.push(client.bind_generation(self.stopped.subscribe()));
         Ok(client)
     }
 

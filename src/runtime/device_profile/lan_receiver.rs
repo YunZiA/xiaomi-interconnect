@@ -3,7 +3,7 @@
 
 use super::{BootstrapPaths, DeviceMode, HostAdapter, Runtime};
 use crate::application_events::Domain;
-use crate::host::{device_profile::LanReceiverState, lock_policy::lock_required};
+use crate::host::{device_profile::LanReceiverState, lock_policy::CriticalMutex};
 use anyhow::{ensure, Context, Result};
 use interconnect_core::sdk::{
     host_adapter::AccountIdentity, DriverSet, EngineConfig, InterconnectEngine, P2pPreference,
@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::{
     io::Read,
     path::{Path, PathBuf},
-    sync::{atomic::Ordering, Arc, Mutex},
+    sync::{atomic::Ordering, Arc},
 };
 
 mod host;
@@ -31,21 +31,33 @@ fn enabled(root: &Path) -> bool {
         .is_ok_and(|_| value == b"1")
 }
 
-struct Running {
-    root: PathBuf,
-    name: String,
-    engine: Arc<InterconnectEngine>,
+enum Receiver {
+    Listening { name: String, engine: Arc<InterconnectEngine> },
+    /// 已撤销准入，但旧代次仍可能占用监听端口或正在提交认证库。
+    Stopping(Arc<InterconnectEngine>),
 }
 
 #[derive(Default)]
 struct Slot {
     // 下线后仍可能收到缓存的发现记录，主身份不能把它当作远端电脑。
     local_id: Option<ShortDeviceId>,
-    running: Option<Running>,
+    receiver: Option<Receiver>,
 }
 
-#[derive(Default)]
-pub(in crate::runtime) struct LanReceiver(Mutex<Slot>);
+impl Slot {
+    fn listening(&self) -> Option<(&str, &Arc<InterconnectEngine>)> {
+        let Receiver::Listening { name, engine } = self.receiver.as_ref()? else { return None };
+        engine.stop_token().is_some_and(|stop| !stop.is_stopped()).then_some((name, engine))
+    }
+}
+
+pub(in crate::runtime) struct LanReceiver(CriticalMutex<Slot>);
+
+impl Default for LanReceiver {
+    fn default() -> Self {
+        Self(CriticalMutex::new(Slot::default(), "局域网接收端"))
+    }
+}
 
 impl LanReceiver {
     pub(in crate::runtime) fn is_local(&self, id: &str) -> bool {
@@ -54,7 +66,37 @@ impl LanReceiver {
     }
 
     pub(in crate::runtime) fn engine(&self) -> Option<Arc<InterconnectEngine>> {
-        self.0.lock().ok()?.running.as_ref().map(|live| live.engine.clone())
+        self.0.lock().ok()?.listening().map(|(_, engine)| engine.clone())
+    }
+
+    /// 生命周期线程和业务线程都可能请求停止。先撤下可拨号的实例，再在锁外等待同一次清理。
+    fn stop(&self) -> Result<()> {
+        let mut pending = None;
+        self.0.teardown(|slot| {
+            let engine = match &slot.receiver {
+                Some(Receiver::Listening { engine, .. } | Receiver::Stopping(engine)) => engine.clone(),
+                None => return,
+            };
+            slot.receiver = Some(Receiver::Stopping(engine.clone()));
+            pending = Some(engine);
+        });
+        match pending {
+            Some(engine) => self.finish_stop(&engine),
+            None => Ok(()),
+        }
+    }
+
+    fn finish_stop(&self, engine: &Arc<InterconnectEngine>) -> Result<()> {
+        // 超时保留句柄，下次启动必须先等旧引擎停止。较晚返回的等待者只能移除自己的实例。
+        engine.stop().with_context(|| {
+            crate::runtime::CommandError::new("lan_receiver_stopping", "局域网接收端仍在停止，请稍后重试")
+        })?;
+        self.0.teardown(|slot| {
+            if matches!(&slot.receiver, Some(Receiver::Stopping(old)) if Arc::ptr_eq(old, engine)) {
+                slot.receiver = None;
+            }
+        });
+        Ok(())
     }
 }
 
@@ -64,9 +106,7 @@ impl Runtime {
         let Some(account) = account else { return SignedOut };
         let dir = root(&self.config.data_dir, &account.user_id);
         if enabled(&dir) {
-            if self.lan_receiver.engine().is_some_and(|engine| {
-                engine.config().data_dir == dir && engine.stop_token().is_some_and(|stop| !stop.is_stopped())
-            }) {
+            if self.lan_receiver.engine().is_some_and(|engine| engine.config().data_dir == dir) {
                 return Listening;
             }
             return if self.receiver_requested() { Failed } else { Waiting };
@@ -90,12 +130,12 @@ impl Runtime {
 
     /// 仅加载签发过的档案。旧窗口不能在账号切换后替新账号修改接收设置。
     pub(crate) fn set_lan_receiver(&self, generation: u64, enable: bool) -> Result<()> {
-        let _account = lock_required(&self.account.credential_update, "账号更新事务")?;
+        let _account = self.account.credential_update.lock()?;
         self.set_lan_receiver_locked(generation, enable)
     }
 
     pub(super) fn set_lan_receiver_locked(&self, generation: u64, enable: bool) -> Result<()> {
-        let _lifecycle = lock_required(&self.transport.lifecycle, "互联服务生命周期")?;
+        let _lifecycle = self.transport.lifecycle.lock()?;
         ensure!(!self.is_closed() && generation == self.account_session_generation()
             && self.device_mode() == DeviceMode::XiaomiPc, "账号或身份已变化");
         let account = self.sdk_host.snapshot().account.context("请先登录")?;
@@ -113,48 +153,45 @@ impl Runtime {
     }
 
     pub(in crate::runtime) fn stop_lan_receiver(&self) {
-        let previous = self.lan_receiver.0.lock().unwrap_or_else(|e| e.into_inner()).running.take();
-        if let Some(live) = previous {
-            live.engine.request_stop();
-            if let Err(error) = live.engine.stop() {
-                tracing::warn!(code = error.code().as_str(), "局域网接收端尚未完全停止");
-            }
-            self.changes.notify(Domain::Settings);
+        if let Err(error) = self.lan_receiver.stop() {
+            tracing::warn!(%error, "局域网接收端尚未完全停止");
         }
+        self.changes.notify(Domain::Settings);
     }
 
     /// 主引擎启停与设备改名时调用。失败只影响副身份，后续重启仍可恢复。
     pub(in crate::runtime) fn refresh_lan_receiver(&self) {
         if self.reconcile_lan_receiver(None).is_err() {
-            tracing::warn!("独立局域网接收端启动失败，请检查档案与监听状态");
+            tracing::warn!("局域网接收端状态更新失败，请检查档案与监听状态");
         }
         self.changes.notify(Domain::Settings);
     }
 
     fn reconcile_lan_receiver(&self, prepared: Option<host::ReceiverHost>) -> Result<()> {
         let Some(account) = self.sdk_host.snapshot().account.filter(|_| self.receiver_requested()) else {
-            self.stop_lan_receiver();
-            return Ok(());
+            return self.lan_receiver.stop();
         };
         let dir = root(&self.config.data_dir, &account.user_id);
         if !enabled(&dir) {
-            self.stop_lan_receiver();
-            return Ok(());
+            return self.lan_receiver.stop();
         }
         let name = self.device_name();
-        if lock_required(&self.lan_receiver.0, "局域网接收端")?.running.as_ref().is_some_and(|live|
-            live.root == dir && live.name == name && live.engine.stop_token().is_some_and(|stop| !stop.is_stopped())
-        ) {
+        if self.lan_receiver.0.lock()?.listening()
+            .is_some_and(|(current, engine)| current == name && engine.config().data_dir == dir)
+        {
             return Ok(());
         }
-        self.stop_lan_receiver();
+        self.lan_receiver.stop()?;
+        ensure!(self.receiver_requested() && self.sdk_host.snapshot().account.as_ref() == Some(&account),
+            "等待接收端停止期间账号或主服务已变化");
         let host = Arc::new(match prepared {
             Some(host) => host,
             None => host::ReceiverHost::load(self, &dir, &account)?,
         });
         let id = host.snapshot().local_device.local_ble_short_id;
-        lock_required(&self.lan_receiver.0, "局域网接收端")?.local_id = Some(id);
-        let mut config = EngineConfig::new(dir.clone());
+        self.lan_receiver.0.lock()?.local_id = Some(id);
+        let mut config = EngineConfig::new(dir);
+        config.shutdown_timeout = self.engine.config().shutdown_timeout;
         config.network.discovery_enabled = self.engine.config().network.discovery_enabled;
         // 由系统分配独立端口，SDK 把实际端口同步到 mDNS 和可信设备信息。
         config.network.bind_port = 0;
@@ -165,15 +202,16 @@ impl Runtime {
             config, host.clone(), host, DriverSet::default(), registry, Arc::new(RoutePolicy::default()),
         )?);
         engine.start()?;
-        let mut slot = lock_required(&self.lan_receiver.0, "局域网接收端")?;
+        let mut slot = self.lan_receiver.0.lock()?;
         if !self.receiver_requested() || self.sdk_host.snapshot().account.as_ref() != Some(&account)
             || engine.snapshot().wlan_endpoint.is_none()
         {
+            slot.receiver = Some(Receiver::Stopping(engine.clone()));
             drop(slot);
-            engine.stop()?;
+            self.lan_receiver.finish_stop(&engine)?;
             anyhow::bail!("局域网接收端已失效或未能监听");
         }
-        slot.running = Some(Running { root: dir, name, engine });
+        slot.receiver = Some(Receiver::Listening { name, engine });
         tracing::info!("独立局域网接收端已启动");
         Ok(())
     }

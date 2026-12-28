@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 source "$ROOT_DIR/scripts/packaging/desktop_entries.sh"
+source "$ROOT_DIR/scripts/packaging/linux_target.sh"
 VERSION=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$ROOT_DIR/Cargo.toml" | head -1)
 if [[ -z "$VERSION" ]]; then
   echo "无法从 Cargo.toml 读取版本号" >&2
@@ -17,29 +18,7 @@ if [[ ! "$PACKAGE_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; 
 fi
 TARGET_DIR=${CARGO_TARGET_DIR:-"$ROOT_DIR/target"}
 [[ "$TARGET_DIR" == /* ]] || TARGET_DIR="$ROOT_DIR/$TARGET_DIR"
-TARGET_ARGS=()
-STRIP_TOOL=strip
-APPIMAGE_ARCH=x86_64
-if [[ $# -eq 0 ]]; then
-  ARCH=$(dpkg --print-architecture 2>/dev/null || uname -m)
-  case "$ARCH" in
-    amd64|x86_64) ARCH=amd64 ;;
-    *) echo "当前原生打包只支持 x86_64，检测到: $ARCH" >&2; exit 1 ;;
-  esac
-elif [[ $# -eq 2 && $1 == --target ]]; then
-  case "$2" in
-    aarch64-unknown-linux-gnu) ARCH=arm64; GNU_TARGET=aarch64-linux-gnu; APPIMAGE_ARCH=aarch64 ;;
-    loongarch64-unknown-linux-gnu) ARCH=loong64; GNU_TARGET=loongarch64-linux-gnu; APPIMAGE_ARCH= ;;
-    riscv64gc-unknown-linux-gnu) ARCH=riscv64; GNU_TARGET=riscv64-linux-gnu; APPIMAGE_ARCH= ;;
-    *) echo "不支持的交叉编译目标: $2" >&2; exit 2 ;;
-  esac
-  TARGET_ARGS=(--locked --target "$2")
-  TARGET_DIR="$TARGET_DIR/$2"
-  STRIP_TOOL="${GNU_TARGET}-strip"
-else
-  echo "用法: ${0##*/} [--target <Rust 目标>]" >&2
-  exit 2
-fi
+configure_linux_target "$(dpkg --print-architecture 2>/dev/null || uname -m)" "$@"
 
 DIST_DIR=${DIST_DIR:-"$ROOT_DIR/dist"}
 RELEASE_NAME="xiaomi-interconnect-${PACKAGE_VERSION}-linux-${ARCH}"
@@ -57,14 +36,18 @@ mkdir -p "$DIST_DIR"
 
 echo "构建 Linux ${ARCH} 二进制与 GPUI 客户端..."
 GIT_REVISION=$(git -C "$ROOT_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo source)
-BUILD_ID="${CLIPBOARD_SYNC_BUILD_ID:-${PACKAGE_VERSION}+${GIT_REVISION}.$(date -u +%Y%m%d%H%M%S)}"
+BUILD_ID="${INTERCONNECT_BUILD_ID:-${CLIPBOARD_SYNC_BUILD_ID:-${PACKAGE_VERSION}+${GIT_REVISION}.$(date -u +%Y%m%d%H%M%S)}}"
 
-(cd "$ROOT_DIR" && CLIPBOARD_SYNC_BUILD_ID="$BUILD_ID" cargo build --release \
-  --bin xiaomi_interconnect "${TARGET_ARGS[@]}")
+(cd "$ROOT_DIR" && INTERCONNECT_BUILD_ID="$BUILD_ID" cargo build --release \
+  --features linux-p2p-helper --bin xiaomi_interconnect --bin xiaomi-p2p-client "${TARGET_ARGS[@]}")
 
 mkdir -p "$BUNDLE_DIR/data/assets/desktop" "$BUNDLE_DIR/data/assets/images"
 install -s --strip-program="$STRIP_TOOL" -m 0755 \
-  "$TARGET_DIR/release/xiaomi_interconnect" "$BUNDLE_DIR/xiaomi_interconnect"
+  "$TARGET_DIR$TARGET_SUBDIR/release/xiaomi_interconnect" "$BUNDLE_DIR/xiaomi_interconnect"
+check_linux_elf "$BUNDLE_DIR/xiaomi_interconnect"
+install -s --strip-program="$STRIP_TOOL" -m 0755 \
+  "$TARGET_DIR$TARGET_SUBDIR/release/xiaomi-p2p-client" "$BUNDLE_DIR/xiaomi-p2p-client"
+check_linux_elf "$BUNDLE_DIR/xiaomi-p2p-client"
 cp -a "$ROOT_DIR/assets/desktop/." "$BUNDLE_DIR/data/assets/desktop/"
 install -m 0644 "$ROOT_DIR/assets/images/app_icon.png" \
   "$BUNDLE_DIR/data/assets/images/app_icon.png"
@@ -86,6 +69,7 @@ cat > "$STAGE_DIR/README.txt" <<EOF
 卸载：
   ~/.local/opt/xiaomi-interconnect/uninstall.sh
 
+使用原生 P2P 客户端时可能需要通过系统授权对话框确认本次入组；无需为桌面程序设置管理员权限。
 本安装包会保留 ~/.local/share/clipboard-sync 中的历史和账号数据。
 登录自启动时以 --hidden 启动同一进程，主窗口最小化，托盘与运行时继续工作。
 EOF
@@ -129,7 +113,10 @@ Section: utils
 Priority: optional
 Architecture: ${ARCH}
 Maintainer: Xiaomi Interconnect Linux Maintainers
-Depends: libgtk-3-0 | libgtk-3-0t64, libglib2.0-0 | libglib2.0-0t64, libgdk-pixbuf-2.0-0 | libgdk-pixbuf-2.0-0t64, libx11-6, libxfixes3, libxrandr2, libxtst6, libsecret-1-0, libavahi-client3, libsqlite3-0, ca-certificates
+Depends: libgtk-3-0 | libgtk-3-0t64, libglib2.0-0 | libglib2.0-0t64, libgdk-pixbuf-2.0-0 | libgdk-pixbuf-2.0-0t64,
+ libx11-6, libxfixes3, libxrandr2, libxtst6, libxcb1, libxkbcommon0, libxkbcommon-x11-0,
+ libdbus-1-3, libsecret-1-0, libavahi-client3, libsqlite3-0, ca-certificates
+Recommends: network-manager, wpasupplicant, iw, iproute2, pkexec, polkitd
 Description: 小米互联 Linux 剪贴板同步服务
  Xiaomi Interconnect synchronizes trusted Xiaomi device clipboard content
  with the Linux desktop clipboard.
@@ -139,13 +126,8 @@ cat > "$DEB_ROOT/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
 
-# A per-user desktop entry takes precedence over the system entry.  Older
-# user-bundle installs may leave one behind after the Debian package is
-# installed, making the launcher show the icon but execute a missing file.
-# Remove only entries that explicitly reference the old default path and no
-# longer have an executable there. Also remove the known 0.1.1 override with
-# mismatched WM_CLASS or missing D-Bus activation metadata, so the fixed system
-# desktop entry can take effect.
+# 用户级桌面入口优先于系统入口。仅清理指向已失效旧路径的入口，以及
+# 指向系统程序但仍使用旧版 WM_CLASS 的入口，让修正后的系统入口生效。
 for user_home in /home/*; do
   [ -d "$user_home" ] || continue
   stale_exec="$user_home/.local/opt/xiaomi-interconnect/xiaomi_interconnect"
@@ -275,34 +257,35 @@ exec "${APPDIR}/bundle/xiaomi_interconnect" "$@"
 EOF
   chmod +x "$APPDIR/AppRun"
 
+  APPIMAGE_STAGE=$(mktemp -d "$DIST_DIR/.appimage-XXXXXXXX")
   APPIMAGE_TOOL=""
   if command -v appimagetool >/dev/null 2>&1; then
     APPIMAGE_TOOL="appimagetool"
-  elif [ -x "$DIST_DIR/appimagetool" ]; then
-    APPIMAGE_TOOL="$DIST_DIR/appimagetool"
-  else
-    echo "正在获取 appimagetool..."
-    if curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" -o "$DIST_DIR/appimagetool"; then
-      chmod +x "$DIST_DIR/appimagetool"
-      APPIMAGE_TOOL="$DIST_DIR/appimagetool"
+  elif [[ -n "$APPIMAGE_TOOL_ARCH" ]]; then
+    # 按宿主架构隔离缓存，下载中断时不能留下可执行的半成品。
+    cached_tool="$DIST_DIR/appimagetool-$APPIMAGE_TOOL_ARCH"
+    if [[ -x "$cached_tool" ]]; then
+      APPIMAGE_TOOL="$cached_tool"
+    elif curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-$APPIMAGE_TOOL_ARCH.AppImage" -o "$APPIMAGE_STAGE/appimagetool"; then
+      chmod +x "$APPIMAGE_STAGE/appimagetool"
+      mv -f -- "$APPIMAGE_STAGE/appimagetool" "$cached_tool"
+      APPIMAGE_TOOL="$cached_tool"
     fi
   fi
 
   if [ -n "$APPIMAGE_TOOL" ]; then
-    APPIMAGE_STAGE=$(mktemp -d "$DIST_DIR/.appimage-XXXXXXXX")
-    if ARCH="$APPIMAGE_ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGE_TOOL" --no-appstream "$APPDIR" "$APPIMAGE_STAGE/$RELEASE_NAME.AppImage" >/dev/null 2>&1 &&
-      [[ -s "$APPIMAGE_STAGE/$RELEASE_NAME.AppImage" ]]; then
+    if ARCH="$APPIMAGE_ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGE_TOOL" --no-appstream "$APPDIR" "$APPIMAGE_STAGE/$RELEASE_NAME.AppImage" >/dev/null &&
+      check_linux_elf "$APPIMAGE_STAGE/$RELEASE_NAME.AppImage"; then
       chmod +x "$APPIMAGE_STAGE/$RELEASE_NAME.AppImage"
       mv -f -- "$APPIMAGE_STAGE/$RELEASE_NAME.AppImage" "$DIST_DIR/$RELEASE_NAME.AppImage"
       RELEASE_FILES+=("$RELEASE_NAME.AppImage")
     else
-      echo "提示: AppImage 生成失败（可能缺少运行时依赖或网络不可达），跳过 AppImage 打包。" >&2
+      echo "提示: AppImage 生成或架构校验失败，保留 deb 和 tar.gz。" >&2
     fi
-    rm -rf -- "$APPIMAGE_STAGE"
   else
     echo "提示: 未找到 appimagetool，跳过 AppImage 打包。" >&2
   fi
-  rm -rf -- "$APPDIR"
+  rm -rf -- "$APPIMAGE_STAGE" "$APPDIR"
 fi
 rm -rf -- "$BUNDLE_DIR"
 (cd "$DIST_DIR" && sha256sum "${RELEASE_FILES[@]}" > "$RELEASE_NAME.sha256")

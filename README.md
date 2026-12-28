@@ -11,7 +11,7 @@
 <p align="center">
   <a href="#下载与安装">下载安装</a> &nbsp;|&nbsp;
   <a href="#快速上手">快速上手</a> &nbsp;|&nbsp;
-  <a href="CONTRIBUTING.md">开发者指南</a>
+  <a href="CONTRIBUTING.md">贡献指南</a>
 </p>
 
 > **免责声明**：本项目为社区独立开发的跨平台协议互操作客户端，非小米官方产品，与小米集团无隶属或背书关系。请勿用于任何违反当地法律法规或服务条款的用途。
@@ -52,6 +52,9 @@
 | **macOS** (13.0+) | Apple Silicon：`*-macos-arm64.dmg`<br>Intel：`*-macos-x86_64.dmg` | 打开 `.dmg` 将 `XiaomiInterconnect.app` 拖入「应用程序（`/Applications`）」。社区未公证构建首次打开若遇系统拦截，请在「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端执行下方放行命令。 |
 | **Windows** (10/11 x64) | `*-windows-x64.zip` | 解压后直接运行单文件 `xiaomi_interconnect.exe`（资源已内嵌，免安装）。首次运行如弹出 Windows 防火墙提示，请勾选允许**专用网络**通信。 |
 | **Linux** (x64) | 便携推荐：`*-linux-amd64.AppImage`<br>Debian / Ubuntu：`*-linux-amd64.deb`<br>通用归档：`*-linux-amd64.tar.gz` | AppImage 赋予执行权限即可直接运行；`.deb` 支持系统级安装；`.tar.gz` 内置单用户 `install.sh`（自动配置桌面入口与开机自启）。 |
+| **Linux** (ARM64 / AArch64) | Debian / Ubuntu 用 `*-linux-arm64.deb`<br>通用归档 `*-linux-arm64.tar.gz`<br>便携版 `*-linux-arm64.AppImage`（如有） | 适用于 64 位 ARM Linux 桌面。若所选版本没有 ARM64 附件，可[从源码原生打包](#开发者与源码构建)。 |
+
+Linux 可用 `uname -m` 查看架构。`aarch64` 或 `arm64` 选 `linux-arm64`，`x86_64` 选 `linux-amd64`。32 位 ARM 系统（如 `armv7l`）无法使用 ARM64 包。
 
 <details>
 <summary>展开查看各平台常用安装 / 放行命令</summary>
@@ -62,20 +65,30 @@
 xattr -cr /Applications/XiaomiInterconnect.app
 ```
 
-**Linux 安装与卸载：**
+**Linux 安装与卸载**
+
+以下以 ARM64 为例，x86_64 用户将文件名中的 `arm64` 改为 `amd64`。在下载目录中按格式选择一组命令。
+
+```bash
+# Debian / Ubuntu 系统级安装，交由 apt 解析依赖
+sudo apt install ./xiaomi-interconnect-*-linux-arm64.deb
+```
 
 ```bash
 # AppImage 单文件便携运行（无需 root）
-chmod +x xiaomi-interconnect-*-linux-amd64.AppImage
-./xiaomi-interconnect-*-linux-amd64.AppImage
-
-# Debian / Ubuntu 系统级安装
-sudo dpkg -i xiaomi-interconnect-*-linux-amd64.deb
-
-# tar.gz 单用户安装与卸载（无需 sudo）
-./install.sh
-~/.local/opt/xiaomi-interconnect/uninstall.sh
+chmod +x xiaomi-interconnect-*-linux-arm64.AppImage
+./xiaomi-interconnect-*-linux-arm64.AppImage
 ```
+
+```bash
+# tar.gz 单用户安装（无需 sudo）
+tar -xzf xiaomi-interconnect-*-linux-arm64.tar.gz
+./xiaomi-interconnect-*-linux-arm64/install.sh
+```
+
+卸载 `.tar.gz` 单用户安装时，运行 `~/.local/opt/xiaomi-interconnect/uninstall.sh`。
+
+AppImage 和 `.tar.gz` 仍依赖系统图形库。如果启动时提示缺少 `libxkbcommon-x11.so.0`，Debian / Ubuntu 用户可运行 `sudo apt install libxkbcommon-x11-0`，或改用 `.deb` 让 apt 安装依赖。若提示系统的 glibc 版本过低，可在本机[从源码打包](#开发者与源码构建)。
 
 </details>
 
@@ -88,7 +101,7 @@ sudo dpkg -i xiaomi-interconnect-*-linux-amd64.deb
 2. **桌面端登录与授权**  
    启动桌面客户端，登录**同一个小米账号**并完成二次验证。首次启动请按系统提示允许**蓝牙**与**本地网络**权限，稍等数秒即可在「设备互联」页看到在线设备。
 3. **小米电脑同网收件（实验性）**
-   - 保持「小米电脑」身份，在「设置 → 设备互联 → 网络与直连」开启「纯局域网接收」。首次需确认申请独立设备证书。手机分享时选择名称带「（局域网）」的目标。原电脑目标继续沿用现有直连策略。[使用与验证说明](docs/modules/02_mishare_file_transfer.md#小米电脑双身份局域网接收)
+   - 保持「小米电脑」身份，在「设置 → 设备互联 → 高级网络设置」开启「纯局域网接收」。首次需确认申请独立设备证书。手机分享时选择名称带「（局域网）」的目标。原电脑目标继续沿用现有直连策略。[使用与验证说明](docs/modules/02_mishare_file_transfer.md#小米电脑双身份局域网接收)
 4. **macOS 推荐配置**
    - **切换 MacBook 独立身份**：前往「设置 → 设备互联」，按指引首次申请独立证书并切换为 `MacBook` 模式（默认优先局域网、禁止自动切换 Wi-Fi，可获得更佳的同网互传与妙享投屏反控体验）。
    - **启用访达右键发送**：前往 macOS「系统设置 → 通用 → 登录项与扩展 → 访达扩展」勾选启用小米互联扩展，即可在访达右键文件选择「使用小米互传发送」。
@@ -121,6 +134,17 @@ sudo dpkg -i xiaomi-interconnect-*-linux-amd64.deb
 ---
 
 ## 常见问题与反馈
+
+<details>
+<summary>开启小米云高级数据保护后，如何验证可信设备并同步内容？</summary>
+
+**实验性功能，尚未完成真实账号联调。** 在笔记、待办或相册页触发同步。出现端到端加密提示时，点击「发送验证码」，在应用内输入可信设备通知中的六位数字，点击「验证并同步」。不要在问题反馈中附上验证码或密钥。无需关闭高级数据保护。
+
+授权仅在本次后台登录会话有效。退出登录、重启后台或云端更新密钥后需要重新验证。受保护的内容和缩略图不写入普通缓存，主动下载的照片和视频会以可直接打开的文件保存到所选目录。按参考客户端的字段范围，笔记标题、文件名和目录等元数据不在内容加密范围内。云空间配额和查找设备独立同步。
+
+目前可解密笔记正文、摘要、子笔记、待办及相册文件，支持普通笔记、简单待办、笔记图片及相册原件的加密写入。带子笔记的记录暂不支持编辑，正文和摘要不同的复合待办可切换完成状态，暂不支持改写正文。笔记摘要与正文不同时，写入时留空摘要，由客户端从正文生成。视频及无法本地解码的图片不会生成上传缩略图。[协议范围与验证说明](docs/modules/08_storage_and_ui_boundaries.md#小米云内容写入与账号代次)
+
+</details>
 
 <details>
 <summary>登录后搜不到手机，或设备一直显示“未连接”怎么办？</summary>
@@ -161,6 +185,14 @@ sudo dpkg -i xiaomi-interconnect-*-linux-amd64.deb
 
 ## 开发者与源码构建
 
+在 **ARM64 Linux 桌面**上安装 Rust 和 [Linux 构建依赖](docs/build.md#1-系统依赖首次准备) 后，可在仓库根目录直接运行原生打包脚本。
+
+```bash
+./scripts/package_release.sh
+```
+
+`dist/` 下会生成 `*-linux-arm64.deb`、`*-linux-arm64.tar.gz` 和 `.sha256` 校验文件。AppImage 工具和运行时可用时还会生成 `*-linux-arm64.AppImage`。从 x86_64 Linux 交叉构建请参阅[打包指南](docs/build.md#linux-arm64-交叉打包)。
+
 <details>
 <summary>从源码快速编译（需要 Rust 工具链）</summary>
 
@@ -170,11 +202,13 @@ cd xiaomi-interconnect
 cargo run --release
 ```
 
-各平台首次编译依赖、架构门禁检查与三端打包脚本，请详见 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
+各平台首次编译依赖、架构门禁检查与三端打包脚本，请详见[贡献指南](CONTRIBUTING.md)和[源码构建与打包指南](docs/build.md)。
 
 </details>
 
-- [**开发者与架构指南 (`CONTRIBUTING.md`)**](CONTRIBUTING.md) — 5 层架构图、源码目录结构、三端编译依赖、打包流水线与回归门禁
+- [**贡献指南 (`CONTRIBUTING.md`)**](CONTRIBUTING.md) — Issue、Pull Request、代码规范、隐私要求与提交前自查
+- [**项目架构 (`docs/architecture.md`)**](docs/architecture.md) — 5 层架构图、进程模型与源码目录结构
+- [**源码构建与打包 (`docs/build.md`)**](docs/build.md) — 三端编译依赖、打包流水线与回归验证
 - [**核心模块技术文档 (`docs/modules/`)**](docs/modules/README.md) — 剪贴板、互传、通知、认证、投屏与 MacBook 身份的详细实现与验收记录
 - [**跨平台互联 SDK (`interconnect-sdk/`)**](interconnect-sdk/README.md) — 零 UI 依赖的协议内核与三端原生驱动 Workspace
 - [**底层协议逆向规范 (`docs/xiaomi_protocol.md`)**](docs/xiaomi_protocol.md) — 小米连续性协议帧格式与握手规范
