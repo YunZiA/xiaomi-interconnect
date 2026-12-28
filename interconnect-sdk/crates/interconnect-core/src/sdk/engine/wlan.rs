@@ -400,12 +400,16 @@ impl EngineInner {
                 }
                 if message_center_root && router.topic_ready() && !ready_reported {
                     stop.check()?;
-                    if let Some(task) = task {
-                        task.commit_ready(|| registration.mark_message_center_ready(&peer))?;
-                    } else {
+                    let mut commit = || {
                         registration.mark_message_center_ready(&peer)?;
+                        self.events.message_center_ready(generation, peer.clone(), MediumKind::Wlan);
+                        Ok(())
+                    };
+                    if let Some(task) = task {
+                        task.commit_ready(commit)?;
+                    } else {
+                        commit()?;
                     }
-                    self.events.message_center_ready(generation, peer.clone(), MediumKind::Wlan);
                     ready_reported = true;
                 } else if message_center_root && !router.topic_ready() && !ready_reported && Instant::now() >= ready_deadline {
                     return Err(crate::domain::failure::HandshakeError::local_gate(
@@ -812,10 +816,10 @@ impl EngineInner {
         })();
         drop(router);
         drop(registration);
-        if let Some(task) = task { task.finish(&result); }
         if ready_reported {
             self.events.message_center_closed(generation, &peer, MediumKind::Wlan);
         }
+        if let Some(task) = task { task.finish(&result); }
         if sessions.peer_identity(peer.short_id).is_none() {
             self.events.publish(EngineEvent::PeerDisconnected { peer });
         }

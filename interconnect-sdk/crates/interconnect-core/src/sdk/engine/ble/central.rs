@@ -42,10 +42,13 @@ impl EngineInner {
         ensure!(active(), "BLE 已认证线路失效");
         task.authenticated(&peer);
         task.initializing();
-        let registration = task.commit_ready(|| sessions.register_topic_session(&peer))?;
+        let registration = task.commit_ready(|| {
+            let registration = sessions.register_topic_session(&peer)?;
+            self.events.publish(EngineEvent::PeerAuthenticated { peer: peer.clone() });
+            self.events.message_center_ready(generation, peer.clone(), MediumKind::Ble);
+            Ok(registration)
+        })?;
         tracing::info!(medium = "ble", "BLE 中心 MessageCenter 会话已就绪");
-        self.events.publish(EngineEvent::PeerAuthenticated { peer: peer.clone() });
-        self.events.message_center_ready(generation, peer.clone(), MediumKind::Ble);
         let result = (|| -> Result<()> {
             while active() && connection.is_active() {
                 let local_info = authenticated.published.lock()?.1.clone();
@@ -62,8 +65,8 @@ impl EngineInner {
         })();
         drop(connection);
         drop(registration);
-        task.finish(&result);
         self.events.message_center_closed(generation, &peer, MediumKind::Ble);
+        task.finish(&result);
         self.events.publish(EngineEvent::PeerDisconnected { peer });
         if let Err(ref error) = result {
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);

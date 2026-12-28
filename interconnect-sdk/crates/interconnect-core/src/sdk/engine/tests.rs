@@ -268,8 +268,12 @@ fn two_engines_use_certificate_authentication_and_registered_rpc() {
     let connection = left.connect_endpoint(endpoint).unwrap();
     let ready = connection.wait_ready(Duration::from_secs(15));
     assert_eq!(ready.state, crate::sdk::ConnectionTaskState::Ready);
+    let peer = ready.peer.unwrap();
+    assert!(left.snapshot().message_center_peers.iter().any(|p| {
+        p.medium == MediumKind::Wlan && p.peer.cert_did == peer.cert_did
+    }));
     let right_peer = wait_wlan_ready(&left_events);
-    assert_eq!(ready.peer.unwrap().cert_did, right_peer.cert_did);
+    assert_eq!(peer.cert_did, right_peer.cert_did);
     let left_peer = wait_wlan_ready(&right_events);
     assert_ne!(left_peer.cert_did, right_peer.cert_did);
     let (lease, delivery) = left.send_or_open_tracked(
