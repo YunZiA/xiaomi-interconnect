@@ -537,12 +537,17 @@ impl Runtime {
             let Ok(content) = lock_required(&self.account.cloud_content, "云内容写入限制") else {
                 return;
             };
-            *committed = Some((user_id.to_owned(), generation, candidate));
             if content.0 == generation && content.1.protected() {
+                *committed = Some((user_id.to_owned(), generation, candidate));
                 crate::services::micloud::clear_cached_cloud_snapshot(&self.config.data_dir, user_id);
                 wrote = true;
                 return;
             }
+            // 普通快照的状态未知时只跳过本次落盘，不能消耗后续本地写入的序号。
+            if crate::services::micloud::skip_unconfirmed_cache_write(snapshot) {
+                return;
+            }
+            *committed = Some((user_id.to_owned(), generation, candidate));
             crate::services::micloud::save_cached_cloud_snapshot(&self.config.data_dir, snapshot);
             wrote = true;
         });
@@ -666,6 +671,36 @@ mod tests {
         let current = access(runtime.account_session_generation());
         assert!(!Arc::ptr_eq(&old, &current));
         assert!(runtime.cloud_client_for_generation(uid, first).is_none());
+        runtime.shutdown_daemon_runtime();
+    }
+
+    #[test]
+    fn unconfirmed_snapshot_does_not_consume_a_newer_local_write_sequence() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = Runtime::open_for_test(dir.path()).unwrap();
+        let uid = "example-write-order-user";
+        runtime
+            .install_credential(fixture_token(uid, "order"), false)
+            .unwrap();
+        let generation = runtime.account_session_generation();
+
+        let mut original = crate::services::micloud::CloudSnapshot {
+            user_id: uid.into(),
+            ..Default::default()
+        };
+        original.transfers.push(Default::default());
+        assert!(runtime.commit_cloud_snapshot(uid, generation, 1, 1, &original));
+
+        let mut unconfirmed = original.clone();
+        unconfirmed.sync_errors.content_unconfirmed = true;
+        assert!(!runtime.commit_cloud_snapshot(uid, generation, 1, 3, &unconfirmed));
+
+        let mut cleared = unconfirmed;
+        cleared.sync_errors.content_unconfirmed = false;
+        cleared.transfers.clear();
+        assert!(runtime.commit_cloud_snapshot(uid, generation, 1, 2, &cleared));
+        let disk = crate::services::micloud::load_cached_cloud_snapshot(dir.path(), uid).unwrap();
+        assert!(disk.transfers.is_empty());
         runtime.shutdown_daemon_runtime();
     }
 

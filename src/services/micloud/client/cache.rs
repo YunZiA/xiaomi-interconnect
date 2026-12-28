@@ -37,6 +37,11 @@ pub(super) fn protected_content(snap: &CloudSnapshot) -> bool {
             })
 }
 
+/// 只有普通快照的未确认状态才阻止本次写入，受保护快照仍须执行清理。
+pub(crate) fn skip_unconfirmed_cache_write(snap: &CloudSnapshot) -> bool {
+    snap.sync_errors.content_unconfirmed && !protected_content(snap)
+}
+
 pub fn load_cached_cloud_snapshot(data_dir: &Path, user_id: &str) -> Option<CloudSnapshot> {
     if user_id.trim().is_empty() || user_id == "未登录" {
         return None;
@@ -55,7 +60,7 @@ pub fn save_cached_cloud_snapshot(data_dir: &Path, snap: &CloudSnapshot) {
         return;
     }
     // IPC 调用方可能尚未载入旧数据，状态未知时不能用空快照覆盖本地历史。
-    if snap.sync_errors.content_unconfirmed {
+    if skip_unconfirmed_cache_write(snap) {
         return;
     }
     let write = || {
