@@ -138,95 +138,6 @@ jobs:
           if-no-files-found: warn
           retention-days: 3
 
-      - name: Cross compile Linux packages and build RPMs for all architectures
-        shell: bash
-        run: |
-          targets=(aarch64-unknown-linux-gnu loongarch64-unknown-linux-gnu riscv64gc-unknown-linux-gnu)
-          rustup target add --toolchain stable "${targets[@]}"
-          rust_toolchain=$(rustup run stable rustc --print sysroot)
-          mkdir -p dist/cross
-          rm -f -- "dist/cross/xiaomi-interconnect-${RELEASE_VERSION}-linux-"*
-          docker run --rm -i \
-            --mount "type=bind,src=$PWD,dst=/src,readonly" \
-            --mount "type=bind,src=$PWD/dist/cross,dst=/out" \
-            --mount "type=bind,src=$rust_toolchain,dst=/opt/rust,readonly" \
-            --env "ARTIFACT_UID=$(id -u)" --env "ARTIFACT_GID=$(id -g)" \
-            --env RELEASE_VERSION --env CLIPBOARD_SYNC_BUILD_ID \
-            --workdir /src debian:trixie-slim bash -euo pipefail -s -- "${targets[@]}" <<'BASH'
-          export DEBIAN_FRONTEND=noninteractive
-          apt-get update
-          apt-get install -y --no-install-recommends \
-            build-essential ca-certificates curl file git pkg-config libfuse2t64 mmdebstrap rpm rpm2cpio cpio \
-            gcc-aarch64-linux-gnu gcc-loongarch64-linux-gnu gcc-riscv64-linux-gnu
-          git config --global --add safe.directory /src
-          mkdir -p /opt/sysroots
-          export PATH="/opt/rust/bin:$PATH" CARGO_TARGET_DIR=/tmp/target DIST_DIR=/tmp/dist
-          dev_packages=(
-            base-files libc6-dev libx11-dev libxfixes-dev libxrandr-dev libxtst-dev libxkbcommon-dev libxkbcommon-x11-dev
-            libfontconfig-dev libsecret-1-dev libsqlite3-dev libdbus-1-dev libgtk-3-dev libavahi-client-dev
-          )
-          for target in "$@"; do
-            (
-              suite=trixie
-              sources=(
-                'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian trixie main'
-                'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian-security trixie-security main'
-              )
-              case "$target" in
-                aarch64-*) gnu=aarch64-linux-gnu; arch=arm64; machine=AArch64 ;;
-                riscv64gc-*) gnu=riscv64-linux-gnu; arch=riscv64; machine=RISC-V ;;
-                loongarch64-*)
-                  gnu=loongarch64-linux-gnu; arch=loong64; machine=LoongArch; suite=forky
-                  sources=(
-                    'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian forky main'
-                  ) ;;
-              esac
-              sysroot="/opt/sysroots/$arch"
-              mmdebstrap --mode=root --variant=extract --format=directory \
-                --skip=chroot/mount --architectures="$arch" --include="${dev_packages[*]}" \
-                "$suite" "$sysroot" "${sources[@]}"
-              key=${target//-/_}
-              export "CARGO_TARGET_${key^^}_LINKER=${gnu}-gcc" "CC_${key}=${gnu}-gcc" "AR_${key}=${gnu}-ar"
-              export "CARGO_TARGET_${key^^}_RUSTFLAGS=-Clink-arg=--sysroot=$sysroot" "CFLAGS_${key}=--sysroot=$sysroot"
-              export "PKG_CONFIG_ALLOW_CROSS_${key}=1" "PKG_CONFIG_SYSROOT_DIR_${key}=$sysroot"
-              export "PKG_CONFIG_LIBDIR_${key}=$sysroot/usr/lib/$gnu/pkgconfig:$sysroot/usr/share/pkgconfig"
-              bash scripts/package_release.sh --target "$target"
-
-              # 直接核对两种成品，防止文件名和控制字段正确但实际装入了其他架构的程序。
-              name="xiaomi-interconnect-${RELEASE_VERSION}-linux-$arch"
-              deb="$DIST_DIR/$name.deb"
-              deb_arch=$(dpkg-deb -f "$deb" Architecture)
-              check_dir=$(mktemp -d)
-              dpkg-deb -x "$deb" "$check_dir"
-              binary="$check_dir/opt/xiaomi-interconnect/xiaomi_interconnect"
-              tar -xOzf "$DIST_DIR/$name.tar.gz" "$name/bundle/xiaomi_interconnect" | cmp - "$binary"
-              elf_machine=$(LC_ALL=C readelf -h "$binary" | awk '/Machine:/ {print $2}')
-              echo "$name: Architecture=$deb_arch, ELF=$elf_machine"
-              if [[ "$deb_arch" != "$arch" || "$elf_machine" != "$machine" ]]; then
-                echo "::error::交叉构建产物与目标架构 $target 不匹配" >&2
-                exit 1
-              fi
-            )
-          done
-          # 在同一容器内打包全部架构，自托管宿主无需安装 RPM 工具链。
-          bash scripts/packaging/package_rpm.sh "/src/dist/xiaomi-interconnect-${RELEASE_VERSION}-linux-amd64.deb" "$DIST_DIR"
-          for deb in "$DIST_DIR"/*.deb; do
-            bash scripts/packaging/package_rpm.sh "$deb"
-          done
-          shopt -s nullglob
-          for artifact in "$DIST_DIR"/*.tar.gz "$DIST_DIR"/*.deb "$DIST_DIR"/*.rpm "$DIST_DIR"/*.AppImage "$DIST_DIR"/*.sha256; do
-            install -p -o "$ARTIFACT_UID" -g "$ARTIFACT_GID" -m "$(stat -c '%a' "$artifact")" "$artifact" /out/
-          done
-          BASH
-
-          cd dist
-          mv "cross/xiaomi-interconnect-${RELEASE_VERSION}-linux-amd64.rpm" .
-          for dir in . cross; do
-            (cd "$dir" && for rpm in xiaomi-interconnect-"$RELEASE_VERSION"-linux-*.rpm; do
-              sha256sum "$rpm" >> "${rpm%.rpm}.sha256"
-            done)
-          done
-
       - name: Upload Linux tar.gz artifact
         uses: actions/upload-artifact@v7
         with:
@@ -237,24 +148,156 @@ jobs:
           if-no-files-found: error
           retention-days: 3
 
+  package-linux-rpm:
+    needs: [prepare, build-linux]
+    runs-on: ubuntu-latest
+    container: debian:trixie-slim
+    env:
+      RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
+    steps:
+      - name: Install RPM tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git binutils file rpm rpm2cpio cpio
+
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-deb
+          path: dist
+
+      - name: Build Linux amd64 RPM
+        shell: bash
+        run: |
+          name="xiaomi-interconnect-${RELEASE_VERSION}-linux-amd64"
+          bash scripts/packaging/package_rpm.sh "dist/$name.deb"
+          cd dist
+          sha256sum "$name.rpm" > "$name.rpm.sha256"
+
       - name: Upload Linux RPM artifact
         uses: actions/upload-artifact@v7
         with:
           name: linux-rpm
-          path: dist/xiaomi-interconnect-${{ env.RELEASE_VERSION }}-linux-amd64.rpm
+          path: |
+            dist/xiaomi-interconnect-${{ env.RELEASE_VERSION }}-linux-amd64.rpm
+            dist/xiaomi-interconnect-${{ env.RELEASE_VERSION }}-linux-amd64.rpm.sha256
           if-no-files-found: error
           retention-days: 3
+
+  build-linux-cross:
+    needs: prepare
+    if: inputs.linux
+    # 每个架构使用独立的托管运行器，避免自托管机器依赖 Docker 或同时存放三套工具链。
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-gnu
+            arch: arm64
+            gnu: aarch64-linux-gnu
+            machine: AArch64
+          - target: loongarch64-unknown-linux-gnu
+            arch: loong64
+            gnu: loongarch64-linux-gnu
+            machine: LoongArch
+          - target: riscv64gc-unknown-linux-gnu
+            arch: riscv64
+            gnu: riscv64-linux-gnu
+            machine: RISC-V
+    env:
+      RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
+      CLIPBOARD_SYNC_BUILD_ID: ${{ needs.prepare.outputs.build_id }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cross compile Linux packages
+        shell: bash
+        env:
+          target: ${{ matrix.target }}
+          arch: ${{ matrix.arch }}
+          gnu: ${{ matrix.gnu }}
+          machine: ${{ matrix.machine }}
+        run: |
+          rust_toolchain=$(rustup run stable rustc --print sysroot)
+          mkdir -p dist/cross
+          docker run --rm -i \
+            --mount "type=bind,src=$PWD,dst=/src,readonly" \
+            --mount "type=bind,src=$PWD/dist/cross,dst=/out" \
+            --mount "type=bind,src=$rust_toolchain,dst=/opt/rust,readonly" \
+            --env "ARTIFACT_UID=$(id -u)" --env "ARTIFACT_GID=$(id -g)" \
+            --env RELEASE_VERSION --env CLIPBOARD_SYNC_BUILD_ID \
+            --env target --env arch --env gnu --env machine \
+            --workdir /src debian:trixie-slim bash -euo pipefail -s <<'BASH'
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl file git pkg-config libfuse2t64 mmdebstrap rpm rpm2cpio cpio \
+            "gcc-$gnu"
+          git config --global --add safe.directory /src
+          mkdir -p /opt/sysroots
+          export PATH="/opt/rust/bin:$PATH" CARGO_TARGET_DIR=/tmp/target DIST_DIR=/tmp/dist
+          dev_packages=(
+            base-files libc6-dev libx11-dev libxfixes-dev libxrandr-dev libxtst-dev libxkbcommon-dev libxkbcommon-x11-dev
+            libfontconfig-dev libsecret-1-dev libsqlite3-dev libdbus-1-dev libgtk-3-dev libavahi-client-dev
+          )
+          suite=trixie
+          sources=(
+            'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian trixie main'
+            'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian-security trixie-security main'
+          )
+          if [[ "$arch" == loong64 ]]; then
+            suite=forky
+            sources=(
+              'deb [signed-by=/usr/share/keyrings/debian-archive-keyring.gpg] https://deb.debian.org/debian forky main'
+            )
+          fi
+          sysroot="/opt/sysroots/$arch"
+          mmdebstrap --mode=root --variant=extract --format=directory \
+            --skip=chroot/mount --architectures="$arch" --include="${dev_packages[*]}" \
+            "$suite" "$sysroot" "${sources[@]}"
+          key=${target//-/_}
+          export "CARGO_TARGET_${key^^}_LINKER=${gnu}-gcc" "CC_${key}=${gnu}-gcc" "AR_${key}=${gnu}-ar"
+          export "CARGO_TARGET_${key^^}_RUSTFLAGS=-Clink-arg=--sysroot=$sysroot" "CFLAGS_${key}=--sysroot=$sysroot"
+          export "PKG_CONFIG_ALLOW_CROSS_${key}=1" "PKG_CONFIG_SYSROOT_DIR_${key}=$sysroot"
+          export "PKG_CONFIG_LIBDIR_${key}=$sysroot/usr/lib/$gnu/pkgconfig:$sysroot/usr/share/pkgconfig"
+          bash scripts/package_release.sh --target "$target"
+
+          # 直接核对两种成品，防止文件名和控制字段正确但实际装入了其他架构的程序。
+          name="xiaomi-interconnect-${RELEASE_VERSION}-linux-$arch"
+          deb="$DIST_DIR/$name.deb"
+          deb_arch=$(dpkg-deb -f "$deb" Architecture)
+          check_dir=$(mktemp -d)
+          dpkg-deb -x "$deb" "$check_dir"
+          binary="$check_dir/opt/xiaomi-interconnect/xiaomi_interconnect"
+          tar -xOzf "$DIST_DIR/$name.tar.gz" "$name/bundle/xiaomi_interconnect" | cmp - "$binary"
+          elf_machine=$(LC_ALL=C readelf -h "$binary" | awk '/Machine:/ {print $2}')
+          echo "$name: Architecture=$deb_arch, ELF=$elf_machine"
+          if [[ "$deb_arch" != "$arch" || "$elf_machine" != "$machine" ]]; then
+            echo "::error::交叉构建产物与目标架构 $target 不匹配" >&2
+            exit 1
+          fi
+          bash scripts/packaging/package_rpm.sh "$deb"
+          (cd "$DIST_DIR" && sha256sum "$name.rpm" >> "$name.sha256")
+          shopt -s nullglob
+          for artifact in "$DIST_DIR"/*.tar.gz "$DIST_DIR"/*.deb "$DIST_DIR"/*.rpm "$DIST_DIR"/*.AppImage "$DIST_DIR"/*.sha256; do
+            install -p -o "$ARTIFACT_UID" -g "$ARTIFACT_GID" -m "$(stat -c '%a' "$artifact")" "$artifact" /out/
+          done
+          BASH
 
       - name: Upload Linux cross artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: linux-cross-dist
+          name: linux-cross-${{ matrix.arch }}
           path: |
-            dist/cross/xiaomi-interconnect-${{ env.RELEASE_VERSION }}-linux-*.tar.gz
-            dist/cross/xiaomi-interconnect-${{ env.RELEASE_VERSION }}-linux-*.deb
-            dist/cross/xiaomi-interconnect-${{ env.RELEASE_VERSION }}-linux-*.rpm
-            dist/cross/xiaomi-interconnect-${{ env.RELEASE_VERSION }}-linux-arm64.AppImage
-            dist/cross/xiaomi-interconnect-${{ env.RELEASE_VERSION }}-linux-*.sha256
+            dist/cross/xiaomi-interconnect-${{ env.RELEASE_VERSION }}-linux-${{ matrix.arch }}.tar.gz
+            dist/cross/xiaomi-interconnect-${{ env.RELEASE_VERSION }}-linux-${{ matrix.arch }}.deb
+            dist/cross/xiaomi-interconnect-${{ env.RELEASE_VERSION }}-linux-${{ matrix.arch }}.rpm
+            dist/cross/xiaomi-interconnect-${{ env.RELEASE_VERSION }}-linux-${{ matrix.arch }}.AppImage
+            dist/cross/xiaomi-interconnect-${{ env.RELEASE_VERSION }}-linux-${{ matrix.arch }}.sha256
           if-no-files-found: error
           retention-days: 3
 
