@@ -426,7 +426,7 @@ pub fn build_local_trusted_device_info(
         model_name: local_device.model_name.clone(),
         wifi_switch: 1,
         wifi_connect_status: 1,
-        ble_switch: 1,
+        ble_switch: if host.wlan_only_identity() { 0 } else { 1 },
         lyra_switch: 1,
         os_version: std::env::consts::OS.to_owned(),
         bond_ble_mac: network.bluetooth_mac,

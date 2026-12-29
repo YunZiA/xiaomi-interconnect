@@ -2,36 +2,43 @@
 
 use super::{layout::card, ControlCenterModal};
 use crate::application_api::{
-    DeviceMode, DeviceProfileState, MacBookCredentials, NetworkAdvancedSettings, WifiDirectMode,
+    DeviceMode, DeviceProfileState, IdentityCredentials, NetworkAdvancedSettings, WifiDirectMode,
 };
-use crate::gpui_app::store::Confirmable;
 use crate::gpui_app::views::page::WorkspacePage;
 use crate::gpui_app::{
     components::{
         tokens::{FONT_BODY_LG, FONT_CAPTION},
-        ui_button, ui_section_label, ui_segmented_control, ui_switch_row_enabled, ButtonSize,
-        ButtonVariant, SegmentedOption, SegmentedSize,
+        ui_section_label, ui_segmented_control, ui_switch_row_enabled, SegmentedOption, SegmentedSize,
     },
     theme::ThemePalette,
 };
 use gpui::{div, prelude::*, px, svg, Context, Div, InteractiveElement, StatefulInteractiveElement};
 
-fn macbook_status(state: MacBookCredentials) -> &'static str {
+mod credentials;
+mod plan;
+use credentials::Slot;
+
+fn certificate_status(state: IdentityCredentials) -> &'static str {
     match state {
-        MacBookCredentials::SignedOut => crate::i18n::tr("未登录", "Signed Out"),
-        MacBookCredentials::Missing => crate::i18n::tr("未配置", "Not Configured"),
-        MacBookCredentials::Present => crate::i18n::tr("待校验", "Pending Verification"),
-        MacBookCredentials::Invalid => crate::i18n::tr("校验失败", "Verification Failed"),
-        MacBookCredentials::Ready => crate::i18n::tr("已就绪", "Ready"),
+        IdentityCredentials::SignedOut => crate::i18n::tr("未登录", "Signed Out"),
+        IdentityCredentials::Missing => crate::i18n::tr("未配置", "Not Configured"),
+        IdentityCredentials::Present => crate::i18n::tr("待校验", "Pending Verification"),
+        IdentityCredentials::Invalid => crate::i18n::tr("校验失败", "Verification Failed"),
+        IdentityCredentials::Ready => crate::i18n::tr("已就绪", "Ready"),
     }
 }
 
-pub(super) fn diagnostic_rows(state: DeviceProfileState) -> [(&'static str, String); 4] {
-    let mode_label = match state.mode {
+fn identity_name(mode: DeviceMode) -> &'static str {
+    match mode {
         DeviceMode::XiaomiPc => crate::i18n::tr("小米电脑", "Xiaomi PC"),
         DeviceMode::MacBook => "MacBook",
         DeviceMode::XiaomiPad => crate::i18n::tr("小米平板", "Xiaomi Pad"),
-    };
+        DeviceMode::OtherPc => crate::i18n::tr("其他电脑", "Other PC"),
+    }
+}
+
+pub(super) fn diagnostic_rows(state: DeviceProfileState) -> [(&'static str, String); 6] {
+    let mode_label = identity_name(state.mode);
     let ready = if state.identity_ready {
         crate::i18n::tr("已就绪", "Ready")
     } else {
@@ -61,15 +68,27 @@ pub(super) fn diagnostic_rows(state: DeviceProfileState) -> [(&'static str, Stri
         crate::i18n::Locale::EnUs => format!("{mode_label} ({ready})"),
     };
     [
-        (crate::i18n::tr("当前身份", "Identity"), mode_display),
+        (crate::i18n::tr("主身份", "Primary"), mode_display),
+        (
+            crate::i18n::tr("小米电脑证书", "Xiaomi PC Certificate"),
+            certificate_status(state.pc_credentials).into(),
+        ),
         (
             crate::i18n::tr("MacBook 证书", "MacBook Certificate"),
-            macbook_status(state.macbook_credentials).into(),
+            certificate_status(state.macbook_credentials).into(),
         ),
         (
-            crate::i18n::tr("局域网接收", "LAN Receiver"),
-            super::lan_receiver::status(state.lan_receiver).into(),
+            crate::i18n::tr("其他电脑证书", "Other PC Certificate"),
+            certificate_status(state.other_pc_credentials).into(),
         ),
+        if state.custom_identities {
+            (crate::i18n::tr("副身份", "Secondary"), plan::secondary_status(state))
+        } else {
+            (
+                crate::i18n::tr("局域网接收副身份", "Secondary LAN Receiver"),
+                super::lan_receiver::status(state.lan_receiver).into(),
+            )
+        },
         (crate::i18n::tr("网络策略", "Network Policy"), network.into()),
     ]
 }
@@ -77,43 +96,22 @@ pub(super) fn diagnostic_rows(state: DeviceProfileState) -> [(&'static str, Stri
 impl ControlCenterModal {
     pub(super) fn device_mode_row(&self, palette: ThemePalette, cx: &Context<Self>) -> Div {
         let profile = self.snapshot(cx).device_profile;
+        let generation = self.client.account().generation();
         let options = [
-            (DeviceMode::XiaomiPc, crate::i18n::tr("小米电脑", "Xiaomi PC")),
-            (DeviceMode::MacBook, "MacBook"),
-            (DeviceMode::XiaomiPad, crate::i18n::tr("小米平板", "Xiaomi Pad")),
-        ].into_iter().enumerate().map(|(idx, (mode, label))| SegmentedOption {
+            DeviceMode::XiaomiPc, DeviceMode::MacBook, DeviceMode::XiaomiPad, DeviceMode::OtherPc,
+        ].into_iter().enumerate().map(|(idx, mode)| SegmentedOption {
             id: ("ctrl-device-mode", idx).into(),
-            label: label.into(),
+            label: identity_name(mode).into(),
             selected: profile.mode == mode,
             on_click: Box::new(cx.listener(move |this, _, _, cx| {
                 let current = this.snapshot(cx).device_profile;
-                if this.setting_in_progress || current.mode == mode {
+                if this.setting_in_progress || current.mode == mode || current.mode != profile.mode
+                    || this.client.account().generation() != generation
+                {
                     return;
                 }
-                if mode == DeviceMode::MacBook {
-                    match current.macbook_credentials {
-                        MacBookCredentials::SignedOut => {
-                            this.show_toast(
-                                crate::i18n::tr(
-                                    "请先登录小米账号后再切换 MacBook 身份",
-                                    "Sign in to your Xiaomi Account before switching to MacBook identity",
-                                ),
-                                cx,
-                            );
-                            return;
-                        }
-                        MacBookCredentials::Missing => {
-                            this.show_toast(
-                                crate::i18n::tr(
-                                    "尚未申请 MacBook 独立证书，请先在下方点击「申请独立证书」后再切换",
-                                    "No MacBook standalone certificate yet. Click Request Certificate below first.",
-                                ),
-                                cx,
-                            );
-                            return;
-                        }
-                        _ => {}
-                    }
+                if !this.check_identity_credentials(mode, Slot::Primary, current, cx) {
+                    return;
                 }
                 this.join_code.hide();
                 this.clear_confirmation(cx);
@@ -126,27 +124,12 @@ impl ControlCenterModal {
                 );
             })),
         }).collect();
-        let protocol = match profile.mode {
-            DeviceMode::XiaomiPc => crate::i18n::tr("电脑管家兼容协议", "PC Manager protocol"),
-            DeviceMode::MacBook => crate::i18n::tr("Mac 互联协议", "Mac Interconnect protocol"),
-            DeviceMode::XiaomiPad => crate::i18n::tr("平板兼容协议", "Tablet protocol"),
-        };
-        let status = match profile.macbook_credentials {
-            MacBookCredentials::SignedOut => crate::i18n::tr("未登录", "Signed Out"),
-            MacBookCredentials::Missing => {
-                crate::i18n::tr("MacBook 未配置", "MacBook not configured")
-            }
-            MacBookCredentials::Present => {
-                crate::i18n::tr("MacBook 待校验", "MacBook pending check")
-            }
-            MacBookCredentials::Invalid => {
-                crate::i18n::tr("MacBook 校验失败", "MacBook check failed")
-            }
-            MacBookCredentials::Ready => crate::i18n::tr("已就绪", "Ready"),
-        };
-        let summary_text = match crate::i18n::current_locale() {
-            crate::i18n::Locale::ZhCn => format!("{protocol}，{status}"),
-            crate::i18n::Locale::EnUs => format!("{protocol}, {status}"),
+        let summary_text = match profile.mode {
+            DeviceMode::XiaomiPc => crate::i18n::tr("电脑管家兼容协议", "PC Manager"),
+            DeviceMode::XiaomiPad => crate::i18n::tr("平板兼容协议", "Tablet"),
+            DeviceMode::MacBook => certificate_status(profile.macbook_credentials),
+            DeviceMode::OtherPc if !profile.identity_ready => certificate_status(profile.other_pc_credentials),
+            DeviceMode::OtherPc => crate::i18n::tr("仅局域网（实验性）", "LAN only (Beta)"),
         };
         let description = div()
             .flex_1()
@@ -159,7 +142,7 @@ impl ControlCenterModal {
                     .debug_selector(|| "settings-device-mode-title".into())
                     .text_size(px(FONT_BODY_LG))
                     .text_color(palette.text_primary)
-                    .child(crate::i18n::tr("设备身份", "Device Identity")),
+                    .child(crate::i18n::tr("主身份", "Primary")),
             )
             .child(
                 div()
@@ -180,7 +163,7 @@ impl ControlCenterModal {
                 div()
                     .flex()
                     .items_center()
-                    .gap_4()
+                    .gap_2()
                     .child(description)
                     .child(
                         ui_segmented_control(SegmentedSize::Md, false, palette, options)
@@ -188,72 +171,12 @@ impl ControlCenterModal {
                             .bg(palette.subtle_btn_hover),
                     ),
             )
-            .when(
-                profile.macbook_credentials == MacBookCredentials::Missing
-                    && self.snapshot(cx).logged_in,
-                |row| row.child(self.enrolment_row(palette, cx)),
-            )
-    }
-
-    fn enrolment_row(&self, palette: ThemePalette, cx: &Context<Self>) -> Div {
-        let generation = self.client.account().generation();
-        let key = format!("macbook-enrol-{generation}");
-        let confirming = self.confirm.as_deref() == Some(&key);
-        let label = if confirming {
-            crate::i18n::tr("确认向小米申请", "Confirm Request")
-        } else {
-            crate::i18n::tr("申请独立证书", "Request Certificate")
-        };
-        div().w_full().flex().items_center().justify_between().gap_2().py_1()
-            .child(div().flex_1().min_w_0().text_size(px(FONT_CAPTION)).text_color(palette.text_secondary)
-                .child(if confirming {
-                    crate::i18n::tr(
-                        "将用当前小米账号向小米申请新的 MacBook 证书，保留电脑证书。",
-                        "Request a new MacBook certificate with your current Xiaomi Account while keeping the PC certificate.",
-                    )
-                } else {
-                    crate::i18n::tr(
-                        "首次使用 MacBook 须单独授权申请，切换身份不会自动申请。",
-                        "First-time MacBook use requires explicit enrolment; switching identity will not enrol automatically.",
-                    )
-                }))
-            .child(ui_button("ctrl-enrol-macbook", label,
-                if confirming { ButtonVariant::AccentTint } else { ButtonVariant::Subtle },
-                ButtonSize::Sm, palette)
-                .debug_selector(|| "settings-enrol-macbook".into())
-                .on_click(cx.listener(move |view, event: &gpui::ClickEvent, _, cx| {
-                    // 确认说明必须已绘制，首次点击后的连击不能直接触发网络申请。
-                    if event.click_count() > 1 || view.setting_in_progress
-                        || view.client.account().generation() != generation
-                        || view.snapshot(cx).device_profile.macbook_credentials != MacBookCredentials::Missing
-                        || confirming != (view.confirm.as_deref() == Some(key.as_str()))
-                        || !view.request_confirm(key.clone(), cx)
-                    {
-                        return;
-                    }
-                    view.show_toast(
-                        crate::i18n::tr(
-                            "正在申请 MacBook 独立证书",
-                            "Requesting MacBook standalone certificate",
-                        ),
-                        cx,
-                    );
-                    view.update_setting(
-                        |_| {},
-                        move |client| async move { client.settings().enrol_new_macbook(generation).await },
-                        Some(crate::i18n::tr(
-                            "MacBook 独立证书已就绪",
-                            "MacBook standalone certificate is ready",
-                        )),
-                        crate::i18n::tr("申请独立证书失败", "Failed to request certificate"),
-                        cx,
-                    );
-                })))
+            .children(self.identity_enrolment_row(profile, Slot::Primary, palette, cx))
     }
 
     fn change_wifi_direct_mode(&mut self, direct_mode: WifiDirectMode, cx: &mut Context<Self>) {
         let profile = self.snapshot(cx).device_profile;
-        if profile.wifi_direct_mode == direct_mode {
+        if profile.mode == DeviceMode::OtherPc || profile.wifi_direct_mode == direct_mode {
             return;
         }
         self.update_setting(
@@ -307,6 +230,20 @@ impl ControlCenterModal {
     pub(super) fn network_preferences(&self, palette: ThemePalette, cx: &Context<Self>) -> Div {
         let snapshot = self.snapshot(cx);
         let state = snapshot.device_profile;
+        if state.mode == DeviceMode::OtherPc {
+            return card(palette).child(
+                div()
+                    .debug_selector(|| "settings-other-pc-lan-only".into())
+                    .w_full()
+                    .py_2()
+                    .text_size(px(FONT_CAPTION))
+                    .text_color(palette.text_secondary)
+                    .child(crate::i18n::tr(
+                        "「其他电脑」仅使用局域网，可试用同账号互传、剪贴板同步和远程文件管理。",
+                        "Other PC uses LAN only. Try MiShare, clipboard sync and remote files on the same account.",
+                    )),
+            );
+        }
         let p2p = &snapshot.p2p;
         let show_self_test_status = !matches!(
             p2p.self_test.phase,
@@ -316,7 +253,7 @@ impl ControlCenterModal {
             show_self_test_status.then(|| self.wifi_self_test_grade_display(p2p, palette));
         let current_mode = state.wifi_direct_mode;
         let advanced = state.network_advanced;
-        let show_macbook_lan_hint =
+        let show_pad_lan_hint =
             state.mode == DeviceMode::XiaomiPad && current_mode != WifiDirectMode::AllowSwitch;
 
         let mode_options = [
@@ -484,10 +421,10 @@ impl ControlCenterModal {
                     );
                 }),
             ))
-            .when(state.mode == DeviceMode::XiaomiPc, |card| {
+            .when(state.mode == DeviceMode::XiaomiPc && !state.custom_identities, |card| {
                 card.child(self.lan_receiver_row(state, palette, cx))
             })
-            .when(show_macbook_lan_hint, |card| {
+            .when(show_pad_lan_hint, |card| {
                 card.child(
                     div()
                         .w_full()
@@ -569,7 +506,11 @@ impl ControlCenterModal {
                     .flex()
                     .flex_col()
                     .child(ui_section_label(
-                        crate::i18n::tr("网络与直连", "Network & Direct"),
+                        if state.identity_plan.secondary.is_some() {
+                            crate::i18n::tr("主身份网络与直连", "Primary Network & Direct")
+                        } else {
+                            crate::i18n::tr("网络与直连", "Network & Direct")
+                        },
                         palette,
                     ))
                     .child(mode_card),

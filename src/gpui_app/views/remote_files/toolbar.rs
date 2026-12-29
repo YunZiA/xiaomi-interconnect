@@ -126,8 +126,12 @@ impl RemoteFilesView {
                 .child(label)
         };
         let upload_device = selected.to_owned();
+        let revision = std::sync::Arc::downgrade(&self.remote_revision);
         let upload = item("rf-upload", "icons/upload.svg", tr("上传文件", "Upload Files"))
             .on_click(cx.listener(move |this, _, _, cx| {
+                if !this.remote_callback_current(&revision, cx) {
+                    return;
+                }
                 this.close_popovers(cx);
                 this.pick_and_upload_remote_file(upload_device.clone(), cx);
             }));

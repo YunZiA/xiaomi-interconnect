@@ -1,4 +1,4 @@
-//! 妙享投屏的线路选择和开屏信令。优先使用 SDK 认证 WLAN，必要时经 BLE 刷新地址或协商直连。
+//! 妙享投屏的线路选择和开屏信令。优先使用 SDK 认证 WLAN，仅主身份可经 BLE 刷新地址或协商直连。
 
 mod native;
 
@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{
     continuity::auth::d2d_cipher::DirectionalD2dKeys,
+    host::device_profile::Business,
     runtime::Runtime,
     services::mirror::{
         ble_gatt::{MirrorBleNegotiatedEndpoint, MirrorGattSession},
@@ -81,10 +82,10 @@ impl Runtime {
 
     /// 返回值表示投屏操作是否已提交。建链和播放失败由所属操作异步报告。
     pub(crate) fn send_xiaomi_mirror_cast(self: &Arc<Self>, target_device_id: &str) -> bool {
-        let Some(generation) = self.transport.current_generation() else {
+        let Some(engine) = self.business_engine(Business::Mirror) else {
             return false;
         };
-        let Some(stop) = self.engine.stop_token() else {
+        let Some(stop) = engine.stop_token() else {
             return false;
         };
         if self.check_native_mirror_run(&stop).is_err() {
@@ -111,9 +112,21 @@ impl Runtime {
             }
         }
         .cloned();
-        let Some(matched_device) = matched_device else {
+        let Some(mut matched_device) = matched_device else {
             return false;
         };
+        let primary = Arc::ptr_eq(&engine, &self.engine);
+        if !primary {
+            // 可见列表合并了两个身份，副身份只把它用于选中目标。地址与别名取自自己的认证线路。
+            matched_device.ip_addresses.clear();
+            matched_device.kcp_port = None;
+            if let Some(peer) = self.resolve_business_identity(Business::Mirror, &matched_device.device_id) {
+                matched_device.device_id = peer.short_id.to_string();
+                if let Some(endpoint) = peer.endpoint {
+                    matched_device.ip_addresses.push(endpoint.ip().to_string());
+                }
+            }
+        }
         // 关闭旧操作的 cast 租约，避免无请求标识的停止命令或迟到响应误投给新操作。
         if self
             .plugin_host
@@ -122,8 +135,8 @@ impl Runtime {
             .is_some_and(|operation| operation.is_stopped())
         {
             if let (Some(peer), Some(routes)) = (
-                self.resolve_sdk_peer(&matched_device.device_id),
-                self.engine.routing_handle(),
+                self.resolve_business_peer(Business::Mirror, &matched_device.device_id),
+                engine.routing_handle(),
             ) {
                 if let Some(sender) =
                     routes.sender_for(&peer.to_string(), MIRROR_CAST_FULL_SERVICE_NAME)
@@ -144,7 +157,7 @@ impl Runtime {
             .spawn(move || trace.run(|| {
                 let timer = Timer::start(Stage::Connect);
                 if let Err(err) = runtime.start_mirror_via_continuity_kcp(
-                    &generation,
+                    primary,
                     matched_device,
                     &worker_operation,
                 ) {
@@ -167,11 +180,18 @@ impl Runtime {
 
     fn start_mirror_via_continuity_kcp(
         self: &Arc<Self>,
-        generation: &Arc<super::ServiceGeneration>,
+        primary: bool,
         matched_device: crate::continuity::discovery::mdns::DiscoveredXiaomiDevice,
         stop: &Arc<StopToken>,
     ) -> anyhow::Result<()> {
         self.check_native_mirror_run(stop)?;
+        if !primary {
+            // 不读取主身份的端点、配对密钥和直连偏好。只允许复用副端 WLAN 或从副端发现缓存拨号。
+            let peer = self.wait_native_mirror_peer(&matched_device, None, None, false, stop)
+                .context("副身份尚未建立局域网投屏连接")?;
+            return self.open_native_mirror_cast(&peer, stop);
+        }
+        let generation = &self.transport.current_generation().context("投屏代次已停止")?;
         let data_dir = self.identity_data_dir();
         let dev_id_upper = matched_device.device_id.trim().to_ascii_uppercase();
         let peer_did = self.current_credential().and_then(|account| {

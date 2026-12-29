@@ -51,7 +51,8 @@ impl ControlCenterModal {
                 "ctrl-lan-receiver", tr("纯局域网接收", "LAN-only receiving"), Some(subtitle), state.enabled(),
                 can_toggle, confirming, palette, cx.listener(move |view, _, _, cx| {
                     let current = view.snapshot(cx).device_profile;
-                    if !can_toggle || view.setting_in_progress || current.mode != DeviceMode::XiaomiPc
+                    if !can_toggle || view.setting_in_progress || current.custom_identities
+                        || current.mode != DeviceMode::XiaomiPc
                         || current.lan_receiver != state || view.client.account().generation() != generation
                     {
                         return;
@@ -79,7 +80,8 @@ impl ControlCenterModal {
                         .on_click(cx.listener(move |view, event: &gpui::ClickEvent, _, cx| {
                             let current = view.snapshot(cx).device_profile;
                             if event.click_count() > 1 || view.setting_in_progress || !current.identity_ready
-                                || current.mode != DeviceMode::XiaomiPc || current.lan_receiver != Missing
+                                || current.custom_identities || current.mode != DeviceMode::XiaomiPc
+                                || current.lan_receiver != Missing
                                 || view.client.account().generation() != generation
                                 || view.confirm.as_deref() != Some(&confirm_key)
                                 || !view.request_confirm(confirm_key.clone(), cx)

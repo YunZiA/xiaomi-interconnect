@@ -54,6 +54,8 @@ impl FileTransferEngine {
         bind_addr: std::net::SocketAddr,
         stop: interconnect_core::driver_api::StopToken,
     ) -> Result<tokio::task::JoinHandle<()>> {
+        anyhow::ensure!(self.primary_receive_enabled(), "主身份未分配互传接收权限");
+        anyhow::ensure!(self.express_enabled(), "当前主身份不接受固定端口互传");
         let listener = tokio::net::TcpListener::bind(bind_addr)
             .await
             .context("Failed to bind MiShare TCP listener")?;
@@ -97,8 +99,8 @@ impl FileTransferEngine {
         stop: &interconnect_core::driver_api::StopToken,
     ) -> Result<()> {
         stop.check()?;
-        if !self.is_inbound_enabled() {
-            debug!(%peer_addr, "Rejecting inbound MiShare TCP stream while cross-device flow is disabled");
+        if !self.is_inbound_enabled() || !self.primary_receive_enabled() || !self.express_enabled() {
+            debug!(%peer_addr, "主身份未启用固定端口互传接收");
             return Ok(());
         }
         let mut peek_buf = [0u8; 4];
@@ -209,7 +211,7 @@ impl FileTransferEngine {
     }
 
     /// 通过 TCP 处理入站 `libmiexpress-jni.so`（`ExpressChannelImpl`）流（`0x7663` 魔数 + `TlvExpressFrame`）。
-    pub async fn handle_inbound_express_stream(
+    async fn handle_inbound_express_stream(
         &self,
         stream: &mut tokio::net::TcpStream,
         peer_addr: std::net::SocketAddr,
@@ -487,7 +489,7 @@ impl FileTransferEngine {
     /// 处理旧版 PC MiShare HTTP 入口：
     /// `pc/send/b.java` 的 `/api/1.0/{fileinfo,file,report,taskcomplete,fileverify}`、
     /// netty 服务的 `/download` 与 `/thumbnail`，以及 `/websocket` 进度通道（`D1/l.java`）。
-    pub(crate) async fn handle_inbound_pc_http_request(
+    async fn handle_inbound_pc_http_request(
         &self,
         stream: &mut tokio::net::TcpStream,
         peer_addr: std::net::SocketAddr,

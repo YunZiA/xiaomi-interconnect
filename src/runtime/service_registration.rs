@@ -6,15 +6,60 @@ use crate::host::device_profile::DeviceMode;
 
 mod macbook;
 
+/// 主、副两种类型 21 共用同一份互传发现声明，避免设备角色切换使手机重新选择直连。
+pub(super) fn other_pc_share() -> BusinessServiceInfo {
+    BusinessServiceInfo {
+        package_name: "com.miui.mishare.connectivity".into(),
+        service_name: "miLyraShare".into(),
+        flag: 1,
+        ..Default::default()
+    }
+}
+
+/// 仅在初始装配和主身份切换时调用。远程文件由电脑向手机打开控制和索引通道，
+/// 不对外发布手机端的文件服务。切回其他身份时从配置恢复各项准入。
+pub(super) fn configure_identity(host: &super::plugins::PluginHost, config: &AppConfig) -> anyhow::Result<()> {
+    let other = config.device_mode == DeviceMode::OtherPc;
+    let enabled = config.cross_device_flow_enabled;
+    let registry = &host.registry;
+    let notification = !other && enabled && config.notification_relay_enabled;
+    host.notify_trans.set_relay_enabled(notification);
+    host.set_mirror_relay_enabled(!other && enabled && config.mirror_relay_enabled);
+    registry.set_enabled("NotificationTrans", notification)?;
+    registry.set_enabled("universalClipboard", enabled && config.clipboard_sync_enabled)?;
+    registry.set_enabled("miShareBasic", enabled)?;
+    registry.set_enabled("CrossFileShare", !other && enabled)?;
+    for name in [
+        "com.milink.service:miMessenger", "com.milink.service:shared_channel",
+        "com.milink.service:DistDatabaseService", "com.xiaomi.hyperConnect:LyraAccountApService",
+        "com.xiaomi.mirror:RecentApps", crate::services::upgrade_continuity::SERVICE,
+    ] {
+        registry.set_enabled(name, !other)?;
+    }
+    Ok(())
+}
+
 pub(super) fn business_services(config: &AppConfig) -> Vec<BusinessServiceInfo> {
-    let services = linux_pc_business_services_for(
+    let services = || linux_pc_business_services_for(
         config.cross_device_flow_enabled && config.notification_relay_enabled,
         config.cross_device_flow_enabled && config.mirror_relay_enabled,
         config.device_mode == DeviceMode::XiaomiPc,
     );
     match config.device_mode {
-        DeviceMode::MacBook => macbook::services(services, config.clipboard_sync_enabled),
-        DeviceMode::XiaomiPc | DeviceMode::XiaomiPad => services,
+        DeviceMode::OtherPc => {
+            let mut advertised = vec![other_pc_share()];
+            if config.cross_device_flow_enabled && config.clipboard_sync_enabled {
+                advertised.push(BusinessServiceInfo {
+                    package_name: "com.milink.service".into(),
+                    service_name: "universalClipboard".into(),
+                    service_data: vec![1],
+                    ..Default::default()
+                });
+            }
+            advertised
+        }
+        DeviceMode::MacBook => macbook::services(services(), config.clipboard_sync_enabled),
+        DeviceMode::XiaomiPc | DeviceMode::XiaomiPad => services(),
     }
 }
 

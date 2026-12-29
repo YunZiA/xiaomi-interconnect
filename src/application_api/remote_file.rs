@@ -325,16 +325,22 @@ impl RemoteFileApi<'_> {
             .await
     }
 
-    pub(crate) async fn upload(&self, id: &str, path: &Path, dir: &str) -> AppResult<String> {
+    /// 整批文件共用选择时的身份代次，排队或重试不能自动改用新的业务归属。
+    pub(crate) async fn upload(
+        &self, id: &str, path: &Path, dir: &str, identity_revision: u64,
+    ) -> AppResult<String> {
+        if identity_revision == 0 {
+            return Err(AppError::Cancelled);
+        }
         let (id, path, dir) = (id.to_owned(), path.to_owned(), dir.to_owned());
         if let Some(ipc) = self.0.ipc_client() {
             return ipc
-                .call_async(remote_file_rpc::Upload { id, path, dir })
+                .call_async(remote_file_rpc::Upload { id, path, dir, identity_revision: Some(identity_revision) })
                 .await;
         }
         self.0
             .run_slow(SlowSubsystem::RemoteFs, move |rt| {
-                Ok(rt.remote_file_upload(&id, &path, &dir)?)
+                Ok(rt.remote_file_upload(&id, &path, &dir, identity_revision)?)
             })
             .await
     }

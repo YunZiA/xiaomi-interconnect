@@ -371,7 +371,7 @@ impl RemoteFilesView {
     ) {
         let client = self.client.clone();
         let dev_clone = device_id.clone();
-        let account_generation = self.runtime.read(cx).account_generation();
+        let revision = Arc::downgrade(&self.remote_revision);
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -383,7 +383,7 @@ impl RemoteFilesView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.runtime.read(cx).account_generation() != account_generation {
+                if !this.remote_callback_current(&revision, cx) {
                     return;
                 }
                 match res {
@@ -413,7 +413,7 @@ impl RemoteFilesView {
             tr("正在从手机拉取文件…", "Downloading file from phone…"),
             cx,
         );
-        let account_generation = self.runtime.read(cx).account_generation();
+        let revision = Arc::downgrade(&self.remote_revision);
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -425,7 +425,7 @@ impl RemoteFilesView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.runtime.read(cx).account_generation() != account_generation {
+                if !this.remote_callback_current(&revision, cx) {
                     return;
                 }
                 match res {
@@ -454,7 +454,7 @@ impl RemoteFilesView {
         .detach();
     }
 
-    fn resolve_device_name(&self, device_id: &str, cx: &App) -> String {
+    pub(super) fn resolve_device_name(&self, device_id: &str, cx: &App) -> String {
         self.snapshot(cx)
             .devices
             .iter()
@@ -549,96 +549,6 @@ impl RemoteFilesView {
         self.upload_remote_files_to_dir(device_id, remote_dir, paths, cx);
     }
 
-    fn upload_remote_files_to_dir(
-        &mut self,
-        device_id: String,
-        remote_dir: String,
-        paths: Vec<PathBuf>,
-        cx: &mut Context<Self>,
-    ) {
-        let files: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
-        if files.is_empty() || device_id.is_empty() {
-            return;
-        }
-        let device_name = self.resolve_device_name(&device_id, cx);
-        let client = self.client.clone();
-        self.set_busy_message(
-            Some(match current_locale() {
-                Locale::ZhCn => format!("正在上传 {} 个文件至手机目录…", files.len()),
-                Locale::EnUs => format!("Uploading {} file(s) to phone…", files.len()),
-            }),
-            cx,
-        );
-        cx.notify();
-        let account_generation = self.runtime.read(cx).account_generation();
-        cx.spawn(async move |this, cx| {
-            let dev_clone = device_id.clone();
-            let dir_clone = remote_dir.clone();
-            let (succeeded, failures) = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut ok_count = 0usize;
-                    let mut failures = Vec::new();
-                    for p in files {
-                        match client.remote_file().upload(&dev_clone, &p, &dir_clone).await {
-                            Ok(_) => ok_count += 1,
-                            Err(err) => failures.push((p, err.to_string())),
-                        }
-                    }
-                    (ok_count, failures)
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.runtime.read(cx).account_generation() != account_generation {
-                    return;
-                }
-                this.set_busy_message(None, cx);
-                this.apply_upload_batch_result(
-                    device_id,
-                    device_name,
-                    remote_dir,
-                    succeeded,
-                    failures,
-                    cx,
-                );
-            });
-        })
-        .detach();
-    }
-
-    pub(crate) fn pick_and_upload_remote_file(
-        &mut self,
-        device_id: String,
-        cx: &mut Context<Self>,
-    ) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: true,
-            prompt: Some(
-                tr(
-                    "选择要上传到当前手机目录的文件",
-                    "Choose files to upload to this phone folder",
-                )
-                .into(),
-            ),
-        });
-        let account_generation = self.runtime.read(cx).account_generation();
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                if !paths.is_empty() {
-                    let _ = this.update(cx, |this, cx| {
-                        if this.runtime.read(cx).account_generation() != account_generation {
-                            return;
-                        }
-                        this.upload_remote_files_paths(device_id, paths, cx);
-                    });
-                }
-            }
-        })
-        .detach();
-    }
-
     pub(crate) fn mount_and_open_remote_files(
         &mut self,
         device_id: String,
@@ -652,7 +562,7 @@ impl RemoteFilesView {
             return;
         }
         let client = self.client.clone();
-        let account_generation = self.runtime.read(cx).account_generation();
+        let revision = Arc::downgrade(&self.remote_revision);
         self.set_busy_message(
             Some(tr("正在连接并挂载手机存储…", "Connecting and mounting phone storage…").to_string()),
             cx,
@@ -668,7 +578,7 @@ impl RemoteFilesView {
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.runtime.read(cx).account_generation() != account_generation {
+                if !this.remote_callback_current(&revision, cx) {
                     return;
                 }
                 this.set_busy_message(None, cx);
@@ -702,14 +612,14 @@ impl RemoteFilesView {
         cx: &mut Context<Self>,
     ) {
         let client = self.client.clone();
-        let account_generation = self.runtime.read(cx).account_generation();
+        let revision = Arc::downgrade(&self.remote_revision);
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move { client.remote_file().writeback(remote_url, local_path).await })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.runtime.read(cx).account_generation() != account_generation {
+                if !this.remote_callback_current(&revision, cx) {
                     return;
                 }
                 match res {

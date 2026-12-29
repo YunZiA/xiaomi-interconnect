@@ -28,6 +28,8 @@ pub(crate) fn serve_mishare_socket(
     transfer: Arc<FileTransferEngine>,
     stop: StopToken,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(transfer.primary_receive_enabled(), "主身份未分配互传接收权限");
+    anyhow::ensure!(!transfer.same_account_wlan_only(), "其他电脑身份不接受直连通道");
     let interconnect_core::sdk::protocol::channel_rpc::ChannelSocketConnection {
         mut session,
         server_channel_id,
@@ -68,8 +70,7 @@ pub(crate) fn serve_mishare_stream(
 
     // 局域网接收端与电脑共享任务引擎。已选择逐通道协商时不能再启动电脑兼容监听，
     // 否则会在协商前抢发旧握手，并沿用主身份的任务编号。
-    let express = !allow_negotiated
-        && transfer.express_enabled.load(std::sync::atomic::Ordering::Acquire);
+    let express = !allow_negotiated && transfer.express_enabled();
     let temp_file_path =
         prepare_inbound_part_path(&transfer, &format!("express_{}", uuid::Uuid::new_v4()));
     let inbound_finalizer = Some(MishareInboundFinalizer {

@@ -1,8 +1,15 @@
 //! 投屏窗口生命周期、控制消息与声音路由的进程内命令。
 use super::{CommandError, CommandResult, Runtime};
+use crate::host::device_profile::Business;
+use interconnect_core::sdk::InterconnectEngine;
 use std::sync::Arc;
 
 impl Runtime {
+    fn mirror_business_engine(&self) -> CommandResult<Arc<InterconnectEngine>> {
+        self.business_engine(Business::Mirror)
+            .ok_or_else(|| CommandError::new("device_offline", "投屏身份尚未就绪"))
+    }
+
     pub(crate) fn require_mirror_relay(&self) -> CommandResult<()> {
         self.require_cross_device_flow()?;
         if self.mirror_relay_enabled() {
@@ -22,6 +29,7 @@ impl Runtime {
         peer_ip: &str,
     ) -> CommandResult<(bool, bool)> {
         self.require_mirror_relay()?;
+        let engine = self.mirror_business_engine()?;
         let check_target = if !target_device_id.trim().is_empty() {
             target_device_id
         } else {
@@ -33,7 +41,7 @@ impl Runtime {
             "该设备不支持镜像投屏",
         )?;
         let peer_ip = peer_ip.trim().to_owned();
-        if !target_device_id.is_empty() && !peer_ip.is_empty() {
+        if Arc::ptr_eq(&engine, &self.engine) && !target_device_id.is_empty() && !peer_ip.is_empty() {
             self.plugin_host
                 .mirror_cast
                 .set_peer_ip(target_device_id, peer_ip.clone());
@@ -71,6 +79,11 @@ impl Runtime {
         down: bool,
         screen_id: u32,
     ) -> usize {
+        if self.business_engine(Business::Mirror).is_none() {
+            return 0;
+        }
+        let peer = self.resolve_business_peer(Business::Mirror, target_device).map(|id| id.to_string());
+        let target_device = peer.as_deref().unwrap_or(target_device);
         let msg = crate::services::mirror::protocol::MirrorCastMessage::Command(
             crate::services::mirror::protocol::ProtoCommand {
                 screen_id,
@@ -126,6 +139,9 @@ impl Runtime {
     }
 
     pub(crate) fn request_mirror_idr(&self, target_device: &str) -> CommandResult<()> {
+        self.mirror_business_engine()?;
+        let peer = self.resolve_business_peer(Business::Mirror, target_device).map(|id| id.to_string());
+        let target_device = peer.as_deref().unwrap_or(target_device);
         if let Some(sink) = self.plugin_host.cast.miplay_sink() {
             sink.request_idr_for(target_device);
             Ok(())
@@ -145,7 +161,18 @@ impl Runtime {
         requested: Option<bool>,
         toggle: bool,
     ) -> (bool, usize) {
-        let target_device = target_device.trim();
+        let Some(engine) = self.business_engine(Business::Mirror) else {
+            return (false, 0);
+        };
+        let peer = self.resolve_business_identity(Business::Mirror, target_device.trim());
+        let alias = peer.as_ref().map(|peer| peer.short_id.to_string());
+        let target_device = alias.as_deref().unwrap_or(target_device.trim());
+        let endpoint = peer.and_then(|peer| peer.endpoint).map(|addr| addr.ip().to_string());
+        let peer_ip = if Arc::ptr_eq(&engine, &self.engine) {
+            peer_ip
+        } else {
+            endpoint.as_deref().unwrap_or_default()
+        };
         let peer_ip = peer_ip.trim();
         let current = self
             .plugin_host
@@ -201,7 +228,8 @@ impl Runtime {
             "该设备不支持应用流转与投屏",
         )?;
 
-        let snapshot = self.engine.snapshot();
+        let engine = self.mirror_business_engine()?;
+        let snapshot = engine.snapshot();
         let peer = if peer_id.trim().is_empty() {
             let wlan_peers: Vec<_> = snapshot
                 .message_center_peers
@@ -218,7 +246,7 @@ impl Runtime {
                 ));
             }
         } else {
-            self.resolve_sdk_peer(peer_id).ok_or_else(|| {
+            self.resolve_business_peer(Business::Mirror, peer_id).ok_or_else(|| {
                 CommandError::new("device_offline", "设备未建立局域网连接，无法同步最近应用")
             })?
         };
@@ -226,7 +254,7 @@ impl Runtime {
             .message_center_peers
             .iter()
             .any(|entry| entry.peer.short_id == peer && entry.medium == MediumKind::Wlan);
-        let Some(routes) = self.engine.routing_handle() else {
+        let Some(routes) = engine.routing_handle() else {
             return Err(CommandError::new(
                 "device_offline",
                 "设备未建立局域网连接，无法同步最近应用",
@@ -246,12 +274,31 @@ impl Runtime {
                 .bind_recent_apps_alias(&peer_key, peer_id);
         }
         let observed = self.plugin_host.mirror_cast.recent_apps_revision();
-        let service_name = self
-            .plugin_host
-            .mirror_cast
-            .resolve_recent_apps_service(&peer_key, peer_id);
+        let service_name = if Arc::ptr_eq(&engine, &self.engine) {
+            self.plugin_host.mirror_cast.resolve_recent_apps_service(&peer_key, peer_id)
+        } else {
+            // 主端的最近应用服务名可能来自另一份发现别名，只读本次认证线路的能力声明。
+            use crate::services::mirror::protocol::{
+                MIRROR_RECENT_APPS_FULL_SERVICE_NAME, MIRROR_RECENT_APPS_SERVICE_ID,
+            };
+            snapshot.peer_metadata.iter()
+                .find(|entry| entry.medium == MediumKind::Wlan && entry.peer.short_id == peer)
+                .into_iter()
+                .flat_map(|entry| &entry.metadata.business_services)
+                .find(|svc| svc.service_name.rsplit(':').next() == Some(MIRROR_RECENT_APPS_SERVICE_ID))
+                .and_then(|svc| {
+                    if svc.service_name.contains(':') {
+                        Some(svc.service_name.clone())
+                    } else if !svc.package_name.trim().is_empty() {
+                        Some(format!("{}:{}", svc.package_name.trim(), svc.service_name))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| MIRROR_RECENT_APPS_FULL_SERVICE_NAME.to_owned())
+        };
         let payload = MirrorCastMessage::RecentApps(ProtoRecentApps::request()).encode();
-        let stop = self.engine.stop_token();
+        let stop = engine.stop_token();
         let is_cancelled = || self.is_closed() || stop.as_ref().is_some_and(|s| s.is_stopped());
 
         let deadline = Instant::now() + Duration::from_secs(12);
@@ -378,7 +425,8 @@ impl Runtime {
             return Err(CommandError::new("invalid_package", "应用包名不能为空"));
         }
 
-        let snapshot = self.engine.snapshot();
+        let engine = self.mirror_business_engine()?;
+        let snapshot = engine.snapshot();
         let peer = if target_device.trim().is_empty() {
             let wlan_peers: Vec<_> = snapshot
                 .message_center_peers
@@ -388,7 +436,7 @@ impl Runtime {
                 .collect();
             (wlan_peers.len() == 1).then(|| wlan_peers[0])
         } else {
-            self.resolve_sdk_peer(target_device)
+            self.resolve_business_peer(Business::Mirror, target_device)
         };
         let ready_entry = peer.and_then(|id| {
             snapshot
@@ -400,8 +448,8 @@ impl Runtime {
 
         if let (Some(ready), Some(routes), Some(stop)) = (
             ready_entry,
-            self.engine.routing_handle(),
-            self.engine.stop_token(),
+            engine.routing_handle(),
+            engine.stop_token(),
         ) {
             let peer_id = ready.peer.short_id;
             let peer_key = peer_id.to_string();
@@ -533,7 +581,9 @@ impl Runtime {
         }
 
         // 无实时 WLAN MessageCenter 时，仅在已存在直连/P2P 投屏会话时回退至定向队列。
-        if self.plugin_host.mirror_cast.has_session_for(target_device) {
+        if Arc::ptr_eq(&engine, &self.engine)
+            && self.plugin_host.mirror_cast.has_session_for(target_device)
+        {
             self.plugin_host
                 .mirror_cast
                 .queue_open_recent_app_for(target_device, pkg, false);

@@ -27,9 +27,10 @@ impl InterconnectView {
             .hotspot_for_device(&device.id)
             .is_some_and(|state| state.is_active_or_opening());
 
-        let show_mirror = device.supports_mirror() || mirroring;
-        let show_send = device.supports_file_transfer();
-        let show_ring = device.supports_ringfind() || ringing;
+        let actions = super::actions::action_capabilities(snapshot, device);
+        let show_mirror = actions.screen_mirror || mirroring;
+        let show_send = actions.file_transfer;
+        let show_ring = actions.ringfind || ringing;
         let show_hotspot = hotspot;
         let action_count = usize::from(show_mirror)
             + usize::from(show_send)

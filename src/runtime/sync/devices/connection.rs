@@ -19,6 +19,30 @@ fn non_empty_str<'a>(meta: &'a Map<String, Value>, key: &str) -> Option<&'a str>
     meta.get(key).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
+/// 副身份可能先通过入站认证看到手机。只补全本次展示所需的属性，不将它的端点、
+/// 自报别名或断线后的历史记录写到主身份，避免主身份据此发起连接。
+pub(super) fn add_authenticated_names(
+    meta: &mut Map<String, Value>,
+    snapshot: &interconnect_core::sdk::EngineSnapshot,
+) {
+    for entry in &snapshot.peer_metadata {
+        if !snapshot.message_center_peers.iter().any(|active| {
+            active.medium == entry.medium && active.peer.short_id == entry.peer.short_id
+                && active.peer.cert_did == entry.peer.cert_did
+        }) {
+            continue;
+        }
+        let id = entry.peer.short_id.to_string().to_ascii_uppercase();
+        let device = &entry.metadata;
+        meta.entry(id).or_insert_with(|| serde_json::json!({
+            "device_type": device.device_type,
+            "device_name": device.device_name,
+            "model_name": device.model_name,
+            "market_name": device.market_name,
+        }));
+    }
+}
+
 fn extract_wlan_endpoint(
     meta: &Map<String, Value>,
     same_subnet: &impl Fn(&str) -> bool,

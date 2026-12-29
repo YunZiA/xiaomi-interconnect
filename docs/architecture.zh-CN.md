@@ -113,7 +113,7 @@ xiaomi-interconnect/
 │   └── platform/                       # 网络接口、Wi-Fi P2P 驱动桥接、防火墙、虚拟输入与电池状态
 ├── docs/
 │   ├── images/                         # README 展示用的脱敏界面截图（不编入二进制）
-│   ├── modules/                        # 核心模块与架构重构技术文档（01–14 + 索引）
+│   ├── modules/                        # 核心模块与架构重构技术文档（01–16 + 索引）
 │   ├── architecture.md / architecture.zh-CN.md # 项目架构文档（英文 / 简体中文）
 │   ├── build.md / build.zh-CN.md       # 源码构建、打包与回归验证（英文 / 简体中文）
 │   ├── xiaomi_protocol.md              # 逆向协议规范与底层帧格式

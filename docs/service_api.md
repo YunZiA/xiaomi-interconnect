@@ -33,6 +33,8 @@ JSON v1 控制面（`src/runtime/control_plane/mod.rs` 中的 `dispatch_daemon_r
 | `plugin.capabilities` | 2s | `{}` | 网卡、地址、属性、支持的业务服务及当前 BLE 角色状态（`ble`） |
 | `ui.full_snapshot` | ~2s | `{}` | `service.snapshot` + 剪贴板历史、互传进度、通知历史与流转状态、设备档案、响铃/投屏/热点状态与偏好设置 |
 
+单独使用[其他电脑主身份](modules/15_other_pc_identity.md)时，`service.capabilities` 仅列出该身份支持的功能。`plugin.capabilities.services` 列出当前已启用的完整线路名，互传的两个服务名分别列出。关闭剪贴板同步后，剪贴板服务从该列表移除。使用[自定义分配](modules/16_identity_routing.md)时，服务列表和能力位合并主身份与当前在线的副身份，重复的线路名仅列一次。
+
 `ui.full_snapshot.history` 会按 `source_device_id` 精确匹配设备列表及本地已知设备信息，补全缺失或 BLE 占位来源名。已有的非占位名称保持不变；找不到对应设备时保留原值，读取不会改写历史数据库。
 
 完整快照的 `transfers` 中每条记录是一个 `TransferProgress`：

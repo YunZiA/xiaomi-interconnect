@@ -196,9 +196,10 @@ impl InterconnectView {
                         tr("熄屏", "Screen off")
                     }
                 });
-                let has_actions = device.supports_mirror()
-                    || device.supports_file_transfer()
-                    || device.supports_ringfind()
+                let actions = super::actions::action_capabilities(snapshot, device);
+                let has_actions = actions.screen_mirror
+                    || actions.file_transfer
+                    || actions.ringfind
                     || snapshot.is_device_mirroring(&device.id, &device.ip_addresses)
                     || snapshot
                         .ringfind_operations

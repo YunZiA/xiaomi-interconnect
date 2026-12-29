@@ -860,6 +860,7 @@ pub(super) fn transition_route_logical_frame(
         (RouteStage::Handshaking(AuthPhase::AwaitingReciprocal(client)), Frame::SyncInfo(sync)) => {
             let service_matches = sync.service_name == route.wire_service
                 || (!sync.service_name.is_empty()
+                    && registry.wlan_wire_profile(&sync.service_name).is_some()
                     && registry
                         .admitted_spec(
                             &sync.service_name,
@@ -1527,7 +1528,7 @@ pub(in crate::session) fn is_accepted_route_request_params(
     profile: &WlanChannelProfile,
     exact_direct_root_medium: bool,
 ) -> bool {
-    if !request.field7_enabled {
+    if !request.field7_enabled || !profile.permits_wire_service(&request.service_name) {
         return false;
     }
     if profile.accept_p2p_upgrade_fallback {

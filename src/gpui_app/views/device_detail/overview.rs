@@ -218,11 +218,11 @@ impl DeviceDetail<'_> {
         let device = self.device;
         let palette = self.palette;
         let hotspot = self.hotspot.is_some_and(|hs| hs.is_active_or_opening());
-        let show_mirror = device.supports_mirror() || self.mirroring;
-        let send = device.supports_file_transfer();
-        let browse = device.supports_remote_files();
-        let show_hotspot = device.supports_hotspot() || hotspot;
-        let show_ring = device.supports_ringfind() || self.ringing;
+        let show_mirror = self.actions.screen_mirror || self.mirroring;
+        let send = self.actions.file_transfer;
+        let browse = self.actions.remote_files;
+        let show_hotspot = self.actions.hotspot || hotspot;
+        let show_ring = self.actions.ringfind || self.ringing;
         if !(show_mirror || send || browse || show_hotspot || show_ring) {
             return None;
         }

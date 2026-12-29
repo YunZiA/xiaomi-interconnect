@@ -12,6 +12,8 @@ const ACCOUNT: &str = "fixture-account";
 
 mod wlan;
 mod services;
+mod other_pc;
+mod assignments;
 
 struct Fixture {
     root: PathBuf,
@@ -132,7 +134,7 @@ fn typed_profile_controls_and_readonly_snapshot_reject_stale_preferences_without
     runtime.set_device_mode(DeviceMode::MacBook).unwrap();
     let state = runtime.device_profile_state();
     assert_eq!(state.mode, DeviceMode::MacBook);
-    assert_eq!(state.macbook_credentials, MacBookCredentials::Ready);
+    assert_eq!(state.macbook_credentials, IdentityCredentials::Ready);
     assert!(state.preferences.prevent_wifi_switch);
 
     let snapshot = call("ui.full_snapshot", json!({})).result.unwrap();
@@ -175,7 +177,7 @@ fn invalid_credentials_never_change_running_identity_or_write_a_certificate() {
     let before = runtime.sdk_host.snapshot();
     let stop = runtime.engine.stop_token().unwrap();
     let mac = identity_root(&fixture.root, DeviceMode::MacBook, ACCOUNT);
-    assert_eq!(runtime.device_profile_state().macbook_credentials, MacBookCredentials::Missing);
+    assert_eq!(runtime.device_profile_state().macbook_credentials, IdentityCredentials::Missing);
     let missing_err = runtime.set_device_mode(DeviceMode::MacBook).unwrap_err();
     let missing_cmd = missing_err
         .downcast_ref::<crate::runtime::CommandError>()
@@ -261,7 +263,7 @@ fn pending_macbook_result_binds_only_the_current_account_and_resumes_requested_s
     let runtime = fixture.open();
     runtime.start_unified_service().unwrap();
     assert!(runtime.engine.stop_token().is_none());
-    assert_eq!(runtime.device_profile_state().macbook_credentials, MacBookCredentials::Missing);
+    assert_eq!(runtime.device_profile_state().macbook_credentials, IdentityCredentials::Missing);
     let first_generation = runtime.account_session_generation();
     let attempt = Preparation::begin(&runtime, ACCOUNT, first_generation, MacBook).unwrap();
     let pending = BootstrapPaths::for_data_dir(&attempt.pending);
@@ -277,7 +279,7 @@ fn pending_macbook_result_binds_only_the_current_account_and_resumes_requested_s
     let current_generation = runtime.account_session_generation();
     let owner = runtime.clone();
     crate::host::async_rt::block_on(async move { owner.enrol_new_macbook(current_generation).await }).unwrap();
-    assert_eq!(runtime.device_profile_state().macbook_credentials, MacBookCredentials::Ready);
+    assert_eq!(runtime.device_profile_state().macbook_credentials, IdentityCredentials::Ready);
     assert_eq!(runtime.local_application_id(), profile.did());
     let revision = runtime.sdk_host.snapshot().identity_revision;
     let (bound, _) = runtime.engine.local_authenticated_identity(revision).unwrap();
@@ -610,7 +612,7 @@ fn switching_restarting_and_switching_back_preserves_stores_and_account() {
     assert_eq!(info.device_type, 14);
     assert_eq!(info.os_type, 5);
     assert_ne!(std::fs::read(&pc_paths.adv_keys).unwrap(), std::fs::read(&mac_paths.adv_keys).unwrap());
-    assert_eq!(runtime.device_profile_state().macbook_credentials, MacBookCredentials::Ready);
+    assert_eq!(runtime.device_profile_state().macbook_credentials, IdentityCredentials::Ready);
     assert!(runtime.identity_provider.enrollment_credential(&host.account.unwrap()).is_err());
     assert!(runtime.set_transfer_preferences(DeviceMode::XiaomiPc,
         TransferPreferences::defaults(DeviceMode::XiaomiPc)).is_err());

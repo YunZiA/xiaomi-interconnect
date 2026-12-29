@@ -89,6 +89,28 @@ fn stream_and_rpc_registrations_share_one_unambiguous_alias_namespace() {
 }
 
 #[test]
+fn wlan_wire_names_restrict_the_wire_without_replacing_canonical_routes() {
+    let registry = ServiceRegistry::default();
+    registry.register_stream(stream_spec(), Arc::new(FixtureStream)).unwrap();
+    let limited = |wire: &str| WlanChannelProfile {
+        allowed_wire_services: vec![wire.to_owned()],
+        ..Default::default()
+    };
+    for invalid in ["stream", "fixture.pkg:unregistered", ":stream", "a:b:stream"] {
+        assert!(registry.set_wlan_profile("stream", limited(invalid)).is_err());
+    }
+    let profile = limited("fixture.compat:stream");
+    registry.set_wlan_profile("stream", profile.clone()).unwrap();
+    assert_eq!(registry.wlan_profile("fixture.pkg:stream"), Some(profile.clone()));
+    assert_eq!(registry.wlan_wire_profile("fixture.compat:stream"), Some(profile));
+    for wire in ["stream", "fixture.pkg:stream", "fixture.other:stream", "fixture.pkg:old_stream"] {
+        assert!(registry.wlan_wire_profile(wire).is_none());
+    }
+    registry.set_wlan_profile("stream", WlanChannelProfile::default()).unwrap();
+    assert!(registry.wlan_wire_profile("fixture.other:stream").is_some());
+}
+
+#[test]
 fn lan_fallback_probe_requires_a_full_wire_name_for_the_registered_service() {
     let registry = ServiceRegistry::default();
     registry
@@ -138,6 +160,34 @@ fn stream_admission_checks_kind_trust_medium_identity_and_sender() {
     let channel = registry.attach_authenticated_stream(ctx).unwrap();
     assert!(channel.is_open());
     assert_eq!(channel.context().service_name, stream_spec().canonical_name);
+}
+
+#[test]
+fn shared_handlers_keep_separate_activation_profiles_and_channel_leases() {
+    let main = ServiceRegistry::default();
+    let extra = ServiceRegistry::default();
+    main.register_stream(stream_spec(), Arc::new(FixtureStream)).unwrap();
+    extra.register_shared_handler(&main, "stream", false).unwrap();
+    assert!(main.is_enabled("stream"));
+    assert!(!extra.is_enabled("stream"));
+    extra.set_enabled("stream", true).unwrap();
+    let initial = main.wlan_profile("stream").unwrap();
+    let mut modified = initial.clone();
+    modified.allow_p2p_upgrade = !initial.allow_p2p_upgrade;
+    extra.set_wlan_profile("stream", modified.clone()).unwrap();
+    assert_eq!(main.wlan_profile("stream"), Some(initial));
+    assert_eq!(extra.wlan_profile("stream"), Some(modified));
+
+    let (a, b) = (SessionHandle::default(), SessionHandle::default());
+    let (_a_route, a_ctx) = context(&a);
+    let (_b_route, b_ctx) = context(&b);
+    let first = main.attach_authenticated_stream(a_ctx).unwrap();
+    let second = extra.attach_authenticated_stream(b_ctx).unwrap();
+    main.set_enabled("stream", false).unwrap();
+    assert!(!first.is_open());
+    assert!(second.is_open());
+    b.invalidate();
+    assert!(!second.is_open());
 }
 
 #[test]

@@ -258,7 +258,7 @@ pub(crate) fn configure_wlan_profile(
                 );
             }
         }
-        DeviceMode::MacBook => {}
+        DeviceMode::MacBook | DeviceMode::OtherPc => {}
         // 平板沿用电脑证书；协议契约保留直连能力，实际入组由宿主策略动态判定。
         DeviceMode::XiaomiPad => {
             profile.accept_p2p_upgrade_fallback = true;

@@ -115,7 +115,13 @@ impl FileTransferEngine {
         }
     }
 
-    pub(crate) fn serve_native_mishare(&self, ctx: StreamContext, mut stream: EncryptedChannelStream<'_>) -> Result<()> {
+    /// 是否接收单次 Express 端口由本次通道所属身份决定，不能从共享引擎的主身份推断。
+    pub(in crate::services::file_transfer) fn serve_native_mishare(
+        &self,
+        ctx: StreamContext,
+        mut stream: EncryptedChannelStream<'_>,
+        allow_negotiated: bool,
+    ) -> Result<()> {
         ensure!(ctx.service_name == MISHARE_SERVICE_NAME, "主动互传数据通道服务不匹配");
         let send = {
             let mut pending = self.native_sends.lock()?;
@@ -127,7 +133,7 @@ impl FileTransferEngine {
         };
         let mut negotiated = false;
         let result = (|| {
-            if !self.express_enabled.load(std::sync::atomic::Ordering::Acquire)
+            if allow_negotiated
                 && ctx.medium == interconnect_core::sdk::MediumKind::Wlan
             {
                 // 手机作为 Express 服务端先交付本次数据端口。原生 KCP 对端直接等待文件请求。

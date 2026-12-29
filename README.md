@@ -112,7 +112,12 @@ AppImage and `.tar.gz` still depend on system graphics libraries. If launch fail
    Launch the desktop client, sign in with the **same Xiaomi Account**, and complete two-factor verification. When prompted on first launch, allow **Bluetooth** and **Local Network** permissions. Online devices should appear in the **Interconnect** view within a few seconds.
 3. **Xiaomi PC LAN-Only Receiving (Experimental)**
    - Keep the **Xiaomi PC** identity and enable **LAN-only receiving** under **Settings → Interconnect → Advanced Network**. You will be asked to confirm requesting a separate device certificate the first time. When sharing from your phone, pick the target whose name ends with `（局域网）`. The primary PC target continues using the existing direct-connection policy. [Usage & verification notes (Chinese)](docs/modules/02_mishare_file_transfer.md#小米电脑双身份局域网接收)
-4. **Recommended macOS Setup**
+4. **Other PC Primary Identity (Experimental)**
+   - Select **Other PC** under **Settings → Interconnect → Primary** to use LAN MiShare and try cross-device clipboard sync and Remote Files. The app reuses your existing LAN-only receiving certificate if available. [Usage & verification notes (Chinese)](docs/modules/15_other_pc_identity.md)
+5. **Per-Service Identity Assignments (Experimental)**
+   - Choose a secondary identity under **Settings → Interconnect → Service Assignments**. Pick any two of **Xiaomi PC**, **MacBook**, and **Other PC**, and assign individual services to either identity. The secondary identity uses LAN only. Changing assignments disconnects active sessions. Click **Restore Default** to return to the previous receiving setup. [Combinations & limitations (Chinese)](docs/modules/16_identity_routing.md)
+   - **Network & Direct** settings apply only to the primary identity; secondary identities always use LAN. [Network settings (Chinese)](docs/modules/16_identity_routing.md#网络策略)
+6. **Recommended macOS Setup**
    - **Switch to the standalone `MacBook` identity**: Open **Settings → Interconnect**, follow the prompt to request a standalone certificate for the first time, and switch to `MacBook` mode (prefers LAN and prevents automatic Wi-Fi switching by default for smoother same-network MiShare and Screen Mirroring reverse control).
    - **Enable Finder right-click sending**: Open macOS **System Settings → General → Login Items & Extensions → Finder Extensions** and enable the Xiaomi Interconnect extension to get **Send with MiShare** in Finder's right-click menu.
 

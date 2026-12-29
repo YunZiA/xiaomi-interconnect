@@ -1,8 +1,24 @@
 //! 设备互联动作、设备状态刷新与响铃/投屏/热点状态的更新。
 
 use super::*;
-use crate::application_api::{events::Domain, SessionId};
+use crate::application_api::{events::Domain, Business, DeviceCapabilities, DeviceInfo, SessionId};
+use crate::gpui_app::views::page::available_owner;
 use crate::i18n::{current_locale, tr, Locale};
+
+/// 入口同时检查对端能力与本机业务归属。副身份未就绪时保留设置，暂停向该身份发起新请求。
+pub(super) fn action_capabilities(snapshot: &AppSnapshot, device: &DeviceInfo) -> DeviceCapabilities {
+    let mut capabilities = device.device_capabilities();
+    let profile = snapshot.device_profile;
+    let available = |business| available_owner(profile, business).is_some();
+    capabilities.screen_mirror &= available(Business::Mirror);
+    capabilities.ringfind &= available(Business::Ring);
+    capabilities.hotspot &= available(Business::Hotspot);
+    capabilities.notification_relay &= available(Business::Notification);
+    capabilities.file_transfer &= available(Business::Send);
+    capabilities.remote_files &= available(Business::RemoteFile);
+    capabilities.clipboard_sync &= available(Business::Clipboard);
+    capabilities
+}
 
 impl InterconnectView {
     pub(crate) fn toggle_device_ring(

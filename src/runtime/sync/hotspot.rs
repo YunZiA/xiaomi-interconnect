@@ -3,6 +3,7 @@
 
 use super::ble_credentials::BleBusinessCredentials;
 use super::ServiceGeneration;
+use crate::host::device_profile::Business;
 use crate::application_events::Domain;
 use crate::host::logging::{FallbackRoute, Reason, Stage, Timer, Trace};
 use crate::continuity::identity::bootstrap::BootstrapPaths;
@@ -19,6 +20,8 @@ use std::sync::Arc;
 
 #[cfg(target_os = "macos")]
 mod restore;
+#[cfg(test)]
+mod tests;
 #[cfg(target_os = "macos")]
 pub(in crate::runtime) use restore::HotspotReturn;
 
@@ -78,7 +81,6 @@ impl Runtime {
 
     fn try_queue_hotspot_wlan(
         self: &Arc<Self>,
-        target_device_id: &str,
         payload: Vec<u8>,
         trust: u32,
         token: &HotspotToken,
@@ -89,22 +91,29 @@ impl Runtime {
         let Ok(mut slot) = self.transport.xiaomi_inbound.lock() else {
             return false;
         };
-        if !self.plugin_host.hotspot.is_operation_current(token)
-            || !self.inbound_service_is_running(&mut slot)
-        {
+        self.inbound_service_is_running(&mut slot)
+            && self.queue_hotspot_wlan(payload, trust, token)
+    }
+
+    /// 首次请求由账号事务保护，业务线程重试由原代次的停止令牌保护。
+    /// 已认证的短标识绑定到本次操作，重试时不重新解析可能已被其他设备占用的发现别名。
+    fn queue_hotspot_wlan(&self, payload: Vec<u8>, trust: u32, token: &HotspotToken) -> bool {
+        if !self.plugin_host.hotspot.is_operation_current(token) {
             return false;
         }
-        let Some(peer) = self.resolve_sdk_peer(target_device_id) else {
+        let Some(routes) = self.business_engine(Business::Hotspot).and_then(|engine| engine.routing_handle()) else {
             return false;
         };
-        let Some(routes) = self.engine.routing_handle() else {
+        let Some(peer) = routes.resolve_peer(&token.peer).map(|p| p.short_id) else {
             return false;
         };
-        let peer_key = peer.to_string();
+        if !peer.to_string().eq_ignore_ascii_case(&token.peer) {
+            return false;
+        }
         let service_name = self
             .plugin_host
             .hotspot
-            .resolve_peer_service(&peer_key, target_device_id);
+            .resolve_peer_service(&token.peer, &token.target);
         match routes.send_or_open_with_receipt(peer, &service_name, payload, Some(trust)) {
             Ok((sender, receipt)) => {
                 self.plugin_host
@@ -113,7 +122,7 @@ impl Runtime {
             }
             Err(_) => {
                 tracing::warn!(
-                    target = %target_device_id,
+                    target = %token.target,
                     %service_name,
                     trust,
                     "SDK 热点 WLAN 通道未接受出站指令"
@@ -136,18 +145,21 @@ impl Runtime {
         }
         self.cancel_hotspot_wifi_task(&dev_id_upper);
 
-        let peer = self.resolve_sdk_peer(&dev_id_upper);
+        let engine = self.business_engine(Business::Hotspot)
+            .ok_or_else(|| CommandError::new("device_offline", "热点共享身份未就绪"))?;
+        let peer = self.resolve_business_peer(Business::Hotspot, &dev_id_upper);
         let peer_key = peer
             .map(|id| id.to_string())
             .unwrap_or_else(|| dev_id_upper.clone());
         let kcp_route_available = peer.is_some_and(|id| {
-            self.engine
+            engine
                 .snapshot()
                 .message_center_peers
                 .iter()
                 .any(|entry| entry.peer.short_id == id && entry.medium == MediumKind::Wlan)
         });
-        let ble_route_available = self.admitted_ble_route_endpoint(&dev_id_upper).is_some()
+        let ble_route_available = self.owns_business(Business::Hotspot)
+            && self.admitted_ble_route_endpoint(&dev_id_upper).is_some()
             && self.ble_central().is_some()
             && self.engine.stop_token().is_some();
 
@@ -165,7 +177,7 @@ impl Runtime {
         }
 
         if kcp_route_available
-            && self.try_queue_hotspot_wlan(&dev_id_upper, payload.clone(), 0x30, &token)
+            && self.try_queue_hotspot_wlan(payload.clone(), 0x30, &token)
         {
             tracing::info!(%dev_id_upper, "已通过实时 WLAN KCP 路由入队开启手机个人热点请求");
             return Ok(1);
@@ -197,7 +209,9 @@ impl Runtime {
         }
         self.cancel_hotspot_wifi_task(&dev_id_upper);
 
-        let peer = self.resolve_sdk_peer(&dev_id_upper);
+        let engine = self.business_engine(Business::Hotspot)
+            .ok_or_else(|| CommandError::new("device_offline", "热点共享身份未就绪"))?;
+        let peer = self.resolve_business_peer(Business::Hotspot, &dev_id_upper);
         let peer_key = peer
             .map(|id| id.to_string())
             .unwrap_or_else(|| dev_id_upper.clone());
@@ -225,20 +239,21 @@ impl Runtime {
         }
 
         let kcp_route_available = peer.is_some_and(|id| {
-            self.engine
+            engine
                 .snapshot()
                 .message_center_peers
                 .iter()
                 .any(|entry| entry.peer.short_id == id && entry.medium == MediumKind::Wlan)
         });
         if kcp_route_available
-            && self.try_queue_hotspot_wlan(&dev_id_upper, payload.clone(), 0x30, &token)
+            && self.try_queue_hotspot_wlan(payload.clone(), 0x30, &token)
         {
             tracing::info!(%dev_id_upper, "已通过实时 WLAN KCP 路由发送关闭手机个人热点请求");
             return Ok(1);
         }
 
-        let ble_route_available = self.admitted_ble_route_endpoint(&dev_id_upper).is_some()
+        let ble_route_available = self.owns_business(Business::Hotspot)
+            && self.admitted_ble_route_endpoint(&dev_id_upper).is_some()
             && self.ble_central().is_some()
             && self.engine.stop_token().is_some();
         if ble_route_available {
@@ -258,16 +273,23 @@ impl Runtime {
     /// MacBook 只请求手机开启热点，保留返回的连接参数供用户点击“连接 Wi-Fi”。
     pub(in crate::runtime) fn automatic_hotspot_actions(&self) -> (Vec<HotspotAction>, bool) {
         let (mut actions, changed) = self.plugin_host.hotspot.reconcile();
-        if !actions.is_empty() && self.device_mode() == crate::host::device_profile::DeviceMode::MacBook {
+        if !actions.is_empty() && (!self.owns_business(Business::Hotspot)
+            || self.device_mode() == crate::host::device_profile::DeviceMode::MacBook) {
             actions.retain(|action| !matches!(action, HotspotAction::AutoConnectWifi { .. }));
         }
         (actions, changed)
     }
 
     /// 定期对账热点交付凭据、信任等级降级、BLE 回退以及收到 `OpenSuccess` 后的连网动作。
-    pub(in crate::runtime) fn reconcile_hotspot(self: &Arc<Self>) {
+    pub(in crate::runtime) fn reconcile_hotspot(self: &Arc<Self>, generation: &ServiceGeneration) {
+        if generation.stop.is_stopped() {
+            return;
+        }
         let (actions, changed) = self.automatic_hotspot_actions();
         for action in actions {
+            if generation.stop.is_stopped() {
+                return;
+            }
             match action {
                 HotspotAction::RetryWlan {
                     token,
@@ -277,7 +299,12 @@ impl Runtime {
                     trust,
                 } => {
                     token.trace.run(|| tracing::info!(%target, trust, "WLAN 热点路由信任等级降级重试"));
-                    if !self.try_queue_hotspot_wlan(&target, payload.clone(), trust, &token) {
+                    // 切换身份时调用方持有账号锁和入站服务锁等待本线程退出。
+                    // 重试仅向当前代次的 SDK 邮箱提交，绝不能反向等待这两把锁。
+                    let Ok(queued) = generation.stop.with_running(|| {
+                        Ok(self.queue_hotspot_wlan(payload.clone(), trust, &token))
+                    }) else { return };
+                    if !queued && !generation.stop.is_stopped() {
                         token.trace.run(|| Timer::fallback(FallbackRoute::WlanToBle, Reason::Unavailable));
                         if let Err(err) = self.spawn_hotspot_ble(&target, true, payload, token.clone()) {
                             let (status, detail) =
@@ -352,6 +379,9 @@ impl Runtime {
         payload: Vec<u8>,
         token: HotspotToken,
     ) -> Result<(), String> {
+        if !self.owns_business(Business::Hotspot) {
+            return Err("副身份仅通过局域网控制手机热点".into());
+        }
         let dev_id_upper = crate::continuity::netbus::peer::canonical_peer_key(target_device_id);
         if !self.plugin_host.hotspot.is_operation_current(&token) {
             return Ok(());
@@ -498,7 +528,7 @@ impl Runtime {
                             Ok(())
                         });
                         // 若本次收到 OpenSuccess，立即触发一次对账以便无需等待 100ms 轮询就开始自动连网。
-                        runtime.reconcile_hotspot();
+                        runtime.reconcile_hotspot(&worker_generation);
                     }
                     Err(err) => {
                         tracing::warn!(%endpoint, %dev_id_upper, ?err, "BLE GATT 手机热点任务失败");

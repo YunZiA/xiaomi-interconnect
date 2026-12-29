@@ -3,12 +3,13 @@
 use std::collections::HashSet;
 
 use super::InterconnectView;
-use crate::application_api::events::Domain;
+use crate::application_api::{events::Domain, Business};
+use crate::gpui_app::views::page::available_owner;
 use crate::i18n::{current_locale, tr, Locale};
 use gpui::Context;
 
-/// 账号切换后，即使设备 ID 相同，也不能沿用上一账号的请求状态。
-type Target = (u64, String);
+/// 账号代次、对端设备 ID、本机投屏身份。业务重新分配时不能复用原身份的在途请求。
+type Target = (u64, String, u32);
 
 #[derive(Default)]
 pub(super) struct RecentAppsSync {
@@ -39,6 +40,10 @@ impl InterconnectView {
             return;
         };
         let snapshot = self.snapshot(cx);
+        let Some(owner) = available_owner(snapshot.device_profile, Business::Mirror) else {
+            self.recent_apps_sync.leave();
+            return;
+        };
         let ready = snapshot.logged_in
             && snapshot.cross_device_flow_enabled
             && snapshot.mirror_relay_enabled
@@ -53,7 +58,7 @@ impl InterconnectView {
             self.recent_apps_sync.leave();
             return;
         }
-        let target = (self.runtime.read(cx).account_generation(), id.clone());
+        let target = (self.runtime.read(cx).account_generation(), id.clone(), owner.device_type());
         if self.recent_apps_sync.target.as_ref() != Some(&target) {
             self.recent_apps_sync.target = Some(target);
             self.refresh_recent_apps(None, cx);

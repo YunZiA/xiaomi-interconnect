@@ -1,8 +1,9 @@
 //! 互传页的文件选择与任务操作。任务回调绑定传输 ID，筛选或重排后仍指向原文件。
 
 use super::MiShareView;
-use crate::application_api::{events::Domain, MiShareSendMode, SystemApi};
+use crate::application_api::{events::Domain, Business, MiShareSendMode, SystemApi};
 use crate::gpui_app::store::Confirmable;
+use crate::gpui_app::views::page::available_owner;
 use crate::i18n::{current_locale, tr, Locale};
 use gpui::{Context, PathPromptOptions};
 use std::collections::HashSet;
@@ -132,6 +133,15 @@ impl MiShareView {
         cx: &mut Context<Self>,
     ) {
         if paths.is_empty() {
+            return;
+        }
+        let profile = self.snapshot(cx).device_profile;
+        if available_owner(profile, Business::Send).is_none() {
+            self.show_toast(tr("发送身份未就绪", "The sending identity is not ready."), cx);
+            return;
+        }
+        if matches!(mode, MiShareSendMode::P2pOnly { .. }) && !super::send_mode::offers_direct(profile) {
+            self.show_toast(tr("当前发送身份仅使用局域网", "The sending identity uses LAN only."), cx);
             return;
         }
         if self.busy_message(cx).is_some() {

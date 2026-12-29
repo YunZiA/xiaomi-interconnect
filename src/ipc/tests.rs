@@ -81,6 +81,24 @@ impl Drop for IpcTestHarness {
 mod diagnostics;
 
 #[tokio::test]
+async fn remote_upload_ipc_refuses_missing_and_stale_identity_before_opening_files() {
+    use crate::ipc::protocol::remote_file_rpc;
+    let harness = IpcTestHarness::start().await;
+    let revision = harness.client.settings().snapshot().device_profile.identity_revision;
+    assert_ne!(revision, 0);
+    for identity_revision in [None, Some(revision + 1)] {
+        let reply = harness.ipc.call_async(remote_file_rpc::Upload {
+            id: "example-phone".into(),
+            path: harness.dir.join("unopened.txt"),
+            dir: "/sdcard".into(),
+            identity_revision,
+        }).await;
+        assert_eq!(reply, Err(AppError::Cancelled));
+    }
+    assert_eq!(harness.client.settings().snapshot().device_profile.identity_revision, revision);
+}
+
+#[tokio::test]
 async fn direct_send_ipc_rejects_stale_or_implicit_consent_before_opening_files() {
     use crate::application_api::{DeviceMode, MiShareSendMode, WifiDirectMode};
     let harness = IpcTestHarness::start().await;
@@ -116,16 +134,20 @@ async fn direct_send_ipc_rejects_stale_or_implicit_consent_before_opening_files(
 #[tokio::test]
 async fn device_profile_ipc_keeps_network_consent_scoped_and_never_enrols_on_switch() {
     use crate::application_api::{
-        DeviceMode, LanReceiverState, MacBookCredentials, TransferPreferences, WifiDirectMode,
+        DeviceMode, LanReceiverState, IdentityCredentials, TransferPreferences, WifiDirectMode,
     };
     let harness = IpcTestHarness::start().await;
     let settings = harness.client.settings();
     let initial = settings.snapshot().device_profile;
     assert_eq!(initial.mode, DeviceMode::XiaomiPc);
     assert_eq!(initial.wifi_direct_mode, WifiDirectMode::ConcurrentOnly);
-    assert_eq!(initial.macbook_credentials, MacBookCredentials::SignedOut);
+    assert_eq!(initial.macbook_credentials, IdentityCredentials::SignedOut);
     assert_eq!(initial.lan_receiver, LanReceiverState::SignedOut);
     let generation = harness.client.account().generation();
+    let mut pair = crate::application_api::IdentityPlan::pair(initial.mode, DeviceMode::OtherPc);
+    pair.assign(crate::application_api::Business::Receive, DeviceMode::OtherPc);
+    assert!(settings.set_identity_plan(generation, initial.mode, Some(pair)).await.is_err());
+    assert!(!settings.snapshot().device_profile.custom_identities);
     assert_eq!(
         settings.set_lan_receiver(generation, true).await,
         Err(AppError::Internal("lan_receiver_update_failed".into()))

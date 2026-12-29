@@ -12,7 +12,7 @@ use gpui::{
     ParentElement, Render, StatefulInteractiveElement, Styled, Window,
 };
 
-use crate::application_api::{events::Domain, HistoryQuery};
+use crate::application_api::{events::Domain, Business, HistoryQuery};
 use crate::gpui_app::components::{
     ui_button, ui_clear_history_button_with_scope, ButtonSize, ButtonVariant, MeasuredList,
     FONT_CAPTION, RADIUS_CARD_SM,
@@ -20,7 +20,7 @@ use crate::gpui_app::components::{
 use crate::gpui_app::store::{ConfirmGuard, Confirmable, ViewServices};
 use crate::gpui_app::text_input::{TextInput, TextInputEvent};
 use crate::gpui_app::theme::ThemePalette;
-use crate::gpui_app::views::page::{impl_page_services, PageEvent, WorkspacePage};
+use crate::gpui_app::views::page::{available_owner, impl_page_services, PageEvent, WorkspacePage};
 use crate::gpui_app::views::page_layout::PageLayout;
 use crate::gpui_app::workspace::{ControlTab, SidebarNavItem};
 use crate::i18n::{current_locale, tr, Locale};
@@ -233,6 +233,14 @@ impl NotificationsView {
                 tr(
                     "在「设置 → 设备互联」中开启后即可同步手机通知",
                     "Enable in Settings → Interconnect to sync phone notifications",
+                ),
+            ))
+        } else if available_owner(snap.device_profile, Business::Notification).is_none() {
+            Some((
+                tr("通知流转暂不可用", "Notification Relay Unavailable"),
+                tr(
+                    "在「设置 → 设备互联」中选择支持通知流转的身份，并检查其证书",
+                    "Choose a compatible identity in Settings → Interconnect and check its certificate.",
                 ),
             ))
         } else if !snap.notification_relay_enabled {

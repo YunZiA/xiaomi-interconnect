@@ -10,7 +10,7 @@ use crate::host::lock_policy::CacheMutex;
 use crate::runtime::Runtime;
 use crate::host::logging::{Operation, Reason, Stage, Timer, Trace};
 use crate::services::clipboard::topic_payload::INLINE_TEXT_LIMIT_BYTES;
-use interconnect_core::driver_api::BleEndpoint;
+use interconnect_core::driver_api::{BleEndpoint, StopToken};
 use interconnect_core::sdk::{
     ConnectionState, DeliveryState, MediumKind, ShortDeviceId, TopicEnvelope,
 };
@@ -132,8 +132,7 @@ impl Runtime {
     pub(super) fn dispatch_ble_only_clipboard_text(self: &Arc<Self>, text: &str) -> bool {
         if text.is_empty()
             || text.len() > INLINE_TEXT_LIMIT_BYTES
-            || !self.cross_device_flow_enabled()
-            || !self.clipboard_sync_enabled()
+            || !self.ble_clipboard_enabled()
         {
             return false;
         }
@@ -144,6 +143,9 @@ impl Runtime {
         {
             return false;
         }
+        let Some(stop) = self.engine.stop_token() else {
+            return false;
+        };
         let snapshot = self.engine.snapshot();
         if !snapshot.local_identity_ready {
             return false;
@@ -198,6 +200,8 @@ impl Runtime {
         let text_len = text.len();
         let trace = Trace::background(Operation::Clipboard);
         for (id_upper, endpoint, expected) in candidates {
+            // 切换身份时，旧连接不能合并或清理新代次对同一部手机的推送。
+            let key = format!("{}:{id_upper}", snapshot.generation);
             let job = PendingBlePush {
                 trace,
                 topic: topic.clone(),
@@ -206,12 +210,14 @@ impl Runtime {
             if let Some((inflight_guard, initial_job)) = self
                 .transport
                 .ble_outbound_clipboard
-                .enqueue_or_start(&id_upper, job)
+                .enqueue_or_start(&key, job)
             {
                 let runtime = Arc::clone(self);
+                let stop = stop.clone();
                 crate::host::async_rt::spawn(trace.scope(async move {
                     push_clipboard_over_ephemeral_ble(
                         runtime,
+                        stop,
                         endpoint,
                         expected,
                         inflight_guard,
@@ -227,11 +233,15 @@ impl Runtime {
 
 async fn push_clipboard_over_ephemeral_ble(
     runtime: Arc<Runtime>,
+    stop: StopToken,
     endpoint: BleEndpoint,
     expected: Option<ShortDeviceId>,
     mut inflight_guard: InflightGuard,
     initial_job: PendingBlePush,
 ) {
+    if stop.is_stopped() || !runtime.ble_clipboard_enabled() {
+        return;
+    }
     let connect_timer = Timer::start(Stage::Connect);
     let task = match runtime.engine.connect_ble_endpoint(endpoint, expected) {
         Ok(task) => task,
@@ -298,7 +308,7 @@ async fn push_clipboard_over_ephemeral_ble(
     let mut current_job = Some(initial_job);
     let mut any_submitted = false;
     while let Some(job) = current_job {
-        if task.snapshot().state.is_terminal() {
+        if stop.is_stopped() || task.snapshot().state.is_terminal() || !runtime.ble_clipboard_enabled() {
             break;
         }
         let timer = job.trace.run(|| Timer::start(Stage::Ble));

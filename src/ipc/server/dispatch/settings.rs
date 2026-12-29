@@ -13,6 +13,10 @@ pub(super) async fn handle(client: AppClient, req: SettingsRpc) -> AppResult<Rpc
                 .await?;
             Ok(RpcResponse::Unit)
         }
+        SettingsRpc::EnrolOtherPc { account_generation } => {
+            client.settings().enrol_other_pc(account_generation).await?;
+            Ok(RpcResponse::Unit)
+        }
         SettingsRpc::EnrolLanReceiver { account_generation } => {
             client.settings().enrol_lan_receiver(account_generation).await?;
             Ok(RpcResponse::Unit)
@@ -27,6 +31,10 @@ pub(super) async fn handle(client: AppClient, req: SettingsRpc) -> AppResult<Rpc
         SettingsRpc::CheckJoinCode { scope } => Ok(RpcResponse::Bool(
             client.settings().is_join_code_current(scope).await?,
         )),
+        SettingsRpc::SetIdentityPlan { account_generation, primary, plan } => {
+            client.settings().set_identity_plan(account_generation, primary, plan).await?;
+            Ok(RpcResponse::Unit)
+        }
         SettingsRpc::SetDeviceMode { mode } => {
             client.settings().set_device_mode(mode).await?;
             Ok(RpcResponse::Unit)

@@ -477,7 +477,7 @@ fn accept_authenticated_inner(
     let mut root_wire = None;
     let service_allowed = |name: &str| name == MESSAGE_CENTER_SYNC_SERVICE || registry.is_some_and(|registry| {
         registry.admitted_spec(name, AuthenticatedTrust::SameAccount, MediumKind::Wlan).is_ok()
-            && registry.wlan_profile(name).is_some()
+            && registry.wlan_wire_profile(name).is_some()
     });
     loop {
         stop.check()?;

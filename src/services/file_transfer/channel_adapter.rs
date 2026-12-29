@@ -9,10 +9,14 @@ use interconnect_core::sdk::{
 };
 use std::sync::Arc;
 
+mod secondary;
+pub(crate) use secondary::register_secondary;
+
 struct MiShareStreamHandler(Arc<FileTransferEngine>);
 
 pub(super) const MISHARE_SERVICE_NAME: &str = "com.miui.mishare.connectivity:miShareBasic";
 const PCMANAGER_TRANSFER: &str = "pcmanager:miLyraShareTransfer";
+const MOBILE_TRANSFER: &str = "com.miui.mishare.connectivity:miLyraShareTransfer";
 const MISHARE_ALIASES: &[&str] = &[
     "miShareBasic",
     "miShare",
@@ -52,7 +56,6 @@ pub(crate) fn register_lan_receiver(
     registry: &ServiceRegistry,
     transfer: Arc<FileTransferEngine>,
 ) -> anyhow::Result<()> {
-    const MOBILE_TRANSFER: &str = "com.miui.mishare.connectivity:miLyraShareTransfer";
     registry.register_stream(ServiceSpec {
         canonical_name: MOBILE_TRANSFER.into(),
         aliases: vec![PCMANAGER_TRANSFER.into()],
@@ -64,7 +67,20 @@ pub(crate) fn register_lan_receiver(
         },
         mdns_extensions: Vec::new(),
     }, Arc::new(LanReceiverHandler(transfer)))?;
-    registry.set_wlan_profile(MOBILE_TRANSFER, WlanChannelProfile {
+    registry.set_wlan_profile(MOBILE_TRANSFER, other_pc_wlan_profile())
+}
+
+/// 两种类型 21 入口使用相同的线路准入条件。主身份仍通过既有 miShareBasic 租约传输。
+fn other_pc_wlan_profile() -> WlanChannelProfile {
+    WlanChannelProfile {
+        allowed_wire_services: vec![MOBILE_TRANSFER.into(), PCMANAGER_TRANSFER.into()],
+        ..same_account_wlan_profile()
+    }
+}
+
+/// 只共享同账号 WLAN 传输参数。各入口分别声明服务名，副身份不能继承主身份的直连要求。
+fn same_account_wlan_profile() -> WlanChannelProfile {
+    WlanChannelProfile {
         platform_type: 2,
         allowed_wire_trust_levels: vec![0x30],
         default_wire_trust: 0x30,
@@ -72,7 +88,7 @@ pub(crate) fn register_lan_receiver(
         compatible_socket_response: true,
         further_confirm: false,
         ..Default::default()
-    })
+    }
 }
 
 impl InlineBusinessHandler for MiShareStreamHandler {
@@ -82,6 +98,9 @@ impl InlineBusinessHandler for MiShareStreamHandler {
         payload: &[u8],
         alive: &mut dyn FnMut() -> bool,
     ) -> Option<Vec<u8>> {
+        if !self.0.primary_receive_enabled() || self.0.same_account_wlan_only() {
+            return None;
+        }
         super::channel_inbound::handle_mishare_business_payload(
             &self.0,
             payload,
@@ -122,14 +141,25 @@ impl StreamChannelHandler for MiShareStreamHandler {
         stream: EncryptedChannelStream<'_>,
     ) -> anyhow::Result<()> {
         let _heavy = crate::host::memory::begin_heavy_work("mishare_file_stream");
+        if self.0.same_account_wlan_only() {
+            anyhow::ensure!(
+                ctx.service_name == MISHARE_SERVICE_NAME
+                    && ctx.medium == interconnect_core::sdk::MediumKind::Wlan
+                    && ctx.trust == interconnect_core::sdk::AuthenticatedTrust::SameAccount
+                    && ctx.authenticated_account.as_deref().is_some_and(|uid| !uid.is_empty()),
+                "其他电脑互传只允许同账号 WLAN 通道"
+            );
+        }
         let stream = if stream.rate_coordinator().is_none() {
             stream.with_rate_coordinator(self.0.rate_coordinator())
         } else {
             stream
         };
         if ctx.direction == interconnect_core::sdk::ChannelDirection::Outbound {
-            return self.0.serve_native_mishare(ctx, stream);
+            anyhow::ensure!(self.0.primary_send_enabled(), "主身份未分配互传发送权限");
+            return self.0.serve_native_mishare(ctx, stream, !self.0.express_enabled());
         }
+        anyhow::ensure!(self.0.primary_receive_enabled(), "主身份未分配互传接收权限");
         // 自动接收只使用上游已验证证书提供的账号主体；D2D/旧通道不足以推断同账号。
         let account = if ctx.trust == interconnect_core::sdk::AuthenticatedTrust::SameAccount {
             ctx.authenticated_account.as_deref()
@@ -138,7 +168,7 @@ impl StreamChannelHandler for MiShareStreamHandler {
         };
         let negotiated = ctx.medium == interconnect_core::sdk::MediumKind::Wlan
             && ctx.service_name == MISHARE_SERVICE_NAME && account.is_some()
-            && !self.0.express_enabled.load(std::sync::atomic::Ordering::Acquire);
+            && !self.0.express_enabled();
         super::channel_socket::serve_mishare_stream(stream, ctx.channel_id, self.0.clone(), account, negotiated)
     }
 }
@@ -185,29 +215,47 @@ pub(crate) fn pcmanager_probe_from_env(value: Option<&str>) -> Option<LanFallbac
 
 /// 注册表按裸服务名归并别名，处理器和租约一直归属 miShareBasic。线路目标由当前身份独立选择。
 ///
-/// `WlanChannelProfile.allow_p2p_upgrade` 仅表达业务协议契约能力（固定为 `true`），
+/// `WlanChannelProfile.allow_p2p_upgrade` 仅表达业务协议契约能力，
 /// 运行时是否准许并发或切网由 `P2pPolicy` 与 `HostAdapter` 单源动态裁决。
 pub(crate) fn configure(
     registry: &ServiceRegistry,
     mode: DeviceMode,
     pcmanager_lan_probe: Option<LanFallbackProbeStatus>,
 ) -> anyhow::Result<()> {
+    configure_primary(registry, mode, pcmanager_lan_probe, true)
+}
+
+/// 主身份仅负责发送时仍需保持服务可用，但手机的入站请求不得在交付流之前触发建组。
+pub(crate) fn configure_primary(
+    registry: &ServiceRegistry,
+    mode: DeviceMode,
+    pcmanager_lan_probe: Option<LanFallbackProbeStatus>,
+    receive: bool,
+) -> anyhow::Result<()> {
     let mut share = mishare_wlan_profile();
     let cross_file = mishare_wlan_profile();
-    if mode == DeviceMode::MacBook {
+    if mode == DeviceMode::OtherPc {
+        share = other_pc_wlan_profile();
+        share.outbound_open_timeout = std::time::Duration::from_millis(share.wire_timeout_ms.into());
+    } else if mode == DeviceMode::MacBook {
         let wire = mode.mishare();
         share.app_id = Some(wire.app_id.into());
         share.platform_type = wire.platform_type;
         share.outbound_open_timeout = std::time::Duration::from_millis(share.wire_timeout_ms.into());
         share.accept_p2p_upgrade_fallback = false;
         share.lan_fallback_wire_service = None;
-    } else if mode == DeviceMode::XiaomiPc {
+    } else if mode == DeviceMode::XiaomiPc && receive {
         // 电脑模式默认试探 26009；环境变量可切换到其他已核对状态。
         if let Some(status) = pcmanager_lan_probe {
             share.lan_fallback_probe_wire_service = Some(PCMANAGER_TRANSFER.into());
             share.lan_fallback_probe_status = status;
             tracing::info!(status = status as u32, "已开启小米电脑互传同网回退试探");
         }
+    }
+    if !receive {
+        share.allow_p2p_upgrade = false;
+        share.accept_p2p_upgrade_fallback = false;
+        share.lan_fallback_wire_service = None;
     }
     registry.set_wlan_profile(MISHARE_SERVICE_NAME, share)?;
     registry.set_wlan_profile(CROSS_FILE_SERVICE_NAME, cross_file)
@@ -359,6 +407,45 @@ mod inline_tests {
                 || true
             )
             .is_none());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn other_pc_disables_legacy_inline_admission_until_switching_back() {
+        let services = Arc::new(ServiceRegistry::default());
+        let root = std::env::temp_dir().join(format!("other-pc-inline-{}", uuid::Uuid::new_v4()));
+        let transfer = Arc::new(FileTransferEngine::new(&root, &root));
+        register(&services, transfer.clone()).unwrap();
+        let mut inline = InlineBusinessRegistry::new(services);
+        register_inline(&mut inline, transfer.clone()).unwrap();
+        let manual = Arc::new(AtomicUsize::new(0));
+        let seen = manual.clone();
+        transfer.install_confirmation_handler(Arc::new(move |request| {
+            seen.fetch_add(1, Ordering::Relaxed);
+            request.reply.unwrap().decide(false);
+        }));
+        let payload = fixture_request();
+        let legacy = || inline.dispatch(
+            InlineRouteContext {
+                service_name: PCMANAGER_TRANSFER,
+                peer: None,
+                authenticated_account: None,
+                channel_id: 7,
+                medium: interconnect_core::sdk::MediumKind::Wlan,
+            },
+            &payload,
+            || true,
+        );
+        transfer.set_device_mode(DeviceMode::OtherPc);
+        assert!(legacy().is_none());
+        assert_eq!(manual.load(Ordering::Relaxed), 0);
+        transfer.set_device_mode(DeviceMode::XiaomiPc);
+        transfer.set_primary_routing(true, false);
+        assert!(legacy().is_none());
+        assert_eq!(manual.load(Ordering::Relaxed), 0);
+        transfer.set_primary_routing(false, true);
+        assert!(legacy().is_some());
+        assert_eq!(manual.load(Ordering::Relaxed), 1);
         let _ = std::fs::remove_dir_all(root);
     }
 

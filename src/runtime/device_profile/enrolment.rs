@@ -10,10 +10,11 @@ use crate::continuity::identity::{
 use anyhow::{ensure, Context, Result};
 use std::{fs, path::PathBuf, sync::Arc};
 
-/// 两项独立申请有不同的证书主体和发布目录，均不允许复用主身份的设备标识。
+/// 类型 21 的两种用途共用档案和申请锁，只有接收端入口有权改变双身份开关。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum IndependentIdentity {
     MacBook,
+    OtherPc,
     LanReceiver,
 }
 
@@ -21,7 +22,7 @@ impl IndependentIdentity {
     fn certificate_type(self) -> u32 {
         match self {
             Self::MacBook => DeviceMode::MacBook.certificate_type(),
-            Self::LanReceiver => super::lan_receiver::DEVICE_TYPE,
+            Self::OtherPc | Self::LanReceiver => DeviceMode::OtherPc.certificate_type(),
         }
     }
 }
@@ -44,7 +45,9 @@ impl Preparation {
             && snapshot.account.is_some_and(|a| a.user_id == uid), "申请所属账号已变化");
         let root = match kind {
             IndependentIdentity::MacBook => identity_root(&runtime.config.data_dir, DeviceMode::MacBook, uid),
+            IndependentIdentity::OtherPc => identity_root(&runtime.config.data_dir, DeviceMode::OtherPc, uid),
             IndependentIdentity::LanReceiver => {
+                ensure!(runtime.sdk_host.assignment().is_none(), "请先恢复默认身份方案");
                 ensure!(runtime.device_mode() == DeviceMode::XiaomiPc && runtime.sdk_host.identity_enrolled(),
                     "请先启用已认证的小米电脑身份");
                 super::lan_receiver::root(&runtime.config.data_dir, uid)
@@ -123,6 +126,11 @@ impl Runtime {
         self.enrol_independent(account_generation, IndependentIdentity::MacBook).await
     }
 
+    /// 仅申请类型 21 证书，不切换主身份，也不启用小米电脑的副接收端。
+    pub(crate) async fn enrol_other_pc(self: &Arc<Self>, account_generation: u64) -> Result<()> {
+        self.enrol_independent(account_generation, IndependentIdentity::OtherPc).await
+    }
+
     /// “申请并开启”单独授权一份新接收证书。重试可以发布上次已经签发的准备档案。
     pub(crate) async fn enrol_lan_receiver(self: &Arc<Self>, account_generation: u64) -> Result<()> {
         self.enrol_independent(account_generation, IndependentIdentity::LanReceiver).await
@@ -156,7 +164,7 @@ impl Runtime {
             if kind == IndependentIdentity::LanReceiver {
                 return runtime.set_lan_receiver_locked(account_generation, true);
             }
-            if runtime.device_mode() == DeviceMode::MacBook {
+            if runtime.device_mode().certificate_type() == kind.certificate_type() {
                 runtime.schedule_identity_bootstrap()?;
                 ensure!(runtime.sdk_host.identity_enrolled(), "证书已保存，无法激活当前身份");
                 runtime.activate_notification_session(&token.user_id);

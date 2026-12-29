@@ -108,7 +108,7 @@ pub(super) fn spawn_advertised_clipboard_pull(
     poll_retry_tx: tokio::sync::mpsc::UnboundedSender<PollWake>,
     load_d2d_keys: fn(&std::path::Path) -> HashMap<String, ([u8; 32], u32)>,
 ) {
-    if !runtime.clipboard_sync_enabled()
+    if !runtime.ble_clipboard_enabled()
         || adapter.is_interactive_pending()
         || runtime.plugin_host.ringfind.impl_handle().is_ringing()
         || runtime.plugin_host.ringfind.impl_handle().has_remote_activity()
@@ -253,7 +253,7 @@ pub(super) fn spawn_advertised_clipboard_pull(
                 .remove(&pull.device_id.to_ascii_uppercase());
         }
         let mut states = states.lock();
-        let enabled = runtime.clipboard_sync_enabled();
+        let enabled = runtime.ble_clipboard_enabled();
         let outcome = match &result {
             Ok(text) if !text.is_empty() && enabled => PullOutcome::Text(text),
             Ok(text) if text.is_empty() => PullOutcome::Empty,
@@ -388,7 +388,7 @@ pub(super) fn spawn_ble_clipboard_pull(
     poll_retry_tx: tokio::sync::mpsc::UnboundedSender<PollWake>,
 ) -> bool {
     if !admission.can_connect(&runtime, device_id, &pull.endpoint)
-        || !runtime.clipboard_sync_enabled()
+        || !runtime.ble_clipboard_enabled()
         || adapter.is_interactive_pending()
         || runtime.plugin_host.ringfind.impl_handle().is_ringing()
         || runtime.plugin_host.ringfind.impl_handle().has_remote_activity()
@@ -895,7 +895,7 @@ pub(super) fn spawn_ble_clipboard_pull(
         };
         match result {
             Ok((text, polled_seq)) if !text.is_empty() => {
-                if !runtime.clipboard_sync_enabled() {
+                if !runtime.ble_clipboard_enabled() {
                     return;
                 }
                 let mut states = states.lock();

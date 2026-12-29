@@ -746,7 +746,7 @@ impl WlanRpcSession {
             MediumKind::Wlan,
         )?;
         let profile = registry
-            .wlan_profile(&pending_ref.service_name)
+            .wlan_wire_profile(&pending_ref.service_name)
             .context("缺少 WLAN 线路配置")?;
         let trust_level = profile.wire_trust(pending_ref.wire_trust)?;
         let client = ChannelRpcClient::new();
@@ -1145,7 +1145,7 @@ impl WlanRpcSession {
             )
             .with_context(|| format!("服务未准入: {}", sync.service_name))?;
         let profile = registry
-            .wlan_profile(&sync.service_name)
+            .wlan_wire_profile(&sync.service_name)
             .with_context(|| format!("缺少 WLAN 线路配置: {}", sync.service_name))?;
         let local_id = self.local_id()?;
         let credential = local_info

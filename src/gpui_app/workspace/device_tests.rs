@@ -573,6 +573,59 @@ fn device_types_gate_hub_toolbar_and_detail_actions(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn other_pc_keeps_file_actions_and_hides_unavailable_services(cx: &mut TestAppContext) {
+    use crate::application_api::{Business, DeviceMode, IdentityPlan};
+
+    let backend = TestBackend::new();
+    let (workspace, cx) = cx.add_window_view(|_, cx| {
+        let mut snapshot = AppSnapshot {
+            logged_in: true,
+            cross_device_flow_enabled: true,
+            devices: vec![sample_device()].into(),
+            ..Default::default()
+        };
+        snapshot.device_profile.mode = DeviceMode::OtherPc;
+        let services = ViewServices::with_snapshot(backend.client.clone(), snapshot, cx);
+        InterconnectWorkspace::with_services(services, cx)
+    });
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("device-send-0").is_some());
+    assert!(cx.debug_bounds("device-ring-0").is_none());
+    assert!(cx.debug_bounds("device-mirror-0").is_none());
+    workspace.update(cx, |root, cx| {
+        root.on_page_event(PageEvent::OpenDeviceDetail("example-phone".into()), cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("dev-detail-send-file-btn").is_some());
+    assert!(cx.debug_bounds("dev-detail-remote-files-btn").is_some());
+    assert!(cx.debug_bounds("dev-detail-mirror-btn").is_none());
+    assert!(cx.debug_bounds("dev-detail-hotspot-btn").is_none());
+    assert!(cx.debug_bounds("dev-detail-ring-btn").is_none());
+    assert!(cx.debug_bounds("dev-detail-recent-apps").is_none());
+
+    for ready in [true, false] {
+        workspace.update(cx, |root, cx| {
+            root.update_snapshot(Domain::Settings, cx, |snapshot| {
+                let profile = &mut snapshot.device_profile;
+                profile.custom_identities = true;
+                profile.secondary_ready = ready;
+                profile.identity_plan = IdentityPlan::pair(DeviceMode::OtherPc, DeviceMode::XiaomiPc);
+                profile.identity_plan.assign(Business::RemoteFile, DeviceMode::XiaomiPc);
+            });
+        });
+        cx.run_until_parked();
+        for id in [
+            "dev-detail-remote-files-btn", "dev-detail-mirror-btn",
+            "dev-detail-hotspot-btn", "dev-detail-ring-btn",
+        ] {
+            assert_eq!(cx.debug_bounds(id).is_some(), ready, "{id}");
+        }
+        assert!(cx.debug_bounds("dev-detail-send-file-btn").is_some());
+    }
+}
+
+#[gpui::test]
 fn device_detail_hotspot_card_recovers_from_failure_and_shows_wifi_retry(cx: &mut TestAppContext) {
     let backend = TestBackend::new();
     let phone = sample_device();
@@ -893,10 +946,21 @@ fn empty_discovery_state_renders_actionable_buttons_across_four_states(cx: &mut 
     cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
     cx.run_until_parked();
 
-    // 1. 蓝牙关闭（非 MacBook）：展示「连接诊断」。
+    // 1. 小米电脑身份蓝牙关闭时展示「连接诊断」。
     assert!(cx.debug_bounds("find-dev-empty-diag-btn").is_some());
     assert!(cx.debug_bounds("find-dev-empty-qr-btn").is_none());
     assert!(cx.debug_bounds("find-dev-empty-cert-btn").is_none());
+
+    // 仅局域网的其他电脑身份不受蓝牙状态限制，缺少证书时仍应提供配置入口。
+    workspace.update(cx, |root, cx| {
+        root.update_snapshot(Domain::Settings, cx, |snap| {
+            snap.device_profile.mode = DeviceMode::OtherPc;
+            snap.device_profile.identity_ready = false;
+        });
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("find-dev-empty-cert-btn").is_some());
+    assert!(cx.debug_bounds("find-dev-empty-qr-btn").is_none());
 
     // 1b. 蓝牙关闭但同时满足 MacBook 扫码条件：并列展示「扫码添加设备」与「连接诊断」。
     workspace.update(cx, |root, cx| {

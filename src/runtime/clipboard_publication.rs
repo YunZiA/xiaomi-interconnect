@@ -17,6 +17,7 @@ use interconnect_core::{
     sdk::{
         DeliveryReceipt, DeliveryState, InterconnectEngine, ShortDeviceId, TopicAudience,
         TopicEnvelope,
+        ble::BleAdvertisementPublisher,
         topic::{StaticTopicRecord, encode_static_topic_message},
     },
 };
@@ -99,6 +100,42 @@ pub(super) struct ClipboardPublisher {
     engine: Arc<InterconnectEngine>,
     settings: Arc<Configuration>,
     generation: CriticalMutex<Option<Arc<Generation>>>,
+}
+
+/// 出站历史跟随整个业务代次，实际投递则绑定选中 SDK 的独立代次。
+/// 文件暂存期间即便重启了副身份，也不能把既有快照交给新的 SDK。
+struct PublicationRoute {
+    generation: Arc<Generation>,
+    engine: Arc<InterconnectEngine>,
+    sdk_generation: u64,
+    primary: bool,
+}
+
+impl PublicationRoute {
+    fn targets(
+        &self,
+        audience: TopicAudience,
+        inline_a2: bool,
+    ) -> Result<(bool, Option<BleAdvertisementPublisher>)> {
+        let snapshot = self.engine.snapshot();
+        ensure!(
+            snapshot.generation == self.sdk_generation && snapshot.local_identity_ready,
+            "剪贴板发布身份未就绪"
+        );
+        // 高级通道标志要求对端能反向发起数据请求。桌面原生 BLE 外设当前只提供 Topic。
+        let can_reverse_pull = snapshot.wlan_endpoint.is_some();
+        let ble = self.engine.ble_advertisement_publisher().filter(|publisher| {
+            self.primary
+                && publisher.generation() == self.sdk_generation
+                && publisher.can_publish_a2()
+                && (inline_a2 || can_reverse_pull)
+        });
+        let has_peer = snapshot.message_center_peers.iter().any(|peer| {
+            audience == TopicAudience::All
+                || peer.medium == interconnect_core::sdk::MediumKind::Wlan
+        });
+        Ok((has_peer, ble))
+    }
 }
 
 impl ClipboardPublisher {
@@ -220,15 +257,35 @@ impl ClipboardPublisher {
         })
     }
 
-    pub(super) fn text(&self, text: &str, allowed: impl Fn(u64) -> bool) -> Result<bool> {
+    fn route(
+        &self,
+        resolve: impl FnOnce() -> Option<Arc<InterconnectEngine>>,
+    ) -> Result<PublicationRoute> {
         let generation = self.generation()?;
-        let audience = if text.len() <= INLINE_TEXT_LIMIT_BYTES {
+        let engine = resolve().ok_or_else(|| anyhow::anyhow!("剪贴板身份未就绪"))?;
+        let primary = Arc::ptr_eq(&self.engine, &engine);
+        let sdk_generation = if primary {
+            generation.sdk_generation
+        } else {
+            engine.snapshot().generation
+        };
+        Ok(PublicationRoute { generation, engine, sdk_generation, primary })
+    }
+
+    pub(super) fn text(
+        &self,
+        text: &str,
+        resolve: impl FnOnce() -> Option<Arc<InterconnectEngine>>,
+        allowed: impl Fn(u64) -> bool,
+    ) -> Result<bool> {
+        let route = self.route(resolve)?;
+        let audience = if route.primary && text.len() <= INLINE_TEXT_LIMIT_BYTES {
             TopicAudience::All
         } else {
             TopicAudience::StreamCapable
         };
         self.publish(
-            &generation,
+            &route,
             allowed,
             audience,
             text.len() < BLE_INLINE_LIMIT,
@@ -254,9 +311,11 @@ impl ClipboardPublisher {
         &self,
         files: Vec<ClipboardFilePublication>,
         ble_single: Option<(&str, MimeCode)>,
+        resolve: impl FnOnce() -> Option<Arc<InterconnectEngine>>,
         allowed: impl Fn(u64) -> bool,
     ) -> Result<bool> {
-        let generation = self.generation()?;
+        let route = self.route(resolve)?;
+        let generation = &route.generation;
         {
             let settings = self.settings.read()?;
             ensure!(
@@ -269,7 +328,8 @@ impl ClipboardPublisher {
         // 前置可达性快速预检：无可用流式对端或 BLE A2 广播能力时直接返回，
         // 避免无谓地创建最多 7 个磁盘快照并触发缩略图解码峰值。
         if !generation.stop.with_running(|| {
-            self.has_reachable_target(&generation, TopicAudience::StreamCapable, false)
+            let (has_peer, ble) = route.targets(TopicAudience::StreamCapable, false)?;
+            Ok(has_peer || ble.is_some())
         })? {
             return Ok(false);
         }
@@ -280,7 +340,7 @@ impl ClipboardPublisher {
         ];
         let files = publication::stage_files(Some(&staging_dir), &immutable_roots, files)?;
         let accepted = self.publish(
-            &generation,
+            &route,
             allowed,
             TopicAudience::StreamCapable,
             false,
@@ -294,69 +354,23 @@ impl ClipboardPublisher {
         Ok(accepted)
     }
 
-    /// 检查当前代次是否存在可接收本次发布的 BLE A2 广播能力或在线目标对端。
-    fn has_reachable_target(
-        &self,
-        generation: &Generation,
-        audience: TopicAudience,
-        inline_a2: bool,
-    ) -> Result<bool> {
-        let snapshot = self.engine.snapshot();
-        ensure!(
-            snapshot.generation == generation.sdk_generation && snapshot.local_identity_ready,
-            "剪贴板发布身份未就绪"
-        );
-        let can_reverse_pull = snapshot.wlan_endpoint.is_some();
-        let has_ble_a2 = self
-            .engine
-            .ble_advertisement_publisher()
-            .is_some_and(|publisher| {
-                publisher.generation() == generation.sdk_generation
-                    && publisher.can_publish_a2()
-                    && (inline_a2 || can_reverse_pull)
-            });
-        let has_peer = snapshot.message_center_peers.iter().any(|peer| {
-            audience == TopicAudience::All
-                || peer.medium == interconnect_core::sdk::MediumKind::Wlan
-        });
-        Ok(has_ble_a2 || has_peer)
-    }
-
     fn publish(
         &self,
-        generation: &Generation,
+        route: &PublicationRoute,
         allowed: impl Fn(u64) -> bool,
         audience: TopicAudience,
         inline_a2: bool,
         prepare: impl FnOnce(&OutboundClipboardHistory) -> Result<TopicEnvelope>,
         announcement: impl FnOnce(u8) -> Option<TopicMessage>,
     ) -> Result<bool> {
+        let generation = &route.generation;
         generation.stop.with_running(|| {
             ensure!(
                 allowed(generation.identity_revision),
                 "剪贴板发布权限已变更"
             );
-            let snapshot = self.engine.snapshot();
-            ensure!(
-                snapshot.generation == generation.sdk_generation && snapshot.local_identity_ready,
-                "剪贴板发布身份未就绪"
-            );
-            // 广播中的高级通道标志要求对端能反向发起数据请求。桌面原生 BLE 外设当前只提供 Topic。
-            let can_reverse_pull = snapshot.wlan_endpoint.is_some();
-            let ble = self
-                .engine
-                .ble_advertisement_publisher()
-                .filter(|publisher| {
-                    publisher.generation() == generation.sdk_generation
-                        && publisher.can_publish_a2()
-                        && (inline_a2 || can_reverse_pull)
-                });
-            if ble.is_none()
-                && !snapshot.message_center_peers.iter().any(|peer| {
-                    audience == TopicAudience::All
-                        || peer.medium == interconnect_core::sdk::MediumKind::Wlan
-                })
-            {
+            let (has_peer, ble) = route.targets(audience, inline_a2)?;
+            if !has_peer && ble.is_none() {
                 return Ok(false);
             }
 
@@ -376,9 +390,9 @@ impl ClipboardPublisher {
             );
             generation.stop.check()?;
             let mut ledger = generation.publications.lock()?;
-            let deliveries = self
+            let deliveries = route
                 .engine
-                .broadcast_topic_for_generation(generation.sdk_generation, topic, audience)
+                .broadcast_topic_for_generation(route.sdk_generation, topic, audience)
                 .unwrap_or_else(|error| {
                     tracing::debug!(%error, "SDK 剪贴板主题未入队");
                     Vec::new()

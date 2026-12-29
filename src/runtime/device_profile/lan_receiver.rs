@@ -1,4 +1,4 @@
-//! 同账号的局域网接收端独占 SDK 实例与认证库，只共享互传业务的确认、进度和文件保存。
+//! 局域网接收端与类型 21 主身份分时独占同一认证库，使用独立 SDK 实例和共享的互传业务。
 //! 启停遵守宿主生命周期锁，接收端故障不得停止主身份或将入站请求转交主身份切网。
 
 use super::{BootstrapPaths, DeviceMode, HostAdapter, Runtime};
@@ -18,7 +18,7 @@ use std::{
 
 mod host;
 
-pub(super) const DEVICE_TYPE: u32 = 21;
+pub(super) const DEVICE_TYPE: u32 = DeviceMode::OtherPc.device_type();
 
 pub(super) fn root(data_dir: &Path, uid: &str) -> PathBuf {
     data_dir.join("identities").join("other_pc").join(hex::encode(Sha256::digest(uid.as_bytes())))
@@ -70,7 +70,7 @@ impl LanReceiver {
     }
 
     /// 生命周期线程和业务线程都可能请求停止。先撤下可拨号的实例，再在锁外等待同一次清理。
-    fn stop(&self) -> Result<()> {
+    pub(in crate::runtime) fn stop(&self) -> Result<()> {
         let mut pending = None;
         self.0.teardown(|slot| {
             let engine = match &slot.receiver {
@@ -122,7 +122,7 @@ impl Runtime {
     }
 
     fn receiver_requested(&self) -> bool {
-        !self.is_closed() && self.device_mode() == DeviceMode::XiaomiPc
+        !self.is_closed() && self.sdk_host.assignment().is_none() && self.device_mode() == DeviceMode::XiaomiPc
             && self.sdk_host.identity_enrolled() && self.cross_device_flow_enabled()
             && self.transport.service_requested.load(Ordering::Acquire)
             && self.engine.stop_token().is_some_and(|stop| !stop.is_stopped())
@@ -137,6 +137,7 @@ impl Runtime {
     pub(super) fn set_lan_receiver_locked(&self, generation: u64, enable: bool) -> Result<()> {
         let _lifecycle = self.transport.lifecycle.lock()?;
         ensure!(!self.is_closed() && generation == self.account_session_generation()
+            && self.sdk_host.assignment().is_none()
             && self.device_mode() == DeviceMode::XiaomiPc, "账号或身份已变化");
         let account = self.sdk_host.snapshot().account.context("请先登录")?;
         let dir = root(&self.config.data_dir, &account.user_id);
@@ -153,6 +154,9 @@ impl Runtime {
     }
 
     pub(in crate::runtime) fn stop_lan_receiver(&self) {
+        if let Err(error) = self.identities.stop_all() {
+            tracing::warn!(%error, "副身份尚未完全停止");
+        }
         if let Err(error) = self.lan_receiver.stop() {
             tracing::warn!(%error, "局域网接收端尚未完全停止");
         }
@@ -189,6 +193,7 @@ impl Runtime {
             None => host::ReceiverHost::load(self, &dir, &account)?,
         });
         let id = host.snapshot().local_device.local_ble_short_id;
+        self.sdk_host.exclude_local(id);
         self.lan_receiver.0.lock()?.local_id = Some(id);
         let mut config = EngineConfig::new(dir);
         config.shutdown_timeout = self.engine.config().shutdown_timeout;

@@ -27,6 +27,8 @@ impl FileTransferEngine {
         transfer_id: &str,
         session_key: Option<&[u8; 16]>,
     ) -> Result<TransferProgress> {
+        anyhow::ensure!(self.primary_send_enabled(), "主身份未分配互传发送权限");
+        anyhow::ensure!(self.express_enabled(), "当前主身份不支持固定端口互传");
         use super::protocol::{
             evaluate_mishare_send_request_response, is_peer_closed_after_stream_ack,
             read_express_socket_frame, validate_mishare_complete_response,

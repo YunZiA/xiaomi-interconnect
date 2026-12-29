@@ -4,6 +4,8 @@ use super::*;
 use crate::gpui_app::store::test_support::TestBackend;
 use gpui::{point, size, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext};
 
+mod identity_plan;
+
 fn settings(client: AppClient, cx: &mut Context<ControlCenterModal>) -> ControlCenterModal {
     let snapshot = AppSnapshot {
         logged_in: true,
@@ -23,6 +25,22 @@ fn click(id: &'static str, cx: &mut VisualTestContext) {
         .unwrap_or_else(|| panic!("找不到控件 {id}"));
     cx.simulate_click(button.center(), Default::default());
     cx.run_until_parked();
+}
+
+// 账号及身份组合会改变面板高度，点击前按控件实际位置滚动并确认控件没有被标题栏裁切。
+fn reveal(id: &'static str, cx: &mut VisualTestContext) {
+    let panel = cx.debug_bounds("settings-panel").unwrap();
+    let header = cx.debug_bounds("settings-title").unwrap();
+    let row = cx.debug_bounds(id).unwrap();
+    cx.simulate_event(ScrollEvent {
+        position: panel.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), header.bottom() + px(52.) - row.top())),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let row = cx.debug_bounds(id).unwrap();
+    assert!(row.top() >= header.bottom() && row.bottom() <= panel.bottom(), "{id}: {row:?}");
+    assert!(row.left() >= header.left() && row.right() <= panel.right());
 }
 
 // GPUI 能返回滚动区外的布局坐标。先让历史设置进入可点击区域，避免禁用态测试因点击落空而通过。
@@ -46,7 +64,7 @@ fn scroll_to_clipboard_history(cx: &mut VisualTestContext) {
 
 #[gpui::test]
 fn device_mode_selector_centers_on_title_and_status(cx: &mut TestAppContext) {
-    use crate::application_api::{DeviceMode, MacBookCredentials};
+    use crate::application_api::{DeviceMode, IdentityCredentials};
 
     let backend = TestBackend::new();
     let (view, cx) = cx.add_window_view(|_, cx| settings(backend.client.clone(), cx));
@@ -55,15 +73,20 @@ fn device_mode_selector_centers_on_title_and_status(cx: &mut TestAppContext) {
     click("ctrl-nav-interconnect", cx);
 
     for (mode, credentials) in [
-        (DeviceMode::MacBook, MacBookCredentials::Ready),
-        (DeviceMode::XiaomiPc, MacBookCredentials::Invalid),
-        (DeviceMode::XiaomiPc, MacBookCredentials::Missing),
-        (DeviceMode::XiaomiPad, MacBookCredentials::Present),
+        (DeviceMode::MacBook, IdentityCredentials::Ready),
+        (DeviceMode::XiaomiPc, IdentityCredentials::Invalid),
+        (DeviceMode::XiaomiPc, IdentityCredentials::Missing),
+        (DeviceMode::XiaomiPad, IdentityCredentials::Present),
+        (DeviceMode::OtherPc, IdentityCredentials::Ready),
     ] {
         view.update(cx, |view, cx| {
             view.update_snapshot(Domain::Settings, cx, |snapshot| {
                 snapshot.device_profile.mode = mode;
                 snapshot.device_profile.macbook_credentials = credentials;
+                if mode == DeviceMode::OtherPc {
+                    snapshot.device_profile.other_pc_credentials = credentials;
+                    snapshot.device_profile.identity_ready = true;
+                }
             });
             cx.notify();
         });
@@ -83,6 +106,64 @@ fn device_mode_selector_centers_on_title_and_status(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn other_pc_enrolment_is_separate_from_macbook_and_lan_receiver(cx: &mut TestAppContext) {
+    use crate::application_api::{DeviceMode, LanReceiverState, IdentityCredentials, WifiDirectMode};
+
+    let backend = TestBackend::new();
+    let (view, cx) = cx.add_window_view(|_, cx| settings(backend.client.clone(), cx));
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
+    view.update(cx, |view, cx| {
+        view.update_snapshot(Domain::Settings, cx, |snapshot| {
+            snapshot.device_profile.identity_ready = true;
+            snapshot.device_profile.macbook_credentials = IdentityCredentials::Missing;
+            snapshot.device_profile.other_pc_credentials = IdentityCredentials::Missing;
+            snapshot.device_profile.lan_receiver = LanReceiverState::Missing;
+        });
+        view.select_tab(ControlTab::Interconnect, cx);
+    });
+    cx.run_until_parked();
+    click("settings-enrol-macbook", cx);
+    let selector = cx.debug_bounds("settings-device-mode").unwrap();
+    // 最右侧是「其他电脑」，重复选择也不能确认签发。
+    for _ in 0..2 {
+        cx.simulate_click(point(selector.right() - px(22.), selector.center().y), Default::default());
+        cx.run_until_parked();
+        let button = cx.debug_bounds("settings-enrol-other-pc").unwrap();
+        let panel = cx.debug_bounds("settings-panel").unwrap();
+        assert!(button.bottom() <= panel.bottom() && button.right() <= panel.right());
+        assert!(cx.debug_bounds("settings-enrol-macbook").is_none());
+        assert!(cx.debug_bounds("settings-enrol-lan").is_none());
+        view.read_with(cx, |view, cx| {
+            assert!(view.confirm.as_deref().is_some_and(|key| key.starts_with("other-pc-enrol-")));
+            assert_eq!(view.snapshot(cx).device_profile.mode, DeviceMode::XiaomiPc);
+            assert!(!view.setting_in_progress && view.pending_settings.is_empty());
+        });
+    }
+    click("ctrl-nav-account", cx);
+    assert!(view.read_with(cx, |view, _| view.confirm.as_deref().is_none()));
+    view.update(cx, |view, cx| {
+        view.update_snapshot(Domain::Settings, cx, |snapshot| {
+            snapshot.device_profile.mode = DeviceMode::OtherPc;
+            snapshot.device_profile.other_pc_credentials = IdentityCredentials::Ready;
+            snapshot.device_profile.wifi_direct_mode = WifiDirectMode::LanOnly;
+            snapshot.device_profile.lan_receiver = LanReceiverState::Waiting;
+        });
+        view.select_tab(ControlTab::Interconnect, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-other-pc-lan-only").is_some());
+    assert!(cx.debug_bounds("ctrl-clipboard-sync-switch").is_some());
+    for id in [
+        "settings-enrol-other-pc", "settings-enrol-lan", "ctrl-lan-receiver",
+        "settings-wifi-mode-concurrent", "settings-wifi-mode-lan-only",
+        "settings-wifi-mode-allow-switch", "ctrl-prefer-lan-concurrent",
+        "ctrl-notification-relay-switch", "ctrl-mirror-relay-switch",
+    ] {
+        assert!(cx.debug_bounds(id).is_none(), "其他电脑不应显示 {id}");
+    }
+}
+
+#[gpui::test]
 fn first_lan_receiver_click_requires_explicit_certificate_confirmation(cx: &mut TestAppContext) {
     let backend = TestBackend::new();
     let (view, cx) = cx.add_window_view(|_, cx| settings(backend.client.clone(), cx));
@@ -91,7 +172,8 @@ fn first_lan_receiver_click_requires_explicit_certificate_confirmation(cx: &mut 
         view.update_snapshot(Domain::Settings, cx, |snapshot| {
             snapshot.device_profile.identity_ready = true;
             snapshot.device_profile.lan_receiver = crate::application_api::LanReceiverState::Missing;
-            snapshot.device_profile.macbook_credentials = crate::application_api::MacBookCredentials::Missing;
+            snapshot.p2p.state = "ready".into();
+            snapshot.device_profile.macbook_credentials = crate::application_api::IdentityCredentials::Missing;
         });
         view.select_tab(ControlTab::Interconnect, cx);
     });
@@ -106,12 +188,14 @@ fn first_lan_receiver_click_requires_explicit_certificate_confirmation(cx: &mut 
 
     click("ctrl-nav-interconnect", cx);
     let panel = cx.debug_bounds("settings-panel").unwrap();
-    cx.simulate_event(ScrollEvent {
-        position: panel.center(),
-        delta: ScrollDelta::Pixels(point(px(0.), px(-1000.))),
-        ..Default::default()
-    });
-    cx.run_until_parked();
+    for id in [
+        "settings-wifi-mode-concurrent",
+        "settings-wifi-mode-lan-only",
+        "settings-wifi-mode-allow-switch",
+    ] {
+        assert!(cx.debug_bounds(id).is_some(), "应显示网络模式选项 {id}");
+    }
+    reveal("ctrl-lan-receiver", cx);
     click("ctrl-lan-receiver", cx);
     let confirm = cx.debug_bounds("settings-enrol-lan").unwrap();
     assert!(confirm.bottom() <= panel.bottom() && confirm.right() <= panel.right());
@@ -717,103 +801,86 @@ fn about_tab_renders_updater_controls_project_links_and_badge(cx: &mut TestAppCo
 async fn interconnect_network_modes_advanced_switches_and_diagnostics_shortcut(
     cx: &mut TestAppContext,
 ) {
-    use crate::application_api::{NetworkAdvancedSettings, WifiDirectMode};
+    use crate::application_api::{DeviceMode, NetworkAdvancedSettings, WifiDirectMode};
 
-    // 设置命令使用共享阻塞池，允许停放并等待写入完成后再校验界面与后端。
+    // 预置关闭同网优先和两项高级选项，验证切换三档网络模式不会改写高级网络设置。
     cx.background_executor.allow_parking();
     let backend = TestBackend::new();
+    let advanced = NetworkAdvancedSettings {
+        prefer_lan_when_concurrent: false,
+        adaptive_rate_limit: false,
+        prioritize_mirror: false,
+    };
+    backend
+        .client
+        .settings()
+        .set_network_advanced_settings(DeviceMode::XiaomiPc, advanced)
+        .await
+        .unwrap();
+    let initial = backend.client.settings().snapshot().device_profile;
+    assert_eq!(initial.wifi_direct_mode, WifiDirectMode::ConcurrentOnly);
+    assert_eq!(initial.network_advanced, advanced);
     let (view, cx) = cx.add_window_view(|_, cx| settings(backend.client.clone(), cx));
     cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).0);
+    view.update(cx, |view, cx| {
+        view.update_snapshot(Domain::Settings, cx, |snapshot| {
+            snapshot.device_profile = initial;
+            snapshot.cross_device_flow_enabled = true;
+            snapshot.p2p.state = "ready".into();
+            snapshot.p2p.wifi_direct_mode = initial.wifi_direct_mode;
+        });
+    });
     cx.run_until_parked();
+
     click("ctrl-nav-interconnect", cx);
 
     let panel = cx.debug_bounds("settings-panel").unwrap();
     let header = cx.debug_bounds("settings-title").unwrap();
-    // 先滚动到「网络与直连」三档单选区可见范围，避免滚到底部导致上方单选行被顶栏裁切。
-    cx.simulate_event(ScrollEvent {
-        position: panel.center(),
-        delta: ScrollDelta::Pixels(point(px(0.), px(-340.))),
-        ..Default::default()
-    });
-    cx.run_until_parked();
-
+    reveal("settings-wifi-mode-allow-switch", cx);
     let concurrent = cx.debug_bounds("settings-wifi-mode-concurrent").unwrap();
     let lan_only = cx.debug_bounds("settings-wifi-mode-lan-only").unwrap();
     let allow_switch = cx.debug_bounds("settings-wifi-mode-allow-switch").unwrap();
-    assert!(concurrent.top() >= header.bottom());
     assert!(concurrent.bottom() <= lan_only.top());
     assert!(lan_only.bottom() <= allow_switch.top());
     assert!(allow_switch.bottom() <= panel.bottom());
 
-    click("settings-wifi-mode-lan-only", cx);
-    cx.condition(&view, |view, _| {
-        !view.setting_in_progress && view.pending_settings.is_empty()
-    })
-    .await;
-    cx.run_until_parked();
-    assert_eq!(
-        view.read_with(cx, |view, cx| view.snapshot(cx).device_profile.wifi_direct_mode),
-        WifiDirectMode::LanOnly
-    );
-
-    click("settings-wifi-mode-allow-switch", cx);
-    cx.condition(&view, |view, _| {
-        !view.setting_in_progress && view.pending_settings.is_empty()
-    })
-    .await;
-    cx.run_until_parked();
-    assert_eq!(
-        view.read_with(cx, |view, cx| view.snapshot(cx).device_profile.wifi_direct_mode),
-        WifiDirectMode::AllowSwitch
-    );
-
-    click("settings-wifi-mode-concurrent", cx);
-    cx.condition(&view, |view, _| {
-        !view.setting_in_progress && view.pending_settings.is_empty()
-    }).await;
-    cx.run_until_parked();
-
-    // 再继续向下滚动到「高级网络设置」卡片与诊断跳转入口可见。
-    cx.simulate_event(ScrollEvent {
-        position: panel.center(),
-        delta: ScrollDelta::Pixels(point(px(0.), px(-600.))),
-        ..Default::default()
-    });
-    cx.run_until_parked();
-
-    // 验证正交高级开关渲染并支持独立切换。
-    let initial_adv = NetworkAdvancedSettings {
-        prefer_lan_when_concurrent: true,
-        adaptive_rate_limit: true,
-        prioritize_mirror: true,
-    };
-    view.update(cx, |view, cx| {
-        view.update_snapshot(Domain::Settings, cx, |snapshot| {
-            snapshot.device_profile.network_advanced = initial_adv;
+    for (selector, expected) in [
+        ("settings-wifi-mode-lan-only", WifiDirectMode::LanOnly),
+        ("settings-wifi-mode-allow-switch", WifiDirectMode::AllowSwitch),
+        ("settings-wifi-mode-concurrent", WifiDirectMode::ConcurrentOnly),
+    ] {
+        reveal(selector, cx);
+        click(selector, cx);
+        cx.condition(&view, |view, _| {
+            !view.setting_in_progress && view.pending_settings.is_empty()
+        })
+        .await;
+        cx.run_until_parked();
+        let saved = backend.client.settings().snapshot().device_profile;
+        assert_eq!(saved.wifi_direct_mode, expected);
+        assert_eq!(saved.network_advanced, advanced);
+        assert_eq!(saved.preferences.prefer_lan, advanced.prefer_lan_when_concurrent);
+        assert_eq!(saved.preferences.allow_cross_network, expected != WifiDirectMode::LanOnly);
+        assert_eq!(saved.preferences.prevent_wifi_switch, expected != WifiDirectMode::AllowSwitch);
+        view.read_with(cx, |view, cx| {
+            let snapshot = view.snapshot(cx);
+            assert_eq!(snapshot.device_profile, saved);
+            assert_eq!(snapshot.p2p.wifi_direct_mode, expected);
         });
-        cx.notify();
-    });
-    cx.run_until_parked();
+    }
 
+    reveal("settings-open-wifi-diagnostics", cx);
+    let prefer_lan = cx.debug_bounds("ctrl-prefer-lan-concurrent").unwrap();
     let adaptive = cx.debug_bounds("ctrl-adaptive-rate-limit").unwrap();
     let mirror = cx.debug_bounds("ctrl-prioritize-mirror").unwrap();
     let diag_entry = cx.debug_bounds("settings-open-wifi-diagnostics").unwrap();
-    assert!(adaptive.top() >= header.bottom());
+    assert!(prefer_lan.top() >= header.bottom());
+    assert!(prefer_lan.bottom() <= adaptive.top());
+    assert!(adaptive.bottom() <= mirror.top());
     assert!(mirror.bottom() <= diag_entry.top());
     assert!(diag_entry.bottom() <= panel.bottom());
 
     click("ctrl-prefer-lan-concurrent", cx);
-    cx.condition(&view, |view, _| {
-        !view.setting_in_progress && view.pending_settings.is_empty()
-    }).await;
-    cx.run_until_parked();
-    view.read_with(cx, |view, cx| {
-        let profile = view.snapshot(cx).device_profile;
-        assert!(!profile.network_advanced.prefer_lan_when_concurrent);
-        assert_eq!(profile.wifi_direct_mode, WifiDirectMode::ConcurrentOnly);
-        assert!(profile.preferences.prevent_wifi_switch);
-    });
-
     click("ctrl-adaptive-rate-limit", cx);
     click("ctrl-prioritize-mirror", cx);
     cx.condition(&view, |view, _| {
@@ -821,16 +888,13 @@ async fn interconnect_network_modes_advanced_switches_and_diagnostics_shortcut(
     })
     .await;
     cx.run_until_parked();
-    assert!(
-        !view.read_with(cx, |view, cx| {
-            view.snapshot(cx).device_profile.network_advanced.adaptive_rate_limit
-        })
-    );
-    assert!(
-        !view.read_with(cx, |view, cx| {
-            view.snapshot(cx).device_profile.network_advanced.prioritize_mirror
-        })
-    );
+    let saved = backend.client.settings().snapshot().device_profile;
+    assert!(saved.network_advanced.prefer_lan_when_concurrent);
+    assert!(saved.network_advanced.adaptive_rate_limit);
+    assert!(saved.network_advanced.prioritize_mirror);
+    assert_eq!(saved.wifi_direct_mode, WifiDirectMode::ConcurrentOnly);
+    assert!(saved.preferences.prefer_lan);
+    assert_eq!(view.read_with(cx, |view, cx| view.snapshot(cx).device_profile), saved);
 
     // 点击「无线网卡兼容性诊断」入口应原地弹出自检弹窗并保持在「设备互联」分页。
     click("settings-open-wifi-diagnostics", cx);

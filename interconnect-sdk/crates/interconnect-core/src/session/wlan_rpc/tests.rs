@@ -1791,6 +1791,30 @@ fn inbound_wlan_subroute_ignores_benign_p2p_server_query_only_when_opted_in() {
 }
 
 #[test]
+fn wlan_request_cannot_substitute_an_unlisted_alias_after_sync() {
+    let profile = crate::sdk::WlanChannelProfile {
+        allowed_wire_services: vec!["fixture.mobile:transfer".into(), "fixture.pc:transfer".into()],
+        ..Default::default()
+    };
+    for (wire, accepted) in [
+        ("fixture.mobile:transfer", true),
+        ("fixture.pc:transfer", true),
+        ("transfer", false),
+        ("fixture.other:transfer", false),
+    ] {
+        let request = LogiConnRequestFrame {
+            service_name: wire.into(),
+            request_conn_type: WIFI_LAN_MEDIUM_GROUP,
+            field7_enabled: true,
+            ..Default::default()
+        };
+        for direct in [true, false] {
+            assert_eq!(is_accepted_route_request_params(&request, &None, &profile, direct), accepted);
+        }
+    }
+}
+
+#[test]
 fn route_request_params_allow_zero_conn_type_on_authenticated_wlan_and_reject_ble_only() {
     let mut profile = crate::sdk::WlanChannelProfile::default();
     let request = LogiConnRequestFrame {

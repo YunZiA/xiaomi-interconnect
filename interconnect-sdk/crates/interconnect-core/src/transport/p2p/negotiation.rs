@@ -739,7 +739,11 @@ impl P2pPolicy {
     }
 
     pub fn p2p_preference(&self) -> P2pPreference {
-        self.preference
+        if self.host.as_ref().is_some_and(|host| host.wlan_only_identity()) {
+            P2pPreference::Never
+        } else {
+            self.preference
+        }
     }
 
     pub fn p2p_supported(&self) -> bool {

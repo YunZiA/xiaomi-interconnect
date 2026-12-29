@@ -363,7 +363,8 @@ impl InterconnectView {
             }))
         };
 
-        let (title, subtitle, actions) = if snapshot.ble.radio_on == Some(false) {
+        let lan_only = snapshot.device_profile.mode == DeviceMode::OtherPc;
+        let (title, subtitle, actions) = if !lan_only && snapshot.ble.radio_on == Some(false) {
             let mut row = div().pt_3().flex().items_center().justify_center().gap_2();
             if can_qr_add {
                 row = row
@@ -441,6 +442,14 @@ impl InterconnectView {
                     tr(
                         "当前网络配置文件未放行入站连接，请前往连接诊断检查并一键放行",
                         "Inbound connections are blocked by the firewall. Open Connection Diagnostics to inspect and allow access.",
+                    ),
+                )
+            } else if lan_only {
+                (
+                    tr("未发现局域网设备", "No LAN Devices Found"),
+                    tr(
+                        "请让两台设备连接同一局域网，并登录同一小米账号",
+                        "Connect both devices to the same LAN and sign in to the same Xiaomi Account.",
                     ),
                 )
             } else {

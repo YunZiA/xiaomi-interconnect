@@ -108,7 +108,7 @@ impl EngineRoutes {
         {
             return Err(ChannelSendError::Closed(payload));
         }
-        let Some(profile) = self.registry.wlan_profile(service) else {
+        let Some(profile) = self.registry.wlan_wire_profile(service) else {
             return Err(ChannelSendError::Closed(payload));
         };
         let Ok(trust) = profile.wire_trust(wire_trust) else {
@@ -177,7 +177,7 @@ impl EngineRoutes {
         );
         let profile = self
             .registry
-            .wlan_profile(service)
+            .wlan_wire_profile(service)
             .ok_or_else(|| SdkError::new(SdkErrorCode::ServiceUnavailable, "缺少 WLAN 线路配置"))?;
         let trust = profile.wire_trust(wire_trust).map_err(|e| SdkError::at(SdkErrorCode::InvalidArgument, e))?;
         self.sessions

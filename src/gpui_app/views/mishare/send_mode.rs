@@ -1,6 +1,7 @@
 //! 互传页的单次发送选项与待发送文件共用提示区域，选择接收设备前显示切网影响。
 
 use super::{MiShareSendMode, MiShareView, PageLayout, ThemePalette, WifiDirectMode};
+use crate::application_api::{Business, DeviceMode, DeviceProfileState};
 use crate::gpui_app::assets::resolve_file_name_icon;
 use crate::gpui_app::components::{
     ui_button, ui_file_icon_box, ButtonSize, ButtonVariant, FONT_BODY_COMPACT, FONT_CAPTION,
@@ -8,6 +9,12 @@ use crate::gpui_app::components::{
 };
 use crate::i18n::{current_locale, tr, Locale};
 use gpui::{div, prelude::*, px, svg, Context, FontWeight, Role};
+
+/// 单批直连授权只适用于承担发送业务且具备直连能力的主身份。
+pub(super) fn offers_direct(profile: DeviceProfileState) -> bool {
+    profile.mode != DeviceMode::OtherPc
+        && profile.identity_plan.owner(profile.mode, Business::Send) == Some(profile.mode)
+}
 
 impl MiShareView {
     pub(super) fn take_send_mode(&mut self) -> MiShareSendMode {
@@ -44,6 +51,9 @@ impl MiShareView {
                 this.take_send_mode();
             } else {
                 let snapshot = this.snapshot(cx);
+                if !offers_direct(snapshot.device_profile) {
+                    return;
+                }
                 if !snapshot.cross_device_flow_enabled {
                     this.show_toast(
                         tr(

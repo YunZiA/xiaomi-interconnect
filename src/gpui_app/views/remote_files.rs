@@ -7,7 +7,7 @@ use gpui::{
     ParentElement, StatefulInteractiveElement, Styled,
 };
 
-use crate::application_api::{DeviceInfo, RemoteFileCategory};
+use crate::application_api::{Business, DeviceInfo, DeviceMode, RemoteFileCategory};
 use crate::gpui_app::components::{
     reset_scroll, ui_button, ui_icon_button, ui_segmented_control, virtual_scroll_list_parts,
     ButtonSize, ButtonVariant, IconButtonExt, SegmentedOption, SegmentedSize, FONT_CAPTION,
@@ -16,7 +16,7 @@ use crate::gpui_app::components::{
 use crate::gpui_app::store::{ConfirmGuard, ViewServices};
 use crate::gpui_app::text_input::{TextInput, TextInputEvent};
 use crate::gpui_app::theme::ThemePalette;
-use crate::gpui_app::views::page::{impl_page_services, WorkspacePage};
+use crate::gpui_app::views::page::{available_owner, impl_page_services, WorkspacePage};
 use crate::gpui_app::views::page_layout::PageLayout;
 use crate::gpui_app::workspace::SidebarNavItem;
 use crate::i18n::{current_locale, tr, Locale};
@@ -28,6 +28,7 @@ mod connection;
 mod name_editor;
 mod row;
 mod toolbar;
+mod upload;
 use name_editor::NameEdit;
 use toolbar::ToolbarMenu;
 
@@ -45,6 +46,10 @@ pub(crate) struct RemoteFilesView {
     services: ViewServices,
     confirm: ConfirmGuard,
     account_generation: u64,
+    /// 业务归属变化后，原身份的目录结果与编辑确认不再有效。
+    remote_owner: Option<DeviceMode>,
+    /// 页面独占强引用。换号、改派或副身份失效时更换，旧回调通过弱引用观察撤销。
+    remote_revision: Arc<u64>,
     request_generation: u64,
     remote_file_device_id: Option<String>,
     remote_file_current_path: String,
@@ -94,6 +99,8 @@ impl RemoteFilesView {
         )
         .detach();
         let initial_rf_dev_id = default_remote_file_device_id(&services.snapshot(cx).devices);
+        let profile = services.snapshot(cx).device_profile;
+        let remote_owner = available_owner(profile, Business::RemoteFile);
 
         let account_generation = services.runtime.read(cx).account_generation();
         cx.subscribe(&services.runtime, |this, runtime, domain, cx| {
@@ -102,8 +109,14 @@ impl RemoteFilesView {
                 return;
             }
             let generation = runtime.read(cx).account_generation();
-            if generation != this.account_generation {
+            let profile = this.snapshot(cx).device_profile;
+            let owner = available_owner(profile, Business::RemoteFile);
+            if generation != this.account_generation || owner != this.remote_owner
+                || profile.identity_revision != *this.remote_revision
+            {
                 this.account_generation = generation;
+                this.remote_owner = owner;
+                this.remote_revision = Arc::new(profile.identity_revision);
                 this.request_generation = this.request_generation.wrapping_add(1);
                 this.remote_file_device_id =
                     default_remote_file_device_id(&this.snapshot(cx).devices);
@@ -139,6 +152,8 @@ impl RemoteFilesView {
             services,
             confirm: ConfirmGuard::default(),
             account_generation,
+            remote_owner,
+            remote_revision: Arc::new(profile.identity_revision),
             request_generation: 0,
             remote_file_device_id: initial_rf_dev_id,
             remote_file_current_path: "/sdcard".to_string(),
@@ -178,6 +193,12 @@ impl RemoteFilesView {
         true
     }
 
+    fn remote_callback_current(&self, revision: &std::sync::Weak<u64>, cx: &App) -> bool {
+        revision.upgrade().is_some()
+            && self.account_generation == self.runtime.read(cx).account_generation()
+            && *self.remote_revision == self.snapshot(cx).device_profile.identity_revision
+    }
+
     fn refresh_if_current(&mut self, device_id: String, cx: &mut Context<Self>) {
         if self.remote_file_device_id.as_deref() == Some(device_id.as_str()) {
             self.reload_current_query(cx);
@@ -185,6 +206,9 @@ impl RemoteFilesView {
     }
 
     fn reload_current_query(&mut self, cx: &mut Context<Self>) {
+        if self.remote_owner.is_none() {
+            return;
+        }
         let query = self.remote_file_search_input.read(cx).text();
         if query.trim().is_empty() {
             self.refresh_remote_files(self.remote_file_device_id.clone(), cx);
@@ -234,11 +258,17 @@ impl WorkspacePage for RemoteFilesView {
         false
     }
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.remote_owner.is_none() {
+            return false;
+        }
         self.close_popovers(cx);
         window.focus(&self.remote_file_search_input.read(cx).focus_handle(cx), cx);
         true
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.remote_owner.is_none() {
+            return;
+        }
         self.close_popovers(cx);
         self.reload_current_query(cx);
         self.show_toast(tr("正在刷新远程文件目录…", "Refreshing remote files…"), cx);
@@ -251,7 +281,24 @@ impl Render for RemoteFilesView {
             crate::gpui_app::theme::current_theme_mode(),
             window.appearance(),
         );
-        self.render_remote_files_view(palette, f32::from(window.bounds().size.width), cx)
+        let width = f32::from(window.bounds().size.width);
+        if self.remote_owner.is_none() {
+            let layout = PageLayout::for_records(width);
+            return layout.page(SidebarNavItem::RemoteFiles, palette, div())
+                .child(div().px(layout.inset)
+                    .debug_selector(|| "rf-owner-unavailable".into())
+                    .child(PageLayout::empty_state(
+                        SidebarNavItem::RemoteFiles,
+                        tr("远程文件身份未就绪", "Remote Files Unavailable"),
+                        tr(
+                            "请在设备互联设置中检查远程文件管理的身份和证书",
+                            "Check the remote files identity and certificate in Interconnect settings.",
+                        ),
+                        palette,
+                    )))
+                .into_any_element();
+        }
+        self.render_remote_files_view(palette, width, cx).into_any_element()
     }
 }
 
@@ -385,6 +432,7 @@ impl RemoteFilesView {
             selected_cat.is_some() || !self.remote_file_search_input.read(cx).text().is_empty();
         let dev_id_for_up_bar = selected_dev_id.clone();
         let dev_id_for_drop = selected_dev_id.clone();
+        let drop_revision = Arc::downgrade(&self.remote_revision);
         let dev_id_for_crumbs = selected_dev_id.clone();
 
         let entries_arc = self.remote_file_entries.clone();
@@ -759,6 +807,9 @@ impl RemoteFilesView {
                             })
                             .on_drop(cx.listener(
                                 move |this, paths: &ExternalPaths, _window, cx| {
+                                    if !this.remote_callback_current(&drop_revision, cx) {
+                                        return;
+                                    }
                                     this.upload_remote_files_paths(
                                         dev_id_for_drop.clone(),
                                         paths.paths().to_vec(),
@@ -921,6 +972,39 @@ mod entity_tests {
             assert_eq!(entries.upgrade().unwrap().len(), 1000);
             assert!(view.remote_file_entries.is_empty());
         });
+    }
+
+    #[gpui::test]
+    fn remote_files_drop_stale_directory_requests_on_owner_change(cx: &mut TestAppContext) {
+        use crate::application_api::{events::Domain, IdentityPlan};
+
+        let backend = TestBackend::new();
+        let view = cx.new(|cx| {
+            let services =
+                ViewServices::with_snapshot(backend.client.clone(), AppSnapshot::default(), cx);
+            RemoteFilesView::new(services, cx)
+        });
+        let stale = view.update(cx, |view, cx| {
+            let request = view.begin_request(cx);
+            view.update_snapshot(Domain::Settings, cx, |snapshot| {
+                let profile = &mut snapshot.device_profile;
+                profile.custom_identities = true;
+                profile.identity_plan = IdentityPlan::pair(profile.mode, DeviceMode::OtherPc);
+                profile.identity_plan.assign(Business::RemoteFile, DeviceMode::OtherPc);
+            });
+            request
+        });
+        cx.run_until_parked();
+        view.update(cx, |view, cx| {
+            assert_eq!(view.remote_owner, None);
+            assert!(!view.finish_request(stale, cx));
+            assert!(!view.remote_file_loading);
+            view.update_snapshot(Domain::Settings, cx, |snapshot| {
+                snapshot.device_profile.secondary_ready = true;
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |view, _| view.remote_owner), Some(DeviceMode::OtherPc));
     }
 
     #[gpui::test]

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use gpui::{div, prelude::*, px, Context};
 
 use super::{layout::card, ControlCenterModal};
-use crate::application_api::SystemApi;
+use crate::application_api::{Business, DeviceMode, SystemApi};
 use crate::gpui_app::components::{
     ui_button, ui_section_label, ui_switch_row, ui_switch_row_enabled, ButtonSize, ButtonVariant,
 };
@@ -19,6 +19,11 @@ impl ControlCenterModal {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let flow_enabled = self.snapshot(cx).cross_device_flow_enabled;
+        let profile = self.snapshot(cx).device_profile;
+        let assigned = |business| profile.identity_plan.owner(profile.mode, business).is_some();
+        let clipboard = assigned(Business::Clipboard);
+        let notification = assigned(Business::Notification);
+        let mirror = assigned(Business::Mirror);
         let save_dir = self.snapshot(cx).mishare_save_dir.clone();
         let save_dir_to_open = PathBuf::from(&save_dir);
 
@@ -59,13 +64,13 @@ impl ControlCenterModal {
             )))
             .child(
                 card(palette)
-                    .child(ui_switch_row_enabled(
+                    .when(clipboard, |card| card.child(ui_switch_row_enabled(
                         "ctrl-clipboard-sync-switch",
                         crate::i18n::tr("同步剪贴板", "Clipboard Sync"),
                         None,
                         self.snapshot(cx).clipboard_sync_enabled,
                         flow_enabled,
-                        false,
+                        !notification && !mirror,
                         palette,
                         cx.listener(|this, _, _, cx| {
                             let next = !this.snapshot(cx).clipboard_sync_enabled;
@@ -92,14 +97,14 @@ impl ControlCenterModal {
                                 cx,
                             );
                         }),
-                    ))
-                    .child(ui_switch_row_enabled(
+                    )))
+                    .when(notification, |card| card.child(ui_switch_row_enabled(
                         "ctrl-notification-relay-switch",
                         crate::i18n::tr("通知流转", "Notification Relay"),
                         None,
                         self.snapshot(cx).notification_relay_enabled,
                         flow_enabled,
-                        false,
+                        !mirror,
                         palette,
                         cx.listener(|this, _, _, cx| {
                             let next = !this.snapshot(cx).notification_relay_enabled;
@@ -126,8 +131,8 @@ impl ControlCenterModal {
                                 cx,
                             );
                         }),
-                    ))
-                    .child(ui_switch_row_enabled(
+                    )))
+                    .when(mirror, |card| card.child(ui_switch_row_enabled(
                         "ctrl-mirror-relay-switch",
                         crate::i18n::tr("投屏与应用流转", "Screen Mirroring & App Relay"),
                         None,
@@ -160,7 +165,7 @@ impl ControlCenterModal {
                                 cx,
                             );
                         }),
-                    )),
+                    ))),
             )
             .child(
                 div()
@@ -258,6 +263,9 @@ impl ControlCenterModal {
                             ),
                     ),
             )
+            .when(profile.mode != DeviceMode::XiaomiPad, |body| {
+                body.child(self.identity_plan_section(profile, palette, cx))
+            })
             .child(self.network_preferences(palette, cx))
     }
 }

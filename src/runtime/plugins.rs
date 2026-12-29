@@ -26,6 +26,8 @@ use crate::services::synergy::protocol::SynergyService;
 use crate::services::InterconnectService;
 use crate::services::rpc_adapters::{self, RpcPayload};
 
+mod routed;
+
 /// 业务发件口只依赖当前代次的邮箱与主动开通能力；原生模式不交出可写认证表。
 pub(crate) trait BusinessOutbox {
     fn is_active(&self) -> bool;
@@ -103,6 +105,8 @@ pub struct PluginHost {
     mirror_relay_enabled: std::sync::atomic::AtomicBool,
     sessions: LatchMutex<SessionHandle>,
     native_engine: LatchMutex<std::sync::Weak<interconnect_core::sdk::InterconnectEngine>>,
+    secondary_engines: LatchMutex<Vec<std::sync::Weak<interconnect_core::sdk::InterconnectEngine>>>,
+    notification_id: Arc<LatchMutex<String>>,
     route_policy: Arc<RoutePolicy>,
     pub(crate) registry: Arc<interconnect_core::sdk::ServiceRegistry>,
     pub(crate) clipboard_stream: Arc<crate::services::clipboard::channel_adapter::ClipboardChannelAdapter>,
@@ -383,8 +387,9 @@ impl PluginHost {
         }).expect("最近应用通道线路配置有效");
         crate::services::remote_file::channel_adapter::register_native(&registry, remote_file.clone())
             .expect("远程文件控制服务注册应唯一");
-        let notification_local_id = remote_file.clone();
-        crate::services::notify_trans::rpc_handler::register(&registry, notify_trans.clone(), Arc::new(move || notification_local_id.local_device_id()))
+        let notification_id = Arc::new(LatchMutex::new(remote_file.local_device_id()));
+        let notification_local_id = notification_id.clone();
+        crate::services::notify_trans::rpc_handler::register(&registry, notify_trans.clone(), Arc::new(move || notification_local_id.with(|id| id.clone())))
             .expect("通知 RPC 服务注册应唯一");
         crate::services::remote_file::stream::register(&registry, remote_file.clone())
             .expect("远程文件数据流注册应唯一");
@@ -407,6 +412,8 @@ impl PluginHost {
             mirror_relay_enabled: std::sync::atomic::AtomicBool::new(true),
             sessions: LatchMutex::new(SessionHandle::new(route_policy.clone())),
             native_engine: LatchMutex::new(std::sync::Weak::new()),
+            secondary_engines: Default::default(),
+            notification_id,
             route_policy,
             registry,
             clipboard_stream,
@@ -449,8 +456,35 @@ impl PluginHost {
         self.cast.notify_streaming_state();
     }
 
-    fn native_routes(&self) -> Option<interconnect_core::sdk::EngineRoutes> {
-        self.native_engine.with(|slot| slot.upgrade())?.routing_handle()
+    pub(super) fn set_notification_id(&self, value: String) {
+        self.notification_id.with(|id| *id = value);
+    }
+
+    pub(super) fn notification_id(&self) -> String {
+        self.notification_id.with(|id| id.clone())
+    }
+
+    pub(super) fn bind_secondary(&self, engine: &Arc<interconnect_core::sdk::InterconnectEngine>) {
+        self.secondary_engines.with(|all| {
+            all.retain(|weak| weak.upgrade().is_some_and(|e| e.stop_token().is_some()));
+            all.push(Arc::downgrade(engine));
+        });
+    }
+
+    fn service_enabled(&self, service: &str) -> bool {
+        self.registry.is_enabled(service) || self.secondary_engines.with(|all| {
+            all.iter().filter_map(std::sync::Weak::upgrade).any(|engine|
+                engine.stop_token().is_some_and(|s| !s.is_stopped()) && engine.registry().is_enabled(service))
+        })
+    }
+
+    fn native_routes(&self) -> Option<routed::RoutedOutbox> {
+        let mut routes = routed::RoutedOutbox::default();
+        routes.add(self.native_engine.with(|slot| slot.upgrade())?);
+        for weak in self.secondary_engines.with(|all| all.clone()) {
+            if let Some(engine) = weak.upgrade() { routes.add(engine); }
+        }
+        routes.is_active().then_some(routes)
     }
 
     /// 每次服务装配发布新句柄，并永久失效旧运行代次的所有克隆。
@@ -498,8 +532,14 @@ impl PluginHost {
 
     /// 更新投屏与应用流转有效开关状态。
     pub fn set_mirror_relay_enabled(&self, enabled: bool) {
+        self.set_mirror_ownership(enabled, true);
+    }
+
+    /// 投屏的全局偏好与主引擎准入分开，归属副身份时仍需让共享业务对象工作。
+    pub(super) fn set_mirror_ownership(&self, enabled: bool, primary: bool) {
         self.mirror_relay_enabled
             .store(enabled, std::sync::atomic::Ordering::Release);
+        let enabled = enabled && primary;
         // AIoT 当前唯一真实的动作是投屏，兼容入口同样受投屏开关约束。
         for service in ["miHandoff", "miplayService", "cast", "aiAction"] {
             let _ = self.registry.set_enabled(service, enabled);
@@ -590,7 +630,7 @@ impl PluginHost {
     }
 
     fn flush_cast_broadcast_with(&self, native: Option<&dyn BusinessOutbox>, p2p: &SessionHandle) -> usize {
-        if !self.registry.is_enabled("cast") {
+        if !self.service_enabled("cast") {
             return 0;
         }
         // 同一设备可以同时保有原生和 P2P 邮箱，广播必须只向它成功入队一次。
@@ -700,7 +740,7 @@ impl PluginHost {
         let mut pending = Vec::new();
         let mut count = 0;
         for packet in packets {
-            if !pending.is_empty() || !self.registry.is_enabled(service) {
+            if !pending.is_empty() || !self.service_enabled(service) {
                 pending.push(packet);
                 continue;
             }

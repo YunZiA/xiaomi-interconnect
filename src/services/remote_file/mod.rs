@@ -724,6 +724,24 @@ mod tests {
     }
 
     #[test]
+    fn remote_upload_rechecks_ownership_before_copying_to_a_mount() {
+        let root = tempfile::tempdir().unwrap();
+        let mount = root.path().join("mount");
+        let local = root.path().join("sample.txt");
+        std::fs::write(&local, b"sample").unwrap();
+        let service = RemoteFileService::new("example-local", root.path());
+        service.bind_test_mount("example-phone", &mount);
+
+        let target = mount.join("folder");
+        let result = service.upload_file("example-phone", &local, "/sdcard/folder", || {
+            !target.exists()
+        });
+        assert!(result.is_err());
+        assert!(target.is_dir());
+        assert!(!target.join("sample.txt").exists());
+    }
+
+    #[test]
     fn delete_and_rename_update_sqlite_subtree_without_prefix_leak() {
         let data_dir =
             std::env::temp_dir().join(format!("remote-subtree-{}", uuid::Uuid::new_v4()));
@@ -832,7 +850,7 @@ mod tests {
         let local = root.join("mock-file.txt");
         std::fs::write(&local, b"mock data").unwrap();
         assert!(service
-            .upload_file("mock-peer", &local, "/sdcard/Download")
+            .upload_file("mock-peer", &local, "/sdcard/Download", || true)
             .is_err());
         assert!(service
             .download_file("mock-peer", "/sdcard/other.txt", &root)

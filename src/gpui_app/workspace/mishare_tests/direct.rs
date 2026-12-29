@@ -108,6 +108,59 @@ fn direct_consent_is_cleared_by_cancel_navigation_account_identity_and_network_p
 }
 
 #[gpui::test]
+fn secondary_sender_revokes_direct_without_a_primary_change(cx: &mut TestAppContext) {
+    use crate::application_api::{Business, IdentityPlan};
+
+    let backend = TestBackend::new();
+    let (root, cx) = cx.add_window_view(|_, cx| workspace(&backend, 2, cx));
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
+    cx.run_until_parked();
+    select_direct(cx);
+    for (sender, ready) in [
+        (DeviceMode::MacBook, true),
+        (DeviceMode::MacBook, false),
+        (DeviceMode::XiaomiPc, false),
+    ] {
+        root.update(cx, |root, cx| root.update_snapshot(Domain::Settings, cx, |snapshot| {
+            let profile = &mut snapshot.device_profile;
+            profile.custom_identities = true;
+            profile.secondary_ready = ready;
+            profile.identity_plan = IdentityPlan::pair(DeviceMode::XiaomiPc, DeviceMode::MacBook);
+            profile.identity_plan.assign(Business::Send, sender);
+        }));
+        cx.run_until_parked();
+        let primary = sender == DeviceMode::XiaomiPc;
+        assert_eq!(cx.debug_bounds("mishare-direct").is_some(), primary);
+        assert!(cx.debug_bounds("mishare-direct-warning").is_none());
+        assert_eq!(cx.debug_bounds("mishare-send-0").is_some(), primary || ready);
+    }
+}
+
+#[gpui::test]
+fn other_pc_hides_direct_and_revokes_previous_batch_permission(cx: &mut TestAppContext) {
+    let backend = TestBackend::new();
+    let (root, cx) = cx.add_window_view(|_, cx| workspace(&backend, 2, cx));
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
+    cx.run_until_parked();
+    select_direct(cx);
+    root.update(cx, |root, cx| root.update_snapshot(Domain::Settings, cx, |snapshot| {
+        snapshot.device_profile.mode = DeviceMode::OtherPc;
+        snapshot.device_profile.wifi_direct_mode = WifiDirectMode::LanOnly;
+    }));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("mishare-open-dl-dir").is_some());
+    assert!(cx.debug_bounds("mishare-direct").is_none());
+    assert!(cx.debug_bounds("mishare-direct-warning").is_none());
+    root.update(cx, |root, cx| root.update_snapshot(Domain::Settings, cx, |snapshot| {
+        snapshot.device_profile.mode = DeviceMode::XiaomiPc;
+        snapshot.device_profile.wifi_direct_mode = WifiDirectMode::ConcurrentOnly;
+    }));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("mishare-direct").is_some());
+    assert!(cx.debug_bounds("mishare-direct-warning").is_none());
+}
+
+#[gpui::test]
 fn direct_drop_consumes_the_selection_and_external_files_require_a_new_choice(cx: &mut TestAppContext) {
     let backend = TestBackend::new();
     let (root, cx) = cx.add_window_view(|_, cx| workspace(&backend, 3, cx));

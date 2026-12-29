@@ -3,13 +3,16 @@
 use super::sync::ServiceGeneration;
 use super::{Runtime, XiaomiInboundService};
 use crate::continuity::netbus::peer::ShortDeviceId;
+use crate::host::device_profile::Business;
 use crate::runtime::service_bus::{self, XiaomiServiceCommand, XiaomiServiceMessage};
 use anyhow::Context;
 use interconnect_core::sdk::{EngineEvent, EngineState, MediumKind, SdkErrorCode};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::{Arc, atomic::Ordering};
 use std::time::{Duration, Instant};
 
+mod hotspot;
+mod mirror;
 mod reconnect;
 use reconnect::{is_local_wlan_endpoint, RecentAttempts};
 
@@ -120,12 +123,12 @@ impl Runtime {
                 }
             }
         };
-        if self.device_mode() == crate::host::device_profile::DeviceMode::MacBook
+        if self.device_mode().is_independent()
             && snapshot.wlan_endpoint.is_none()
         {
             stop.request_stop();
             self.engine.stop()?;
-            anyhow::bail!("MacBook 身份缺少可用的 WLAN 监听端口");
+            anyhow::bail!("独立身份缺少可用的 WLAN 监听端口");
         }
         if let Some(error) = &snapshot.wlan_listener_error {
             self.set_last_error(format!("WLAN 监听不可用，其他介质保持运行：{error}"));
@@ -150,6 +153,17 @@ impl Runtime {
             p2p,
         ));
         self.transport.install_generation(Arc::clone(&generation));
+        let mut secondary_mirror = None;
+        if let Err(error) = self.start_assigned_identities(|mode, engine| {
+            if self.business_mode(Business::Mirror) == Some(mode) {
+                secondary_mirror = mirror::SecondaryMirror::subscribe(mode, engine);
+            }
+        }) {
+            secondary_mirror = None;
+            tracing::warn!(%error, "副身份启动失败，保留主身份服务及原业务分配");
+            self.set_last_error("副身份未就绪，请检查该账号的设备档案");
+        }
+        let secondary_hotspot = hotspot::SecondaryHotspot::subscribe(self);
         let owner = self.clone();
         let worker_generation = Arc::clone(&generation);
         let handle = match std::thread::Builder::new()
@@ -158,6 +172,8 @@ impl Runtime {
                 owner.run_sdk_business(
                     worker_generation,
                     sdk_events,
+                    secondary_hotspot,
+                    secondary_mirror,
                     receiver,
                     commands,
                     events,
@@ -165,6 +181,7 @@ impl Runtime {
             }) {
             Ok(handle) => handle,
             Err(error) => {
+                self.stop_lan_receiver();
                 let _ = self.engine.stop();
                 self.teardown_active_generation();
                 return Err(error).context("启动 SDK 业务事件线程");
@@ -244,28 +261,28 @@ impl Runtime {
         self: &Arc<Self>,
         generation: Arc<ServiceGeneration>,
         sdk_events: std::sync::mpsc::Receiver<EngineEvent>,
+        mut secondary_hotspot: Option<hotspot::SecondaryHotspot>,
+        secondary_mirror: Option<mirror::SecondaryMirror>,
         local_events: std::sync::mpsc::Receiver<XiaomiServiceMessage>,
         commands: Arc<service_bus::XiaomiServiceCommandBus>,
         events: service_bus::ServiceEventSink,
     ) {
         let stop = generation.stop.clone();
         let sdk_generation = generation.sdk_generation;
-        let Some(routes) = self.engine.routing_handle() else {
+        let Some(_routes) = self.engine.routing_handle() else {
             stop.request_stop();
             self.stop_lan_receiver();
             self.close_service_events(&events, local_events);
             return;
         };
-        let mut remote = super::native_remote::NativeRemotePlans::new(
-            routes.clone(),
-            self.plugin_host.remote_file.clone(),
-        );
+        let mut remote = super::native_remote::NativeRemotePlans::default();
         let mut route_activities = crate::continuity::session::route_activity::RouteActivityRegistry::default();
         crate::services::notify_trans::session_activity::register(&mut route_activities, self.plugin_host.notify_trans.clone());
-        let mut activities = super::native_activity::NativeActivities::new(route_activities, routes.clone());
+        let notification_engine = self.business_engine(crate::host::device_profile::Business::Notification);
+        let mut activities = notification_engine.as_ref().and_then(|engine| engine.routing_handle())
+            .map(|routes| super::native_activity::NativeActivities::new(route_activities, routes));
         let mut attempts = RecentAttempts::default();
         let mut receiver_attempts = reconnect::ReceiverAttempts::default();
-        let mut pending_plans = HashMap::<String, Instant>::new();
         let mut observed_metadata = Vec::new();
         let mut next_cached_connection = Instant::now();
         let mut next_cloud_battery = Instant::now();
@@ -318,7 +335,14 @@ impl Runtime {
                 self.refresh_cloud_batteries(peers.into_iter().collect());
             }
             self.reconcile_ringfind();
-            self.reconcile_hotspot();
+            // 先消费归属引擎的协商状态码，交付回执本身无法区分可重试的拒绝。
+            if let Some(hotspot) = &mut secondary_hotspot {
+                hotspot.poll(self, &generation);
+            }
+            if let Some(mirror) = &secondary_mirror {
+                mirror.poll(self, &generation);
+            }
+            self.reconcile_hotspot(&generation);
             self.auto_connect_sdk_peers(&generation, &snapshot, &mut attempts);
             if Instant::now() >= next_cached_connection {
                 next_cached_connection = Instant::now() + Duration::from_secs(5);
@@ -335,41 +359,20 @@ impl Runtime {
                         plan_id,
                     } => {
                         if plan_id == crate::services::remote_file::orchestrator::ROUTE_PLAN_ID {
-                            if pending_plans.len() < 128 || pending_plans.contains_key(&target_device_id) {
-                                pending_plans
-                                    .entry(target_device_id)
-                                    .or_insert_with(|| Instant::now() + Duration::from_secs(45));
-                            } else {
-                                self.plugin_host.remote_file.record_channel_error(&target_device_id, "远程文件连接计划已满");
-                            }
+                            remote.enqueue(self, target_device_id);
                         }
                     }
                 }
             }
-            pending_plans.retain(|target, deadline| {
-                if let Some(peer) = self.resolve_sdk_peer(target).filter(|peer| {
-                    snapshot.message_center_peers.iter().any(|entry| {
-                        entry.medium == MediumKind::Wlan && entry.peer.short_id == *peer
-                    })
-                }) {
-                    remote.start(&peer.to_string());
-                    false
-                } else if Instant::now() >= *deadline {
-                    self.plugin_host
-                        .remote_file
-                        .record_channel_error(target, "设备未在期限内完成 WLAN 认证");
-                    false
-                } else {
-                    true
-                }
-            });
-            remote.tick();
+            remote.tick(self, &snapshot);
             self.plugin_host.clipboard_stream.expire_fetches();
-            activities.tick(
-                &self.engine,
-                &snapshot,
-                &self.plugin_host.remote_file.local_device_id(),
-            );
+            if let (Some(activities), Some(engine)) = (&mut activities, &notification_engine) {
+                if Arc::ptr_eq(engine, &self.engine) {
+                    activities.tick(engine, &snapshot, &self.plugin_host.notification_id());
+                } else {
+                    activities.tick(engine, &engine.snapshot(), &self.plugin_host.notification_id());
+                }
+            }
             self.plugin_host.flush_outbound();
         }
         stop.request_stop();
@@ -430,8 +433,10 @@ impl Runtime {
                     metadata.device_type,
                 )
                 .capabilities();
+                let mirror = peer_caps.screen_mirror
+                    && self.owns_business(crate::host::device_profile::Business::Mirror);
                 if medium == MediumKind::Wlan {
-                    if peer_caps.screen_mirror && self.plugin_host.is_mirror_relay_enabled() {
+                    if mirror && self.plugin_host.is_mirror_relay_enabled() {
                         tracing::info!(
                             device_type = metadata.device_type,
                             services = metadata.business_services.len(),
@@ -463,37 +468,27 @@ impl Runtime {
                         }
                     }
                 }
-                if !ip.is_empty() && peer_caps.remote_files {
+                if !ip.is_empty() && peer_caps.remote_files
+                    && self.owns_business(crate::host::device_profile::Business::RemoteFile)
+                {
                     self.plugin_host
                         .remote_file
                         .register_peer(&id, &metadata.device_name, &ip);
                 }
-                if !ip.is_empty() && peer_caps.screen_mirror {
+                if !ip.is_empty() && mirror {
                     self.plugin_host.mirror_cast.set_peer_ip(&id, ip.clone());
                 }
-                if peer_caps.hotspot || peer_caps.screen_mirror {
+                if peer_caps.hotspot && self.owns_business(Business::Hotspot) {
+                    self.register_hotspot_services(&id, &metadata);
+                }
+                if mirror {
                     for svc in &metadata.business_services {
                         let bare = svc
                             .service_name
                             .rsplit(':')
                             .next()
                             .unwrap_or(svc.service_name.as_str());
-                        if peer_caps.hotspot
-                            && bare == crate::services::hotspot::HOTSPOT_SERVICE_NAME
-                        {
-                            let full = if svc.service_name.contains(':') {
-                                svc.service_name.clone()
-                            } else if !svc.package_name.trim().is_empty() {
-                                format!("{}:{}", svc.package_name.trim(), svc.service_name)
-                            } else {
-                                crate::services::hotspot::HOTSPOT_FULL_SERVICE_NAME.to_owned()
-                            };
-                            tracing::info!(service = %full, "发现对端宣告个人热点服务");
-                            self.plugin_host.hotspot.record_peer_service(&id, full);
-                        } else if peer_caps.screen_mirror
-                            && bare
-                                == crate::services::mirror::protocol::MIRROR_RECENT_APPS_SERVICE_ID
-                        {
+                        if bare == crate::services::mirror::protocol::MIRROR_RECENT_APPS_SERVICE_ID {
                             let full = if svc.service_name.contains(':') {
                                 svc.service_name.clone()
                             } else if !svc.package_name.trim().is_empty() {
@@ -556,139 +551,31 @@ impl Runtime {
                     }),
                 );
             }
-            EngineEvent::LogicalChannelConfirmed {
-                service_name,
-                trust_level,
-                lease_id,
-                ..
-            } => {
-                let bare = service_name
-                    .rsplit(':')
-                    .next()
-                    .unwrap_or(service_name.as_str());
-                if bare == crate::services::hotspot::HOTSPOT_SERVICE_NAME {
-                    tracing::info!(
-                        %service_name,
-                        trust_level,
-                        lease = ?lease_id.key(),
-                        "热点 WLAN 逻辑通道已确认"
-                    );
-                    return;
+            event if hotspot::is_channel_event(&event) => {
+                if self.owns_business(Business::Hotspot) {
+                    self.consume_hotspot_event(generation, event);
                 }
+                return;
             }
             EngineEvent::LogicalChannelFailed {
-                peer,
                 service_name,
                 trust_level,
                 status,
                 detail,
-                lease_id,
-            } => {
-                let bare = service_name
-                    .rsplit(':')
-                    .next()
-                    .unwrap_or(service_name.as_str());
-                if bare == crate::services::hotspot::HOTSPOT_SERVICE_NAME {
-                    tracing::warn!(
-                        %service_name,
-                        trust_level,
-                        ?status,
-                        %detail,
-                        "热点 WLAN 逻辑通道协商失败，记录诊断并立即对账回退"
-                    );
-                    self.plugin_host.hotspot.record_logical_channel_failure(
-                        &peer.short_id.to_string(),
-                        Some(lease_id.key()),
-                        trust_level,
-                        status,
-                        detail,
-                    );
-                    self.reconcile_hotspot();
-                    return;
-                }
-                if bare == crate::services::mirror::protocol::MIRROR_RECENT_APPS_SERVICE_ID {
-                    tracing::warn!(
-                        %service_name,
-                        trust_level,
-                        ?status,
-                        %detail,
-                        "最近应用 WLAN 逻辑通道协商失败"
-                    );
-                    return;
-                }
-            }
-            EngineEvent::ChannelOpened {
-                service_name,
-                channel_id,
-                lease_id,
                 ..
-            } => {
-                let bare = service_name
-                    .rsplit(':')
-                    .next()
-                    .unwrap_or(service_name.as_str());
-                if bare == crate::services::hotspot::HOTSPOT_SERVICE_NAME {
-                    tracing::info!(
-                        %service_name,
-                        channel_id,
-                        lease = ?lease_id.key(),
-                        "热点数据通道已开启"
-                    );
-                    return;
-                }
+            } if service_name.rsplit(':').next()
+                == Some(crate::services::mirror::protocol::MIRROR_RECENT_APPS_SERVICE_ID) => {
+                tracing::warn!(
+                    %service_name,
+                    trust_level,
+                    ?status,
+                    %detail,
+                    "最近应用 WLAN 逻辑通道协商失败"
+                );
+                return;
             }
-            EngineEvent::ChannelClosed {
-                service_name,
-                channel_id,
-                reason,
-                lease_id,
-                ..
-            } => {
-                let bare = service_name
-                    .rsplit(':')
-                    .next()
-                    .unwrap_or(service_name.as_str());
-                if bare == crate::services::hotspot::HOTSPOT_SERVICE_NAME {
-                    tracing::info!(
-                        %service_name,
-                        channel_id,
-                        ?reason,
-                        lease = ?lease_id.key(),
-                        "热点数据通道已关闭"
-                    );
-                    return;
-                }
-            }
-            EngineEvent::ChannelError {
-                service_name,
-                channel_id,
-                code,
-                detail,
-            } => {
-                let bare = service_name
-                    .rsplit(':')
-                    .next()
-                    .unwrap_or(service_name.as_str());
-                if bare == crate::services::hotspot::HOTSPOT_SERVICE_NAME {
-                    tracing::warn!(
-                        %service_name,
-                        channel_id,
-                        ?code,
-                        %detail,
-                        "热点数据通道发生错误"
-                    );
-                    return;
-                }
-            }
-            EngineEvent::InboundLanFallbackTriggered {
-                peer,
-                wire_service,
-                ..
-            } => {
-                if wire_service == crate::services::mirror::protocol::MIRROR_CAST_FULL_SERVICE_NAME
-                {
-                    self.takeover_lan_mirror_cast_after_p2p_intercept(peer);
-                }
+            event @ EngineEvent::InboundLanFallbackTriggered { .. } => {
+                self.consume_lan_cast_fallback(&self.engine, event);
                 return;
             }
             _ => {}
@@ -716,6 +603,12 @@ impl Runtime {
             .filter(|entry| entry.medium == MediumKind::Ble)
             .map(|entry| entry.peer.short_id.to_string())
             .collect();
+        // 只合并认证在线状态，不把另一身份的可写路由或信任凭据放进主引擎。
+        for engine in self.identities.active_engines() {
+            wlan.extend(engine.snapshot().message_center_peers.into_iter()
+                .filter(|entry| entry.medium == MediumKind::Wlan)
+                .map(|entry| entry.peer.short_id.to_string()));
+        }
         let count = wlan.union(&ble).count();
         if let Ok(mut peers) = generation.peers.write() {
             for (alias, canonical) in &peers.sdk_peer_aliases {
@@ -778,7 +671,7 @@ impl Runtime {
         for candidate in &snapshot.peers {
             if !candidate.supports_automatic_session()
                 || !candidate.matches_account_hash(account.account_hash)
-                || self.lan_receiver.is_local(&candidate.device_id)
+                || self.is_local_identity(&candidate.device_id)
                 || candidate
                     .device_id
                     .eq_ignore_ascii_case(&host.local_device.local_ble_short_id.to_string())

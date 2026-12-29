@@ -177,6 +177,10 @@ pub fn err_internal_code(code: &str) -> &'static str {
             "局域网接收端仍在停止，请稍后重试",
             "The LAN receiver is still stopping. Please try again shortly.",
         ),
+        "other_pc_enrolment_failed" => tr(
+            "无法申请其他电脑证书，请检查账号、网络和已有档案。已有证书不会被覆盖",
+            "Could not enrol Other PC. Check the account, network and existing profile. Existing certificates were not overwritten.",
+        ),
         "macbook_enrolment_failed" => tr(
             "无法完成申请，请检查账号、网络和独立档案状态。已有证书不会被覆盖",
             "Enrolment failed. Check your account, network, and standalone profile. Existing certificates were not overwritten.",

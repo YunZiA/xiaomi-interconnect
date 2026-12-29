@@ -113,7 +113,7 @@ xiaomi-interconnect/
 │   └── platform/                       # Network interfaces, Wi-Fi P2P driver bridge, firewall, virtual input, battery
 ├── docs/
 │   ├── images/                         # Redacted UI screenshots for README (not embedded in binaries)
-│   ├── modules/                        # Core module and architecture technical docs (01–14 + index, Chinese)
+│   ├── modules/                        # Core module and architecture technical docs (01–16 + index, Chinese)
 │   ├── architecture.md / architecture.zh-CN.md # Project architecture (English / Simplified Chinese)
 │   ├── build.md / build.zh-CN.md       # Source build, packaging, and verification (English / Simplified Chinese)
 │   ├── xiaomi_protocol.md              # Reverse-engineered protocol spec and frame formats (Chinese)

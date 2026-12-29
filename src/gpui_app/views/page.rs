@@ -1,9 +1,15 @@
 //! 页面与工作台的协调契约；导航事件不会让页面直接修改工作台字段。
 
 use crate::gpui_app::store::Confirmable;
-use crate::application_api::ClipboardItemView;
+use crate::application_api::{Business, ClipboardItemView, DeviceMode, DeviceProfileState};
 use crate::gpui_app::workspace::SidebarNavItem;
 use gpui::{App, Context, FocusHandle, Render, Window};
+
+/// 主身份仍沿用各页原有的登录和认证提示。副身份未就绪时，该业务的入口不能回退到主身份。
+pub(super) fn available_owner(profile: DeviceProfileState, business: Business) -> Option<DeviceMode> {
+    profile.identity_plan.owner(profile.mode, business)
+        .filter(|&mode| mode == profile.mode || profile.secondary_ready)
+}
 
 #[derive(Clone)]
 pub(crate) enum PageEvent {

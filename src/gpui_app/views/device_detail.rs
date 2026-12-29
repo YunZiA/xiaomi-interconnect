@@ -3,7 +3,7 @@
 use gpui::{div, prelude::*, px, Context, Window};
 
 use super::InterconnectView;
-use crate::application_api::{AppSnapshot, DeviceInfo, HotspotDeviceView};
+use crate::application_api::{AppSnapshot, DeviceCapabilities, DeviceInfo, HotspotDeviceView};
 use crate::gpui_app::components::{
     scroll_view, ClipboardRowScope, FONT_BODY_COMPACT, FONT_CAPTION, RADIUS_CONTROL,
 };
@@ -40,6 +40,7 @@ impl Render for DetailHint {
 
 struct DeviceDetail<'a> {
     device: &'a DeviceInfo,
+    actions: DeviceCapabilities,
     palette: ThemePalette,
     mirroring: bool,
     ringing: bool,
@@ -80,6 +81,7 @@ impl InterconnectView {
         let device_id = device.id.as_str();
         let detail = DeviceDetail {
             device,
+            actions: super::actions::action_capabilities(&snapshot, device),
             palette,
             mirroring: snapshot.is_device_mirroring(device_id, &device.ip_addresses),
             ringing: snapshot
@@ -100,12 +102,16 @@ impl InterconnectView {
             == crate::application_api::DeviceMode::MacBook
             && device.supports_ringfind();
         let has_sessions = !windows.is_empty() || hotspot.is_some() || show_cloud_peer;
-        let recent_apps = snapshot.recent_apps_for_device(device_id);
+        let recent_apps = if !detail.actions.screen_mirror {
+            Vec::new()
+        } else {
+            snapshot.recent_apps_for_device(device_id)
+        };
         let apps_expanded =
             self.recent_apps_expanded && recent_apps.len() > recents::APP_PREVIEW_LIMIT;
         let apps = detail.recent_apps(recent_apps, apps_expanded, &self.recent_apps_sync, cx);
         let show_clips =
-            device.device_capabilities().clipboard_sync || !snapshot.history.is_empty();
+            detail.actions.clipboard_sync || !snapshot.history.is_empty();
         let body = div()
             .w_full()
             .max_w(px(880.0))

@@ -135,7 +135,7 @@ fn lan_receiver_stop_timeout_blocks_replacement_until_cleanup_finishes() {
     let previous = runtime.lan_receiver.engine().unwrap();
     let stop = previous.stop_token().unwrap();
 
-    // 占住旧代次的提交锁，让 SDK 的实际清理线程等待，直到两次启停请求都已返回。
+    // 占住旧代次的提交锁，模拟旧接收端仍在清理，主身份切换也不能提前接管同一档案。
     std::thread::scope(|scope| {
         let (entered, ready) = mpsc::channel();
         let (release, resume) = mpsc::channel();
@@ -156,6 +156,8 @@ fn lan_receiver_stop_timeout_blocks_replacement_until_cleanup_finishes() {
         assert!(runtime.set_lan_receiver(generation, true).is_err());
         assert!(runtime.lan_receiver.engine().is_none());
         assert_eq!(runtime.device_profile_state().lan_receiver, LanReceiverState::Failed);
+        assert!(runtime.set_device_mode(DeviceMode::OtherPc).is_err());
+        assert_eq!(runtime.device_mode(), DeviceMode::XiaomiPc);
         assert!(runtime.lan_receiver.is_local(&id.to_string()));
         assert!(!primary.is_stopped());
         release.send(()).unwrap();

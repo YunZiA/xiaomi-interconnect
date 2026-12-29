@@ -3,6 +3,9 @@
 pub use interconnect_core::driver_api::wifi_p2p::{NetworkAdvancedSettings, WifiDirectMode};
 use serde::{Deserialize, Serialize};
 
+mod identity_plan;
+pub use identity_plan::{Business, IdentityPlan};
+
 /// 只传递渲染结果及本轮展示的校验值。日志不得包含二维码、账号摘要或局域网地址。
 #[derive(Serialize, Deserialize)]
 pub(crate) struct DeviceJoinCode {
@@ -16,7 +19,7 @@ impl std::fmt::Debug for DeviceJoinCode {
     }
 }
 
-/// 平板沿用电脑证书，只改变兼容声明。MacBook 独占证书及协议存储。
+/// 平板沿用电脑证书。MacBook 和其他电脑分别按账号保存独立档案。
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DeviceMode {
@@ -25,6 +28,8 @@ pub enum DeviceMode {
     #[serde(rename = "macbook")]
     MacBook,
     XiaomiPad,
+    /// 与小米电脑的局域网接收端共用类型 21 档案，两种角色不能同时运行。
+    OtherPc,
 }
 
 impl DeviceMode {
@@ -32,6 +37,11 @@ impl DeviceMode {
     pub fn mishare(self) -> MiShareProfile {
         const MOBILE: &str = "com.miui.mishare.connectivity";
         match self {
+            Self::OtherPc => MiShareProfile {
+                app_id: MOBILE,
+                platform_type: 2,
+                target: "com.miui.mishare.connectivity:miLyraShareTransfer",
+            },
             Self::MacBook => MiShareProfile {
                 app_id: "com.xiaomi.hyperConnect",
                 platform_type: 5,
@@ -52,11 +62,17 @@ impl DeviceMode {
         }
     }
 
-    pub fn device_type(self) -> u32 {
+    /// 独立档案必须由用户确认签发，启动和切换只能读取已有证书。
+    pub fn is_independent(self) -> bool {
+        matches!(self, Self::MacBook | Self::OtherPc)
+    }
+
+    pub const fn device_type(self) -> u32 {
         match self {
             Self::XiaomiPc => 4,
             Self::MacBook => 14,
             Self::XiaomiPad => 2,
+            Self::OtherPc => 21,
         }
     }
 
@@ -68,7 +84,7 @@ impl DeviceMode {
     }
 
     pub fn from_device_type(value: u32) -> Option<Self> {
-        [Self::XiaomiPc, Self::MacBook, Self::XiaomiPad]
+        [Self::XiaomiPc, Self::MacBook, Self::XiaomiPad, Self::OtherPc]
             .into_iter()
             .find(|mode| mode.device_type() == value)
     }
@@ -102,11 +118,11 @@ impl TransferPreferences {
     /// macOS 单无线网卡切入手机临时 P2P 组会断开当前路由器与外网，故默认优先使用局域网；
     /// 用户显式调整偏好后，同网与异网均严格遵循已保存开关。
     pub fn defaults(mode: DeviceMode) -> Self {
-        let mac_identity = mode == DeviceMode::MacBook;
+        let lan_default = mode.is_independent();
         Self {
-            prefer_lan: mac_identity || cfg!(target_os = "macos"),
-            prevent_wifi_switch: mac_identity,
-            allow_cross_network: !mac_identity,
+            prefer_lan: lan_default || cfg!(target_os = "macos"),
+            prevent_wifi_switch: lan_default,
+            allow_cross_network: !lan_default,
         }
     }
 
@@ -171,7 +187,7 @@ fn read_preferences<'de, D: serde::Deserializer<'de>>(
 /// 仅反映本地材料是否齐全，未激活的档案必须在切换事务中再次验证。
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum MacBookCredentials {
+pub enum IdentityCredentials {
     #[default]
     SignedOut,
     Missing,
@@ -180,7 +196,7 @@ pub enum MacBookCredentials {
     Ready,
 }
 
-/// 局域网接收是小米电脑的独立副身份，开关按账号保存，不参与主身份切换。
+/// 局域网副接收端开关按账号保存。选择其他电脑作为主身份时暂停副实例，保留开关。
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum LanReceiverState {
@@ -284,17 +300,26 @@ pub struct NetworkDirectSettings {
     macbook: Option<IdentityNetworkSettings>,
     #[serde(deserialize_with = "read_identity_network_settings")]
     pad: Option<IdentityNetworkSettings>,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "read_identity_network_settings")]
+    other_pc: Option<IdentityNetworkSettings>,
 }
 
 impl NetworkDirectSettings {
     /// 读取指定身份生效的单源网络直连配置；未显式配置时返回全平台默认不断网基线。
     pub fn get(&self, mode: DeviceMode) -> IdentityNetworkSettings {
-        self.explicit(mode).unwrap_or_default()
+        let mut settings = self.explicit(mode).unwrap_or_default();
+        // 类型 21 的主、副身份都只走现有 WLAN，旧配置或外部写入也不能开启直连。
+        if mode == DeviceMode::OtherPc {
+            settings.wifi_direct_mode = WifiDirectMode::LanOnly;
+            settings.network_advanced.prefer_lan_when_concurrent = true;
+        }
+        settings
     }
 
     /// 读取指定身份已显式保存的配置；未设置时返回 `None`。
     pub fn explicit(&self, mode: DeviceMode) -> Option<IdentityNetworkSettings> {
         match mode {
+            DeviceMode::OtherPc => self.other_pc,
             DeviceMode::XiaomiPc => self.pc,
             DeviceMode::MacBook => self.macbook,
             DeviceMode::XiaomiPad => self.pad,
@@ -311,6 +336,7 @@ impl NetworkDirectSettings {
 
     fn slot_mut(&mut self, mode: DeviceMode) -> &mut Option<IdentityNetworkSettings> {
         match mode {
+            DeviceMode::OtherPc => &mut self.other_pc,
             DeviceMode::XiaomiPc => &mut self.pc,
             DeviceMode::MacBook => &mut self.macbook,
             DeviceMode::XiaomiPad => &mut self.pad,
@@ -379,6 +405,7 @@ impl NetworkDirectSettings {
             pc: Some(safe),
             macbook: Some(safe),
             pad: Some(safe),
+            other_pc: None,
         }
     }
 }
@@ -567,8 +594,22 @@ impl WifiSelfTestReport {
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 pub struct DeviceProfileState {
     pub mode: DeviceMode,
+    /// 账号、设备身份或业务分配变更都会推进此代次。0 表示尚未取得可绑定的后台快照。
+    #[serde(default)]
+    pub identity_revision: u64,
     pub identity_ready: bool,
-    pub macbook_credentials: MacBookCredentials,
+    #[serde(default)]
+    pub pc_credentials: IdentityCredentials,
+    #[serde(default)]
+    pub identity_plan: IdentityPlan,
+    /// 关闭自定义时沿用原单身份或独立接收开关，不覆盖开关的历史值。
+    #[serde(default)]
+    pub custom_identities: bool,
+    #[serde(default)]
+    pub secondary_ready: bool,
+    pub macbook_credentials: IdentityCredentials,
+    #[serde(default)]
+    pub other_pc_credentials: IdentityCredentials,
     #[serde(default)]
     pub lan_receiver: LanReceiverState,
     #[serde(default)]
@@ -585,8 +626,14 @@ impl Default for DeviceProfileState {
         let network_advanced = NetworkAdvancedSettings::default();
         Self {
             mode: DeviceMode::default(),
+            identity_revision: 0,
             identity_ready: false,
-            macbook_credentials: MacBookCredentials::SignedOut,
+            pc_credentials: IdentityCredentials::SignedOut,
+            identity_plan: IdentityPlan::default(),
+            custom_identities: false,
+            secondary_ready: false,
+            macbook_credentials: IdentityCredentials::SignedOut,
+            other_pc_credentials: IdentityCredentials::SignedOut,
             lan_receiver: LanReceiverState::SignedOut,
             wifi_direct_mode,
             network_advanced,
@@ -604,6 +651,7 @@ impl TransferSettings {
     /// 旧版电脑和平板没有显式偏好时，沿用原来的自动协商行为。
     pub fn explicit(&self, mode: DeviceMode) -> Option<TransferPreferences> {
         match mode {
+            DeviceMode::OtherPc => None,
             DeviceMode::XiaomiPc => self.pc,
             DeviceMode::MacBook => self.macbook,
             DeviceMode::XiaomiPad => self.pad,
@@ -612,6 +660,7 @@ impl TransferSettings {
 
     pub fn set(&mut self, mode: DeviceMode, preferences: TransferPreferences) {
         let slot = match mode {
+            DeviceMode::OtherPc => return,
             DeviceMode::XiaomiPc => &mut self.pc,
             DeviceMode::MacBook => &mut self.macbook,
             DeviceMode::XiaomiPad => &mut self.pad,

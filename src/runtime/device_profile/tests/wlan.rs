@@ -12,7 +12,12 @@ use interconnect_core::sdk::{
 use std::{net::{Ipv4Addr, SocketAddr}, time::Duration};
 
 mod clipboard;
+mod dual_transfer;
 mod lan_receiver;
+mod other_pc_mishare;
+mod other_pc_remote;
+mod secondary_mirror;
+mod secondary_auxiliary;
 
 struct Phone(HostSnapshot, DeviceIdentity);
 
@@ -647,8 +652,8 @@ fn type4_lan_p2p_cast_intercept_triggers_reverse_wlan_takeover_with_debounce() {
         .peer;
 
     // 连续触发两次同网拦截接管：第二次应命中活跃会话与防抖门禁，不重复打断首轮接管。
-    runtime.takeover_lan_mirror_cast_after_p2p_intercept(peer_identity.clone());
-    runtime.takeover_lan_mirror_cast_after_p2p_intercept(peer_identity.clone());
+    runtime.takeover_lan_mirror_cast_after_p2p_intercept(&runtime.engine, peer_identity.clone());
+    runtime.takeover_lan_mirror_cast_after_p2p_intercept(&runtime.engine, peer_identity.clone());
 
     let first_packet = cast_rx
         .recv_timeout(Duration::from_secs(10))
@@ -676,7 +681,7 @@ fn type4_lan_p2p_cast_intercept_triggers_reverse_wlan_takeover_with_debounce() {
             },
         )
         .unwrap();
-    runtime.takeover_lan_mirror_cast_after_p2p_intercept(peer_identity.clone());
+    runtime.takeover_lan_mirror_cast_after_p2p_intercept(&runtime.engine, peer_identity.clone());
     assert!(!runtime
         .plugin_host
         .cast
@@ -684,7 +689,7 @@ fn type4_lan_p2p_cast_intercept_triggers_reverse_wlan_takeover_with_debounce() {
 
     // 切换到 MacBook 身份后，反向接管同样应直接忽略。
     runtime.set_device_mode(DeviceMode::MacBook).unwrap();
-    runtime.takeover_lan_mirror_cast_after_p2p_intercept(peer_identity);
+    runtime.takeover_lan_mirror_cast_after_p2p_intercept(&runtime.engine, peer_identity);
     assert!(!runtime
         .plugin_host
         .cast
@@ -771,7 +776,7 @@ fn type4_lan_p2p_cast_takeover_recovers_after_peer_aborts_first_attempt_during_p
         .peer;
 
     // 1. 第 1 次同网 52020 拦截触发反向接管，手机拆掉首条反向通道。
-    runtime.takeover_lan_mirror_cast_after_p2p_intercept(peer_identity.clone());
+    runtime.takeover_lan_mirror_cast_after_p2p_intercept(&runtime.engine, peer_identity.clone());
     let (first_attempt, _) = cast_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("首轮反向接管应经 WLAN 发出 OPEN_MIRROR_SCREEN");
@@ -787,7 +792,7 @@ fn type4_lan_p2p_cast_takeover_recovers_after_peer_aborts_first_attempt_during_p
     {
         std::thread::sleep(Duration::from_millis(10));
     }
-    runtime.takeover_lan_mirror_cast_after_p2p_intercept(peer_identity);
+    runtime.takeover_lan_mirror_cast_after_p2p_intercept(&runtime.engine, peer_identity);
 
     // 3. 桌面端不得吞掉第 2 次拦截，应在尾随静默后建立新 WLAN cast 通道重发 OPEN_MIRROR_SCREEN。
     let (second_attempt, second_packet) = cast_rx
