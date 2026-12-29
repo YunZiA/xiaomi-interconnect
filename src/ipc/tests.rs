@@ -132,6 +132,54 @@ async fn direct_send_ipc_rejects_stale_or_implicit_consent_before_opening_files(
 }
 
 #[tokio::test]
+async fn unlock_phone_ipc_validates_target_and_routes_through_mirror_rpc() {
+    use crate::ipc::protocol::mirror_rpc;
+
+    let harness = IpcTestHarness::start().await;
+    harness.runtime.set_mirror_relay_enabled(true).unwrap();
+
+    assert_eq!(
+        harness.client.mirror().unlock_phone("   ".into()).await,
+        Err(AppError::InvalidInput)
+    );
+    assert_eq!(
+        harness
+            .ipc
+            .call_async(mirror_rpc::UnlockPhone {
+                device: "nonexistent-device".into(),
+            })
+            .await,
+        Err(AppError::DeviceOffline)
+    );
+    assert_eq!(
+        harness
+            .ipc
+            .call_async(mirror_rpc::UnlockPhone {
+                device: "default".into(),
+            })
+            .await,
+        Err(AppError::UnsupportedDevice)
+    );
+
+    // 切换至平板身份后，跨端解锁入口应立即返回 UnsupportedDevice，不进入离线设备查找。
+    harness
+        .client
+        .settings()
+        .set_device_mode(crate::application_api::DeviceMode::XiaomiPad)
+        .await
+        .unwrap();
+    assert_eq!(
+        harness
+            .ipc
+            .call_async(mirror_rpc::UnlockPhone {
+                device: "nonexistent-device".into(),
+            })
+            .await,
+        Err(AppError::UnsupportedDevice)
+    );
+}
+
+#[tokio::test]
 async fn device_profile_ipc_keeps_network_consent_scoped_and_never_enrols_on_switch() {
     use crate::application_api::{
         DeviceMode, LanReceiverState, IdentityCredentials, TransferPreferences, WifiDirectMode,

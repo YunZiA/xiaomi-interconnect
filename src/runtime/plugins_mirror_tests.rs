@@ -312,8 +312,8 @@ mod tests {
                 .encode();
             let hs_replies = host.dispatch("com.xiaomi.mirror:cast", peer_id, &hs);
             assert_eq!(hs_replies.len(), 3);
-            assert_eq!(hs_replies[0][0], msg_type::TRUST);
-            assert_eq!(hs_replies[1][0], msg_type::HANDSHAKE);
+            assert_eq!(hs_replies[0][0], msg_type::HANDSHAKE);
+            assert_eq!(hs_replies[1][0], msg_type::TRUST);
             assert_eq!(hs_replies[2][0], msg_type::SCREEN_ACTION);
             let on_create = MirrorCastMessage::ScreenConfigurationChanged(Box::new(
                 ProtoScreenConfigurationChanged {

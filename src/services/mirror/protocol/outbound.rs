@@ -285,9 +285,9 @@ impl MirrorCastChannelService {
         out
     }
 
-    /// 构造并入队 `com.xiaomi.mirror:cast` 连接建立时的两条初始化消息（对应 Mac `LiveScreenConnectionSession.connected(to:)`）：
+    /// 构造并入队 `com.xiaomi.mirror:cast` 连接建立时的初始化消息（对应 Mac `LiveScreenConnectionSession.connected(to:)`）：
     /// 1. `ProtoScreenAction` (`openMirrorScrren`: `session_id = now_ms`, `action = OPEN_MIRROR_SCREEN(4)`)
-    /// 2. `ProtoTrust` (`queryPhoneAuthStatus`: `statusAction { authFeatures: [1] }`)
+    /// 2. 接收端握手、Trust 状态查询与屏幕参数，顺序由统一的 bootstrap 构造器维护。
     pub fn queue_initiate_mirror(&self, session_id: u64) -> Vec<Vec<u8>> {
         let effective_session_id = if session_id <= 1 {
             std::time::SystemTime::now()
@@ -303,8 +303,8 @@ impl MirrorCastChannelService {
             0,
             0,
         ));
-        let trust_query = MirrorCastMessage::Trust(ProtoTrust::query_phone_auth_status());
-        let frames = vec![open_mirror.encode(), trust_query.encode()];
+        let mut frames = vec![open_mirror.encode()];
+        frames.extend(self.build_sink_bootstrap_frames());
         self.outbound.with(|q| {
             for f in &frames {
                 q.push_back(f.clone());

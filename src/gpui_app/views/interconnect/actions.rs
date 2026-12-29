@@ -20,6 +20,20 @@ pub(super) fn action_capabilities(snapshot: &AppSnapshot, device: &DeviceInfo) -
     capabilities
 }
 
+/// 统一判定指定设备当前是否允许展示跨端解锁入口：
+/// 要求设备在线、对端支持手机解锁、投屏业务可用，且投屏归属身份支持跨端解锁（仅小米电脑与 MacBook）。
+pub(super) fn can_unlock_phone(
+    snapshot: &AppSnapshot,
+    device: &DeviceInfo,
+    actions: DeviceCapabilities,
+) -> bool {
+    device.connected()
+        && device.supports_phone_unlock()
+        && actions.screen_mirror
+        && available_owner(snapshot.device_profile, Business::Mirror)
+            .is_some_and(DeviceMode::supports_phone_unlock)
+}
+
 impl InterconnectView {
     pub(crate) fn toggle_device_ring(
         &mut self,
@@ -342,6 +356,60 @@ impl InterconnectView {
                             Locale::EnUs => format!("Open {app_label}"),
                         };
                         this.report_error(&action, err, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 从电脑端明确请求手机解锁。该动作只在用户点击入口后发送认证请求。
+    pub(crate) fn unlock_phone(
+        &mut self,
+        device_id: String,
+        device_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let key = device_id.trim().to_ascii_uppercase();
+        if !self.unlocking_devices.insert(key.clone()) {
+            self.show_toast(
+                tr(
+                    "该设备已有解锁请求正在处理",
+                    "An unlock request is already in progress",
+                ),
+                cx,
+            );
+            return;
+        }
+        self.show_toast(
+            match current_locale() {
+                Locale::ZhCn => format!("正在请求解锁「{device_name}」，请在设备上确认…"),
+                Locale::EnUs => format!("Requesting unlock for {device_name}…"),
+            },
+            cx,
+        );
+        cx.notify();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let result = client.mirror().unlock_phone(device_id).await;
+            let _ = this.update(cx, |this, cx| {
+                this.unlocking_devices.remove(&key);
+                this.refresh_now(Domain::Mirror, cx);
+                match result {
+                    Ok(()) => this.show_toast(
+                        match current_locale() {
+                            Locale::ZhCn => format!("已解锁「{device_name}」"),
+                            Locale::EnUs => format!("{device_name} unlocked"),
+                        },
+                        cx,
+                    ),
+                    Err(error) => {
+                        let action = match current_locale() {
+                            Locale::ZhCn => format!("解锁「{device_name}」"),
+                            Locale::EnUs => format!("Unlock {device_name}"),
+                        };
+                        this.report_error(&action, error, cx);
                     }
                 }
                 cx.notify();

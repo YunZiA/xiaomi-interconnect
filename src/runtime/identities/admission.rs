@@ -18,6 +18,7 @@ const SERVICES: &[(Business, &str)] = &[
     (Business::Mirror, "miHandoff"),
     (Business::Mirror, "aiAction"),
     (Business::Mirror, "com.xiaomi.mirror:RecentApps"),
+    (Business::Mirror, crate::services::trust_service::SERVICE),
 ];
 
 pub(in crate::runtime) fn filter_advertisement(
@@ -29,6 +30,7 @@ pub(in crate::runtime) fn filter_advertisement(
         match s.service_name.as_str() {
             "universalClipboard" | "UniversalClipboard" => clipboard_enabled && owns(Business::Clipboard),
             "cast" | "miplayService" | "RecentApps" => owns(Business::Mirror),
+            "mitrustservice" => owns(Business::Mirror) && mode.supports_phone_unlock(),
             "notifi_trans" | "NotificationTrans" => owns(Business::Notification),
             "shared_channel" => owns(Business::Ring),
             "LyraAccountApService" => owns(Business::Hotspot),
@@ -61,7 +63,12 @@ pub(super) fn register(
     let owns = |business| runtime.business_mode(business) == Some(mode);
     for &(business, name) in SERVICES {
         if owns(business) {
-            registry.register_shared_handler(&runtime.plugin_host.registry, name, enabled(config, business))?;
+            let service_enabled = if name == crate::services::trust_service::SERVICE {
+                enabled(config, business) && mode.supports_phone_unlock()
+            } else {
+                enabled(config, business)
+            };
+            registry.register_shared_handler(&runtime.plugin_host.registry, name, service_enabled)?;
         }
     }
     if owns(Business::Mirror) {
@@ -107,9 +114,12 @@ impl Runtime {
         let additional = self.identities.active_engines();
         for &(business, name) in SERVICES {
             let active = enabled(config, business);
-            // 兼容原单身份开关对辅助服务的行为。
+            // 兼容原单身份开关对辅助服务的行为；OtherPc 身份绝不启用 mitrustservice。
             let primary_active = owns(business) && match business {
                 Business::RemoteFile | Business::Hotspot | Business::Ring => true,
+                Business::Mirror if name == crate::services::trust_service::SERVICE => {
+                    primary.supports_phone_unlock()
+                }
                 Business::Mirror if name.ends_with(":RecentApps") => true,
                 _ => active,
             };

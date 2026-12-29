@@ -190,4 +190,20 @@ impl MirrorApi<'_> {
             })
             .await
     }
+
+    /// 请求手机显示系统解锁界面并完成跨端认证。
+    pub(crate) async fn unlock_phone(&self, device: String) -> AppResult<()> {
+        if device.trim().is_empty() {
+            return Err(AppError::InvalidInput);
+        }
+        if let Some(ipc) = self.0.ipc_client() {
+            return ipc.call_async(mirror_rpc::UnlockPhone { device }).await;
+        }
+        self.0
+            .run(move |rt| {
+                rt.unlock_phone(&device)?;
+                Ok(())
+            })
+            .await
+    }
 }

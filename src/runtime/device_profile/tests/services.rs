@@ -380,12 +380,14 @@ fn advertised_business_services_match_registry_profiles_and_no_p2p_invariants() 
         assert!(!profile.allow_p2p_upgrade);
     }
 
-    // 身份在 XiaomiPc (4) <-> MacBook (14) <-> XiaomiPc (4) 之间切换后，
-    // 类型 4 证书文件、mitrustservice 身份门禁与 cast 同网 52020 回落不变量保持不变。
+    // 身份在 XiaomiPc (4) <-> MacBook (14) <-> XiaomiPad (2) <-> XiaomiPc (4) 之间切换后，
+    // 类型 4 证书文件、mitrustservice 跨端解锁服务（仅电脑/MacBook 启用且仍忽略 MRM）与 cast 同网 52020 回落不变量保持不变。
     assert!(registry.is_enabled(crate::services::trust_service::SERVICE));
     runtime.set_device_mode(DeviceMode::MacBook).unwrap();
-    assert!(!registry.is_enabled(crate::services::trust_service::SERVICE));
+    assert!(registry.is_enabled(crate::services::trust_service::SERVICE));
     assert!(registry.is_enabled(crate::services::upgrade_continuity::SERVICE));
+    runtime.set_device_mode(DeviceMode::XiaomiPad).unwrap();
+    assert!(!registry.is_enabled(crate::services::trust_service::SERVICE));
     runtime.set_device_mode(DeviceMode::XiaomiPc).unwrap();
     assert!(registry.is_enabled(crate::services::trust_service::SERVICE));
     assert_eq!(std::fs::read(&pc_identity_path).unwrap(), pc_identity_bytes);

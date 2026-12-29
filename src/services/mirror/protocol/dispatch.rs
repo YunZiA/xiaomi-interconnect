@@ -1,6 +1,7 @@
 //! 入站控制帧分发及屏幕会话状态转换。
 
 use super::*;
+use tracing::warn;
 
 struct DisplayChanged<'a>(&'a MirrorCastChannelService);
 impl Drop for DisplayChanged<'_> {
@@ -58,6 +59,65 @@ pub(crate) fn classify_screen_config(configuration: i32) -> ScreenConfigKind {
 }
 
 impl MirrorCastChannelService {
+    /// 将显式解锁推进到 AuthAction，并把同一认证会话号原子记录在请求槽中。
+    /// 普通投屏没有解锁请求，因此不会进入此方法。
+    fn append_unlock_auth(
+        &self,
+        peer_id: &str,
+        sender: Option<&interconnect_core::sdk::ChannelSender>,
+        method: i32,
+        min_strength: u32,
+        replies: &mut Vec<Vec<u8>>,
+    ) {
+        let extras = serde_json::json!({
+            "externalCall": false,
+            "remoteSideTitle": self.current_local_device_name(),
+            "cancelIsTimeout": true,
+        })
+        .to_string();
+        let auth_trust = ProtoTrust::auth_unlock(method, min_strength, true, extras, true);
+        if !self.mark_unlock_auth_sent(peer_id, auth_trust.session_id, method) {
+            return;
+        }
+        let message = MirrorCastMessage::Trust(auth_trust);
+        let frame = message.encode();
+        if let Some(sender) = sender {
+            if sender.is_open() {
+                replies.push(frame);
+            } else {
+                self.complete_unlock_request(peer_id, UNLOCK_CODE_ROUTE_FAILED);
+            }
+        } else {
+            self.queue_message_for(peer_id, &message);
+        }
+    }
+
+    /// 发送官方状态重查。能力尚未探测完成、绑定成功或 VerifyEvent 成功后都必须重新等待 StatusEvent。
+    fn append_unlock_status_refresh(
+        &self,
+        peer_id: &str,
+        sender: Option<&interconnect_core::sdk::ChannelSender>,
+        replies: &mut Vec<Vec<u8>>,
+    ) -> bool {
+        let status = ProtoTrust::query_phone_unlock_status();
+        if !self.refresh_unlock_status(peer_id, status.session_id) {
+            return false;
+        }
+        let message = MirrorCastMessage::Trust(status);
+        let frame = message.encode();
+        if let Some(sender) = sender {
+            if sender.is_open() {
+                replies.push(frame);
+            } else {
+                self.complete_unlock_request(peer_id, UNLOCK_CODE_ROUTE_FAILED);
+                return false;
+            }
+        } else {
+            self.queue_message_for(peer_id, &message);
+        }
+        true
+    }
+
     /// 处理 mirror:cast 通道中连续的一帧或多帧 MessageConvert。
     pub fn handle_channel_payload(&self, peer_id: &str, payload: &[u8]) -> Result<Vec<Vec<u8>>> {
         self.handle_payload_with_sender(peer_id, payload, None, false)
@@ -164,6 +224,11 @@ impl MirrorCastChannelService {
             let mut sessions = self.sessions.write()?;
             if let Some(sender) = sender {
                 if !sender.is_open() {
+                    debug!(
+                        peer = trace::anonymous(peer_id),
+                        ?signaling_lease,
+                        "忽略已关闭的妙享信令租约入站帧"
+                    );
                     return Ok(Vec::new());
                 }
                 let entry =
@@ -176,6 +241,12 @@ impl MirrorCastChannelService {
                             ..Default::default()
                         });
                 if !entry.bind_signaling_lease(sender) {
+                    debug!(
+                        peer = trace::anonymous(peer_id),
+                        ?signaling_lease,
+                        current_lease = ?entry.signaling_lease_key(),
+                        "忽略非当前妙享信令租约入站帧"
+                    );
                     return Ok(Vec::new());
                 }
                 if let MirrorCastMessage::Handshake(hs) = &msg {
@@ -221,8 +292,8 @@ impl MirrorCastChannelService {
                     entry.app_version = hs.app_version;
                     entry.capabilities = hs.capabilities;
                 }
-                // 依次回复信任查询（LiveScreenTrustManager.queryPhoneAuthStatus）、
-                // PC 握手（CommonMessageHandler.java:691–694）与 SyncScreenInfo。
+                // 依次回复 PC 握手（CommonMessageHandler.java:691–694）、
+                // 信任查询（LiveScreenTrustManager.queryPhoneAuthStatus）与 SyncScreenInfo。
                 replies.extend(self.build_sink_bootstrap_frames());
             }
             MirrorCastMessage::DeviceInfo(info) => {
@@ -656,14 +727,81 @@ impl MirrorCastChannelService {
                 }
             }
             MirrorCastMessage::Trust(trust) => {
+                if let Some(auth_event) = trust.auth_event.as_ref() {
+                    if auth_event.feature == 1
+                        && self.unlock_request_pending_for_auth(peer_id, trust.session_id)
+                    {
+                        info!(
+                            peer = trace::anonymous(peer_id),
+                            session_id = trust.session_id,
+                            code = auth_event.code,
+                            "收到显式跨端解锁认证结果"
+                        );
+                        self.complete_unlock_request(peer_id, auth_event.code);
+                    }
+                    return Ok(replies);
+                }
+                if let Some(bind_event) = trust.bind_event.as_ref() {
+                    if bind_event.feature == 1
+                        && !bind_event.unbind
+                        && self.unlock_request_pending_for_bind(peer_id, trust.session_id)
+                    {
+                        info!(
+                            peer = trace::anonymous(peer_id),
+                            session_id = trust.session_id,
+                            code = bind_event.code,
+                            "收到显式跨端解锁绑定结果"
+                        );
+                        if bind_event.code == 0 {
+                            if self.complete_unlock_bind(peer_id)
+                                && !self.append_unlock_status_refresh(peer_id, sender, &mut replies)
+                            {
+                                self.complete_unlock_request(peer_id, UNLOCK_CODE_NOT_READY);
+                            }
+                        } else {
+                            self.complete_unlock_request(peer_id, bind_event.code);
+                        }
+                    } else {
+                        debug!(
+                            peer = trace::anonymous(peer_id),
+                            session_id = trust.session_id,
+                            feature = bind_event.feature,
+                            code = bind_event.code,
+                            "忽略不属于当前显式解锁请求的跨端绑定结果"
+                        );
+                    }
+                    return Ok(replies);
+                }
                 if let Some(verify_event) = trust.verify_event.as_ref() {
-                    debug!(
-                        peer = trace::anonymous(peer_id),
-                        session_id = trust.session_id,
-                        feature = verify_event.feature,
-                        code = verify_event.code,
-                        "收到投屏 Trust 验证结果事件"
-                    );
+                    if verify_event.feature == 1
+                        && self.unlock_request_pending_for_verify(peer_id, trust.session_id)
+                    {
+                        info!(
+                            peer = trace::anonymous(peer_id),
+                            session_id = trust.session_id,
+                            code = verify_event.code,
+                            "收到显式跨端解锁验证结果"
+                        );
+                        if verify_event.code == 0 {
+                            // 官方流程在 VerifyEvent 成功后重新查询状态，等待新的
+                            // StatusEvent 确认 compatibility/risk 已恢复，再发送 AuthAction。
+                            if self.complete_unlock_verify(peer_id)
+                                && !self.append_unlock_status_refresh(peer_id, sender, &mut replies)
+                            {
+                                self.complete_unlock_request(peer_id, UNLOCK_CODE_NOT_READY);
+                            }
+                        } else {
+                            self.complete_unlock_request(peer_id, verify_event.code);
+                        }
+                    } else {
+                        debug!(
+                            peer = trace::anonymous(peer_id),
+                            session_id = trust.session_id,
+                            feature = verify_event.feature,
+                            code = verify_event.code,
+                            "忽略不属于当前显式解锁请求的 Trust 验证结果"
+                        );
+                    }
                     return Ok(replies);
                 }
                 let Some(status_event) = trust.status_event.as_ref() else {
@@ -675,70 +813,208 @@ impl MirrorCastChannelService {
                     );
                     return Ok(replies);
                 };
+                if trust.message_type != 1 || trust.session_id == 0 {
+                    debug!(
+                        peer = trace::anonymous(peer_id),
+                        message_type = trust.message_type,
+                        session_id = trust.session_id,
+                        "忽略不符合官方状态事件契约的投屏 Trust 消息"
+                    );
+                    return Ok(replies);
+                }
+
+                // 官方 Java 解析器会把缺失的 auth 子消息视为空状态并判定为无效。
+                // 普通投屏仍静默忽略，显式解锁则先吸收 `-2000` (CODE_AUTH_SETTING_ONLY) 预推事件。
+                let unlock_pending = self.unlock_request_pending_for_status(peer_id, trust.session_id);
+                if status_event.code == -2000 {
+                    debug!(
+                        peer = trace::anonymous(peer_id),
+                        session_id = trust.session_id,
+                        "收到跨端解锁开关预推状态(-2000)，继续等待完整状态事件"
+                    );
+                    return Ok(replies);
+                }
+                if status_event.code == 256 {
+                    if unlock_pending
+                        && !self.append_unlock_status_refresh(peer_id, sender, &mut replies)
+                    {
+                        self.complete_unlock_request(peer_id, UNLOCK_CODE_NOT_READY);
+                    }
+                    return Ok(replies);
+                }
                 let Some(auth) = status_event.auth.as_ref() else {
                     debug!(
                         peer = trace::anonymous(peer_id),
                         session_id = trust.session_id,
                         "忽略缺少 auth 状态的投屏 Trust 消息"
                     );
+                    if unlock_pending {
+                        self.complete_unlock_request(peer_id, UNLOCK_CODE_UNSUPPORTED);
+                    }
                     return Ok(replies);
                 };
-                if trust.message_type != 1 || trust.session_id == 0 || !auth.features.contains(&1) {
+                if !auth.features.contains(&1) {
                     debug!(
                         peer = trace::anonymous(peer_id),
                         message_type = trust.message_type,
                         session_id = trust.session_id,
                         auth_features = ?auth.features,
-                        "忽略不符合官方状态事件契约的投屏 Trust 消息"
+                        "忽略不包含解锁能力的投屏 Trust 状态"
                     );
+                    if unlock_pending {
+                        self.complete_unlock_request(peer_id, UNLOCK_CODE_UNSUPPORTED);
+                    }
                     return Ok(replies);
                 }
 
-                // 仅在手机处于锁屏状态时发送一次 VerifyAction；已解锁状态或同一锁屏周期内重推均不触发弹窗。
-                let should_verify = {
-                    let mut sessions = self.sessions.write()?;
-                    let entry = sessions.entry(peer_id.to_string()).or_insert_with(|| {
-                        MirrorCastPeerSession {
-                            peer_id: peer_id.to_string(),
-                            peer_ip: self.peer_ip(peer_id),
-                            ..Default::default()
-                        }
-                    });
-                    if entry.signaling_lease_key() != signaling_lease
-                        || sender.is_some_and(|sender| !sender.is_open())
-                    {
-                        false
-                    } else if status_event.local_keyguard_status == 0 {
-                        entry.trust_verify_pending_for_lock = false;
-                        entry.last_trust_status_session = Some(trust.session_id);
-                        debug!(
-                            peer = trace::anonymous(peer_id),
-                            session_id = trust.session_id,
-                            "手机未处于锁屏状态，跳过发送投屏 VerifyAction"
-                        );
-                        return Ok(replies);
-                    } else if !entry.trust_verify_pending_for_lock
-                        && entry.last_trust_status_session != Some(trust.session_id)
-                    {
-                        entry.trust_verify_pending_for_lock = true;
-                        entry.last_trust_status_session = Some(trust.session_id);
-                        true
-                    } else {
-                        entry.last_trust_status_session = Some(trust.session_id);
-                        false
-                    }
-                };
-                if should_verify {
-                    let verify = ProtoTrust::verify_auth_status(auth.local_risk);
-                    info!(
-                        peer = trace::anonymous(peer_id),
-                        status_session_id = trust.session_id,
-                        verify_session_id = verify.session_id,
-                        risk = auth.local_risk,
-                        "按官方 Trust 状态响应发送 VerifyAction"
-                    );
-                    replies.push(MirrorCastMessage::Trust(verify).encode());
+                // 普通投屏只读取 Trust 状态，不把状态响应升级为跨端解锁请求。
+                // `VerifyAction.unlock_ui = true` 会直接拉起手机锁屏密码界面，只有
+                // 用户明确发起跨端解锁时才允许走该流程。
+                debug!(
+                    peer = trace::anonymous(peer_id),
+                    session_id = trust.session_id,
+                    status_code = status_event.code,
+                    local_keyguard_status = status_event.local_keyguard_status,
+                    remote_keyguard_status = status_event.remote_keyguard_status,
+                    features = ?auth.features,
+                    support_version = auth.support_version,
+                    compatibility = auth.compatibility,
+                    enable_status = auth.enable_status,
+                    bind_status = auth.bind_status,
+                    local_risk = auth.local_risk,
+                    remote_risk = auth.remote_risk,
+                    methods = ?auth.methods,
+                    "收到投屏 Trust 状态，普通投屏不发起跨端身份认证"
+                );
+                if !unlock_pending {
+                    return Ok(replies);
                 }
+
+                if status_event.code != 0 || auth.support_version < 2 {
+                    warn!(
+                        status = status_event.code,
+                        count = auth.methods.len() as u64,
+                        "显式解锁状态不满足认证前置条件"
+                    );
+                    self.complete_unlock_request(peer_id, UNLOCK_CODE_UNSUPPORTED);
+                    return Ok(replies);
+                }
+
+                // compatibility=6 表示本机或对端能力尚未完成测试。官方先重新发送
+                // StatusAction 等待能力探测完成，不能把该状态直接升级为密码认证。
+                if auth.compatibility == 6 {
+                    debug!(
+                        peer = trace::anonymous(peer_id),
+                        session_id = trust.session_id,
+                        support_version = auth.support_version,
+                        compatibility = auth.compatibility,
+                        methods = ?auth.methods,
+                        "显式解锁状态能力尚未探测完成，重新查询 StatusEvent"
+                    );
+                    if !self.append_unlock_status_refresh(peer_id, sender, &mut replies) {
+                        self.complete_unlock_request(peer_id, UNLOCK_CODE_UNSUPPORTED);
+                    }
+                    return Ok(replies);
+                }
+                if auth.compatibility != 0 {
+                    warn!(
+                        status = auth.compatibility,
+                        "显式解锁状态 compatibility 非零"
+                    );
+                    self.complete_unlock_request(peer_id, UNLOCK_CODE_UNSUPPORTED);
+                    return Ok(replies);
+                }
+
+                // 对齐官方 U0.java:460：local_keyguard_status == 0 && remote_keyguard_status == 0
+                // 才表示手机与桌面端锁屏凭据均就绪（1 = 无锁屏密码，2 = 重启 BFU 未首次解锁）。
+                if status_event.local_keyguard_status != 0
+                    || status_event.remote_keyguard_status != 0
+                {
+                    warn!(
+                        status = if status_event.local_keyguard_status != 0 {
+                            status_event.local_keyguard_status
+                        } else {
+                            status_event.remote_keyguard_status
+                        },
+                        "手机或本机锁屏认证状态未就绪"
+                    );
+                    self.complete_unlock_request(peer_id, UNLOCK_CODE_NOT_READY);
+                    return Ok(replies);
+                }
+
+                let method = auth
+                    .methods
+                    .iter()
+                    .filter_map(|method| match method.method {
+                        5 if !auth.remote_finger_locked => Some((5i32, method.strength)),
+                        4 => Some((4i32, method.strength)),
+                        _ => None,
+                    })
+                    .max_by_key(|(method, strength)| (*method == 5, *strength));
+                let Some((method, min_strength)) = method else {
+                    warn!(
+                        status = status_event.code,
+                        count = auth.methods.len() as u64,
+                        "显式解锁缺少可用的认证方式"
+                    );
+                    self.complete_unlock_request(peer_id, UNLOCK_CODE_UNSUPPORTED);
+                    return Ok(replies);
+                };
+
+                // 未绑定或需重绑时先触发 BindAction，待手机端确认并刷新 StatusEvent 后再认证。
+                if auth.bind_status != 0 {
+                    if self.unlock_request_bind_completed(peer_id) {
+                        self.complete_unlock_request(peer_id, UNLOCK_CODE_NOT_READY);
+                        return Ok(replies);
+                    }
+                    let reason = if auth.bind_status == 1 {
+                        0
+                    } else {
+                        auth.bind_status
+                    };
+                    let not_check_setting = auth.enable_status == -1;
+                    let bind = ProtoTrust::bind_unlock(reason, true, not_check_setting);
+                    if !self.mark_unlock_bind_sent(peer_id, bind.session_id) {
+                        return Ok(replies);
+                    }
+                    let message = MirrorCastMessage::Trust(bind);
+                    let frame = message.encode();
+                    if let Some(sender) = sender {
+                        if sender.is_open() {
+                            replies.push(frame);
+                        } else {
+                            self.complete_unlock_request(peer_id, UNLOCK_CODE_ROUTE_FAILED);
+                        }
+                    } else {
+                        self.queue_message_for(peer_id, &message);
+                    }
+                    return Ok(replies);
+                }
+
+                if auth.local_risk != 0 || auth.remote_risk != 0 {
+                    if self.unlock_request_verify_completed(peer_id) {
+                        self.complete_unlock_request(peer_id, UNLOCK_CODE_NOT_READY);
+                        return Ok(replies);
+                    }
+                    let verify = ProtoTrust::verify_auth_status(auth.local_risk);
+                    if !self.mark_unlock_verify_sent(peer_id, verify.session_id) {
+                        return Ok(replies);
+                    }
+                    let message = MirrorCastMessage::Trust(verify);
+                    let frame = message.encode();
+                    if let Some(sender) = sender {
+                        if sender.is_open() {
+                            replies.push(frame);
+                        } else {
+                            self.complete_unlock_request(peer_id, UNLOCK_CODE_ROUTE_FAILED);
+                        }
+                    } else {
+                        self.queue_message_for(peer_id, &message);
+                    }
+                    return Ok(replies);
+                }
+
+                self.append_unlock_auth(peer_id, sender, method, min_strength, &mut replies);
             }
             MirrorCastMessage::RecentApps(recent) => {
                 let _ = self.apply_recent_apps_response(peer_id, &recent);

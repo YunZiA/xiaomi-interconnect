@@ -510,6 +510,7 @@ fn device_types_gate_hub_toolbar_and_detail_actions(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("device-mirror-0").is_some());
     assert!(cx.debug_bounds("device-send-0").is_some());
     assert!(cx.debug_bounds("device-ring-0").is_some());
+    assert!(cx.debug_bounds("device-unlock-0").is_some());
 
     // 选中 PC：保留传文件与响铃，不展示投屏。
     let pc_img = cx.debug_bounds("device-image-2").unwrap();
@@ -519,6 +520,7 @@ fn device_types_gate_hub_toolbar_and_detail_actions(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("device-mirror-2").is_none());
     assert!(cx.debug_bounds("device-ring-2").is_some());
     assert!(cx.debug_bounds("device-send-2").is_some());
+    assert!(cx.debug_bounds("device-unlock-2").is_none());
 
     // 选中电视：无可用快捷操作，不渲染空白工具条。
     let tv_img = cx.debug_bounds("device-image-3").unwrap();
@@ -536,6 +538,7 @@ fn device_types_gate_hub_toolbar_and_detail_actions(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("dev-detail-send-file-btn").is_some());
     assert!(cx.debug_bounds("dev-detail-remote-files-btn").is_some());
     assert!(cx.debug_bounds("dev-detail-ring-btn").is_some());
+    assert!(cx.debug_bounds("dev-detail-unlock-btn").is_some());
     assert!(cx.debug_bounds("dev-detail-recent-apps").is_some());
 
     // 平板详情：不展示手机热点，其余投屏/文件/响铃/最近应用均保留。
@@ -548,6 +551,7 @@ fn device_types_gate_hub_toolbar_and_detail_actions(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("dev-detail-send-file-btn").is_some());
     assert!(cx.debug_bounds("dev-detail-remote-files-btn").is_some());
     assert!(cx.debug_bounds("dev-detail-ring-btn").is_some());
+    assert!(cx.debug_bounds("dev-detail-unlock-btn").is_some());
     assert!(cx.debug_bounds("dev-detail-recent-apps").is_some());
 
     // PC 详情：保留传文件与响铃，隐藏投屏、热点、远程文件与最近应用。
@@ -561,6 +565,7 @@ fn device_types_gate_hub_toolbar_and_detail_actions(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("dev-detail-ring-btn").is_some());
     assert!(cx.debug_bounds("dev-detail-recent-apps").is_none());
     assert!(cx.debug_bounds("dev-detail-send-file-btn").is_some());
+    assert!(cx.debug_bounds("dev-detail-unlock-btn").is_none());
 
     // 电视详情：无不支持的操作按钮与最近应用。
     workspace.update(cx, |root, cx| {
@@ -569,7 +574,37 @@ fn device_types_gate_hub_toolbar_and_detail_actions(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(cx.debug_bounds("dev-detail-mirror-btn").is_none());
     assert!(cx.debug_bounds("dev-detail-send-file-btn").is_none());
+    assert!(cx.debug_bounds("dev-detail-unlock-btn").is_none());
     assert!(cx.debug_bounds("dev-detail-recent-apps").is_none());
+}
+
+#[gpui::test]
+fn xiaomi_pad_keeps_mirror_but_hides_phone_unlock_actions(cx: &mut TestAppContext) {
+    use crate::application_api::DeviceMode;
+
+    let backend = TestBackend::new();
+    let (workspace, cx) = cx.add_window_view(|_, cx| {
+        let mut snapshot = AppSnapshot {
+            logged_in: true,
+            cross_device_flow_enabled: true,
+            devices: vec![sample_device()].into(),
+            ..Default::default()
+        };
+        snapshot.device_profile.mode = DeviceMode::XiaomiPad;
+        let services = ViewServices::with_snapshot(backend.client.clone(), snapshot, cx);
+        InterconnectWorkspace::with_services(services, cx)
+    });
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("device-mirror-0").is_some());
+    assert!(cx.debug_bounds("device-unlock-0").is_none());
+
+    workspace.update(cx, |root, cx| {
+        root.on_page_event(PageEvent::OpenDeviceDetail("example-phone".into()), cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("dev-detail-mirror-btn").is_some());
+    assert!(cx.debug_bounds("dev-detail-unlock-btn").is_none());
 }
 
 #[gpui::test]
@@ -593,6 +628,7 @@ fn other_pc_keeps_file_actions_and_hides_unavailable_services(cx: &mut TestAppCo
     assert!(cx.debug_bounds("device-send-0").is_some());
     assert!(cx.debug_bounds("device-ring-0").is_none());
     assert!(cx.debug_bounds("device-mirror-0").is_none());
+    assert!(cx.debug_bounds("device-unlock-0").is_none());
     workspace.update(cx, |root, cx| {
         root.on_page_event(PageEvent::OpenDeviceDetail("example-phone".into()), cx);
     });
@@ -602,6 +638,7 @@ fn other_pc_keeps_file_actions_and_hides_unavailable_services(cx: &mut TestAppCo
     assert!(cx.debug_bounds("dev-detail-mirror-btn").is_none());
     assert!(cx.debug_bounds("dev-detail-hotspot-btn").is_none());
     assert!(cx.debug_bounds("dev-detail-ring-btn").is_none());
+    assert!(cx.debug_bounds("dev-detail-unlock-btn").is_none());
     assert!(cx.debug_bounds("dev-detail-recent-apps").is_none());
 
     for ready in [true, false] {

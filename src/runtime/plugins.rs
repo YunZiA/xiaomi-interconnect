@@ -92,6 +92,8 @@ pub struct PluginHost {
     pub miplay_signaling: Arc<MiPlaySignalingService>,
     /// `com.xiaomi.mirror:cast` 信令与反控处理器（`duo.screen.*` / `MessageConvert`）。
     pub mirror_cast: Arc<MirrorCastChannelService>,
+    /// `com.xiaomi.trustservice:mitrustservice` 跨端解锁 QuickAuth Side-A 处理器。
+    pub trust_service: Arc<crate::services::trust_service::TrustService>,
     /// 预先绑定好 [`MiPlayCastSink`] 的投屏会话协调器。
     pub cast: Arc<CastSession>,
     pub synergy: Arc<SynergyService>,
@@ -366,12 +368,20 @@ impl PluginHost {
             true,
         ).expect("投屏通道线路配置有效");
         // 先登记再按身份启用，避免 Runtime 在 MacBook 与类型 4 之间切换后丢失线路。
-        crate::services::trust_service::register(&registry)
+        let trust_service = crate::services::trust_service::TrustService::new(
+            local_device_id.clone(),
+            data_dir.to_path_buf(),
+        );
+        let unlock_gate_mirror = mirror_cast.clone();
+        trust_service.set_unlock_gate(Arc::new(move |peer| {
+            unlock_gate_mirror.unlock_request_pending(peer)
+        }));
+        crate::services::trust_service::register(&registry, trust_service.clone())
             .expect("MiTrustService 兼容线路注册应唯一");
         registry
             .set_enabled(
                 crate::services::trust_service::SERVICE,
-                mode == DeviceMode::XiaomiPc,
+                mode.supports_phone_unlock(),
             )
             .expect("MiTrustService 身份开关应有效");
         crate::services::mirror::recent_apps::register_native(&registry, mirror_cast.clone())
@@ -404,6 +414,7 @@ impl PluginHost {
             aiot,
             miplay_signaling,
             mirror_cast,
+            trust_service,
             cast,
             synergy: Arc::new(SynergyService::new()),
             hotspot,
@@ -515,6 +526,7 @@ impl PluginHost {
         self.notify_trans.clear_reported_statuses();
         self.cast.stop();
         self.mirror_cast.clear_sessions();
+        self.trust_service.cancel_all_auth();
         self.miplay_signaling.clear_sessions();
     }
 

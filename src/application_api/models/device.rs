@@ -306,6 +306,11 @@ impl DeviceInfo {
         self.device_capabilities().screen_mirror
     }
 
+    /// 仅小米手机和平板开放电脑端解锁入口，避免把普通投屏能力误当成系统解锁能力。
+    pub fn supports_phone_unlock(&self) -> bool {
+        matches!(self.kind(), DeviceKind::XiaomiPhone | DeviceKind::XiaomiPad)
+    }
+
     pub fn supports_hotspot(&self) -> bool {
         self.device_capabilities().hotspot
     }

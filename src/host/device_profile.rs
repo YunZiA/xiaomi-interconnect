@@ -67,6 +67,11 @@ impl DeviceMode {
         matches!(self, Self::MacBook | Self::OtherPc)
     }
 
+    /// 当前本机身份是否支持跨设备解锁手机（仅小米电脑与 MacBook 身份启用 `mitrustservice` 与解锁入口）。
+    pub const fn supports_phone_unlock(self) -> bool {
+        matches!(self, Self::XiaomiPc | Self::MacBook)
+    }
+
     pub const fn device_type(self) -> u32 {
         match self {
             Self::XiaomiPc => 4,

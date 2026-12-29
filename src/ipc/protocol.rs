@@ -567,6 +567,11 @@ define_domain_rpc! {
         } [Operation::Cast, CommandName::MirrorOpenApp] => () {
             RpcResponse::Unit => ()
         },
+        UnlockPhone {
+            device: String,
+        } [Operation::Cast, CommandName::MirrorUnlockPhone] => () {
+            RpcResponse::Unit => ()
+        },
     }
 }
 

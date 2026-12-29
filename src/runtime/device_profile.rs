@@ -100,6 +100,18 @@ impl Runtime {
         host.miplay_signaling.replace_local_id(crc16_miplay_id(id));
     }
 
+    /// 同步跨端解锁信任服务的账号、设备标识与密钥目录。
+    pub(super) fn sync_trust_identity(&self, local: &LocalDeviceDescriptor, data_dir: PathBuf) {
+        let account_uid = self
+            .sdk_host
+            .snapshot()
+            .account
+            .map(|account| account.user_id);
+        self.plugin_host
+            .trust_service
+            .update_identity(account_uid, &local.device_id, data_dir);
+    }
+
     /// 旧会话停止后同步业务层标识。电脑沿用安装时的业务 ID，远程文件和通知使用 Lyra 短标识。
     pub(super) fn replace_plugin_identity(&self) {
         use crate::continuity::networking::registry::OS_TYPE_PC;
@@ -108,6 +120,7 @@ impl Runtime {
         host.kv_sync.replace_local_id(&local.device_id);
         host.messenger.replace_local_id(&local.device_id);
         self.bind_mirror_identity(&local);
+        self.sync_trust_identity(&local, self.identity_data_dir());
         host.remote_file.set_local_device_id(local.local_ble_short_id.to_string());
         host.set_notification_id(local.local_ble_short_id.to_string());
         host.hotspot.clear_runtime_state();
@@ -286,6 +299,7 @@ impl Runtime {
         if changes_store {
             self.plugin_host.remote_file.clear_account_state();
             self.plugin_host.ringfind.impl_handle().clear_remote();
+            self.plugin_host.trust_service.clear_account_state();
             crate::services::notify_trans::mipush_cloud::deactivate_account_session(&self.plugin_host.notify_trans.cloud);
             self.plugin_host.notify_trans.clear_account_peers();
         }
@@ -295,7 +309,8 @@ impl Runtime {
         self.file_transfer.set_device_mode(self.device_mode());
         self.plugin_host.registry.set_enabled(
             crate::services::trust_service::SERVICE,
-            self.device_mode() == DeviceMode::XiaomiPc,
+            self.owns_business(crate::host::device_profile::Business::Mirror)
+                && self.device_mode().supports_phone_unlock(),
         )?;
         let direct_mode = self.wifi_direct_mode();
         let advanced = self.network_advanced_settings();

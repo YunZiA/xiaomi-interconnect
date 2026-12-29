@@ -43,7 +43,7 @@ pub(super) fn business_services(config: &AppConfig) -> Vec<BusinessServiceInfo> 
     let services = || linux_pc_business_services_for(
         config.cross_device_flow_enabled && config.notification_relay_enabled,
         config.cross_device_flow_enabled && config.mirror_relay_enabled,
-        config.device_mode == DeviceMode::XiaomiPc,
+        config.device_mode.supports_phone_unlock(),
     );
     match config.device_mode {
         DeviceMode::OtherPc => {
@@ -328,7 +328,7 @@ mod switch_filter_tests {
         assert!(no_notify.iter().any(|s| s.service_name == "cast"));
         assert!(no_notify.iter().any(|s| s.service_name == "shared_channel"));
 
-        let macbook = linux_pc_business_services_for(true, true, false);
-        assert!(!macbook.iter().any(|s| s.service_name == "mitrustservice"));
+        let without_trust = linux_pc_business_services_for(true, true, false);
+        assert!(!without_trust.iter().any(|s| s.service_name == "mitrustservice"));
     }
 }

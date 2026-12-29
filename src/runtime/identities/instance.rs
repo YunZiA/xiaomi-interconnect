@@ -232,6 +232,11 @@ impl Runtime {
         }
         if owns(Business::Mirror) {
             self.bind_mirror_identity(&local);
+            self.plugin_host.trust_service.update_identity(
+                Some(account.user_id.clone()),
+                &local.device_id,
+                engine.config().data_dir.clone(),
+            );
         }
         self.identities.instances.with(|all| all.push(Instance { engine: engine.clone(), host: host.clone(), stopping: false }));
         subscribe(mode, &engine);

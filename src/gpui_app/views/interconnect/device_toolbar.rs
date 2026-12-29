@@ -32,14 +32,23 @@ impl InterconnectView {
         let show_send = actions.file_transfer;
         let show_ring = actions.ringfind || ringing;
         let show_hotspot = hotspot;
+        let show_unlock = super::actions::can_unlock_phone(snapshot, device, actions);
         let action_count = usize::from(show_mirror)
             + usize::from(show_send)
             + usize::from(show_ring)
-            + usize::from(show_hotspot);
+            + usize::from(show_hotspot)
+            + usize::from(show_unlock);
         if action_count == 0 {
             return None;
         }
         let compact = action_count >= 4;
+        let button_width = if action_count >= 5 {
+            42.0
+        } else if compact {
+            49.0
+        } else {
+            56.0
+        };
 
         let dev_name = device.display_name();
         let button =
@@ -51,7 +60,7 @@ impl InterconnectView {
                         Locale::ZhCn => format!("{label}，{dev_name}"),
                         Locale::EnUs => format!("{label}, {dev_name}"),
                     })
-                    .w(px(if compact { 49.0 } else { 56.0 }))
+                    .w(px(button_width))
                     .h(px(50.0))
                     .flex_shrink_0()
                     .flex()
@@ -81,6 +90,8 @@ impl InterconnectView {
         let send_id = device.id.clone();
         let ring_id = device.id.clone();
         let ring_name = device.name.clone();
+        let unlock_id = device.id.clone();
+        let unlock_name = device.name.clone();
         let actions = div()
             .debug_selector(|| format!("device-actions-{idx}"))
             .flex()
@@ -157,6 +168,20 @@ impl InterconnectView {
                     .debug_selector(|| format!("device-hotspot-{idx}"))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_device_hotspot(id.clone(), name.clone(), cx);
+                    })),
+                )
+            })
+            .when(show_unlock, |row| {
+                row.child(
+                    button(
+                        "find-dev-unlock-btn",
+                        tr("解锁手机", "Unlock"),
+                        "icons/eye_open.svg",
+                        palette.accent,
+                    )
+                    .debug_selector(|| format!("device-unlock-{idx}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.unlock_phone(unlock_id.clone(), unlock_name.clone(), cx);
                     })),
                 )
             });

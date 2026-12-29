@@ -41,6 +41,7 @@ impl Render for DetailHint {
 struct DeviceDetail<'a> {
     device: &'a DeviceInfo,
     actions: DeviceCapabilities,
+    can_unlock: bool,
     palette: ThemePalette,
     mirroring: bool,
     ringing: bool,
@@ -79,9 +80,11 @@ impl InterconnectView {
                 .into_any_element();
         };
         let device_id = device.id.as_str();
+        let actions = super::actions::action_capabilities(&snapshot, device);
         let detail = DeviceDetail {
             device,
-            actions: super::actions::action_capabilities(&snapshot, device),
+            actions,
+            can_unlock: super::actions::can_unlock_phone(&snapshot, device, actions),
             palette,
             mirroring: snapshot.is_device_mirroring(device_id, &device.ip_addresses),
             ringing: snapshot

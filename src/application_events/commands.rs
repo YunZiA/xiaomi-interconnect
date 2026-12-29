@@ -27,7 +27,7 @@ declare_commands! {
     Confirm => [TransferReplyReceivePrompt],
     Mirror => [MirrorSnapshot, MirrorStopDevice, MirrorCloseSession, MirrorNavigate,
         MirrorRequestIdr, MirrorSetAudioRouting, MirrorQueryRecentApps],
-    Cast => [MirrorOpenScreen, MirrorOpenApp],
+    Cast => [MirrorOpenScreen, MirrorOpenApp, MirrorUnlockPhone],
     RemoteFile => [RemoteFileStatus, RemoteFileConnect, RemoteFileList, RemoteFileCategory,
         RemoteFileSearch, RemoteFileMkdir, RemoteFileRename, RemoteFileDelete, RemoteFileDownload,
         RemoteFileUpload, RemoteFileMountOpen, RemoteFileWriteback, RemoteFileStatusSnapshot],
