@@ -13,7 +13,7 @@ use super::geometry::{
 use super::input::{ChromeAction, MirrorInputHandler};
 use super::renderer::{RenderOutcome, WgpuMirrorRenderer};
 use super::session_control::{query_protocol_video_aspect, MirrorWindowBackend};
-use super::{notify_mirror_window_closed_backend, LatestFrameMailbox};
+use super::{notify_mirror_window_closed_backend, LatestFrameMailbox, WgpuReadyResult};
 use crate::services::mirror::protocol::command_type;
 use dispatch2::DispatchQueue;
 use objc2::encode::{Encoding, RefEncode};
@@ -1042,12 +1042,12 @@ pub(super) fn run_platform_wgpu_window(
     mailbox: Arc<LatestFrameMailbox>,
     alive: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
-    ready_tx: mpsc::SyncSender<bool>,
+    ready_tx: mpsc::SyncSender<WgpuReadyResult>,
     context: MirrorWindowBackend,
 ) {
     // 严格守卫：无 AppKit 主事件循环时立即返回，禁止阻塞等待主队列。
     if !is_appkit_running() {
-        let _ = ready_tx.send(false);
+        let _ = ready_tx.send(Err("macOS 投屏窗口子进程必须在主线程启动".into()));
         return;
     }
 
@@ -1079,11 +1079,11 @@ pub(super) fn run_platform_wgpu_window(
     let handle = match init_rx.recv_timeout(Duration::from_secs(2)) {
         Ok(Some(handle)) => handle,
         _ => {
-            let _ = ready_tx.send(false);
+            let _ = ready_tx.send(Err("macOS 投屏窗口创建失败或主队列超时".into()));
             return;
         }
     };
-    let _ = ready_tx.send(true);
+    let _ = ready_tx.send(Ok(()));
 
     run_pump_loop_with_dispatcher(&mailbox, &alive, &stop_flag, &tick_gate, || {
         let gate_for_main = Arc::clone(&tick_gate);
@@ -1186,7 +1186,10 @@ mod tests {
             ready_tx,
             MirrorWindowBackend::default(),
         );
-        assert_eq!(ready_rx.recv_timeout(Duration::from_millis(200)), Ok(false));
+        assert!(matches!(
+            ready_rx.recv_timeout(Duration::from_millis(200)),
+            Ok(Err(_))
+        ));
     }
 
     #[test]

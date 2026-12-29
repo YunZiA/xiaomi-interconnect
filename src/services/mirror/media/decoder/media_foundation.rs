@@ -129,7 +129,9 @@ impl WindowsMfDecoder {
                 transform,
                 layout: None,
             };
-            dec.negotiate_output_type()?;
+            // 输入类型只有编解码器时，H.264/HEVC MFT 可能尚未知道画面尺寸，
+            // 此时输出类型枚举会暂时失败。首个参数集送入后再协商，避免窗口子进程在首帧前直接失败。
+            let _ = dec.negotiate_output_type();
             let _ = dec
                 .transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
@@ -160,8 +162,12 @@ impl WindowsMfDecoder {
                     // SAFETY: 设置输出类型成功后查询当前生效的输出 `IMFMediaType`。
                     let current =
                         unsafe { self.transform.GetOutputCurrentType(0) }.unwrap_or(out_type);
-                    self.layout = output_layout(&current, sub == MFVideoFormat_NV12);
-                    return Some(());
+                    // 只有拿到完整尺寸、行距和有效显示区域后才认为输出类型已准备好。
+                    // MFT 在首个参数集到达前可能只返回没有 MF_MT_FRAME_SIZE 的占位类型。
+                    if let Some(layout) = output_layout(&current, sub == MFVideoFormat_NV12) {
+                        self.layout = Some(layout);
+                        return Some(());
+                    }
                 }
             }
         }
@@ -217,6 +223,12 @@ impl WindowsMfDecoder {
                 return false;
             }
 
+            // 首个 SPS/PPS 或 VPS/SPS/PPS 送入后，MFT 才通常会公布真实输出尺寸。
+            // 在读取输出前再尝试一次协商，避免把初始化阶段的占位类型当成永久失败。
+            if self.layout.is_none() {
+                let _ = self.negotiate_output_type();
+            }
+
             loop {
                 let Ok(stream_info) = self.transform.GetOutputStreamInfo(0) else {
                     break;
@@ -264,10 +276,15 @@ impl WindowsMfDecoder {
                     if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT {
                         break;
                     }
-                    break;
+                    // 其他 HRESULT 表示当前访问单元无法继续取出输出。若把它当成成功，
+                    // 上层会永久等待一个实际上不会到来的画面，也不会重新请求关键帧。
+                    return false;
                 }
 
                 if let Some(sample) = sample_opt.filter(|_| emit_yuv) {
+                    if self.layout.is_none() {
+                        let _ = self.negotiate_output_type();
+                    }
                     let Some(layout) = &self.layout else {
                         return false;
                     };

@@ -4,7 +4,7 @@ use super::geometry::{compute_initial_window_geometry, compute_window_size_for_a
 use super::input::{ChromeAction, MirrorInputHandler};
 use super::renderer::WgpuMirrorRenderer;
 use super::session_control::{query_protocol_video_aspect, MirrorWindowBackend};
-use super::{notify_mirror_window_closed_backend, LatestFrameMailbox};
+use super::{notify_mirror_window_closed_backend, LatestFrameMailbox, WgpuReadyResult};
 use crate::services::mirror::protocol::command_type;
 use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_LAZY};
 use raw_window_handle::{
@@ -630,12 +630,12 @@ pub(super) fn run_platform_wgpu_window(
     mailbox: Arc<LatestFrameMailbox>,
     alive: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
-    ready_tx: std::sync::mpsc::SyncSender<bool>,
+    ready_tx: std::sync::mpsc::SyncSender<WgpuReadyResult>,
     context: MirrorWindowBackend,
 ) {
     let initial_aspect = query_protocol_video_aspect(&context, &source_ip).unwrap_or(9.0 / 20.0);
     let Some(x11_win) = X11WindowSession::open(&title, initial_aspect) else {
-        let _ = ready_tx.send(false);
+        let _ = ready_tx.send(Err("打开 X11 投屏窗口失败".into()));
         return;
     };
 
@@ -646,8 +646,8 @@ pub(super) fn run_platform_wgpu_window(
     } {
         Ok(r) => r,
         Err(err) => {
-            warn!("Failed to initialize wgpu renderer for mirror window: {err}");
-            let _ = ready_tx.send(false);
+            warn!(%err, "初始化 Linux WGPU 投屏渲染器失败");
+            let _ = ready_tx.send(Err(format!("初始化 Linux WGPU 投屏渲染器失败: {err}")));
             return;
         }
     };
@@ -655,7 +655,7 @@ pub(super) fn run_platform_wgpu_window(
     renderer.context = context.clone();
     renderer.video_aspect = initial_aspect;
     context.register_window_open(&source_ip, stop_flag.clone());
-    let _ = ready_tx.send(true);
+    let _ = ready_tx.send(Ok(()));
     renderer.render_frame();
 
     let mut input = MirrorInputHandler::new(source_ip.clone(), context.clone());

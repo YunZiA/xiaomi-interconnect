@@ -725,7 +725,14 @@ impl WfdRtspSession {
                     lines.push("xiaomi_Cast_Mode: 0".to_string());
                 }
                 "xiaomi_codec_type" => {
-                    lines.push("xiaomi_codec_type: 0 1".to_string());
+                    // Windows 原生路径依赖系统 Media Foundation，HEVC 解码器可能未安装；
+                    // 只向手机宣告 H.264，避免协商到无法创建 WGPU 视频窗口的 HEVC 流。
+                    let codecs = if cfg!(target_os = "windows") {
+                        "0"
+                    } else {
+                        "0 1"
+                    };
+                    lines.push(format!("xiaomi_codec_type: {codecs}"));
                 }
                 "xiaomi_mouse_support" => {
                     lines.push("xiaomi_mouse_support: 1".to_string());

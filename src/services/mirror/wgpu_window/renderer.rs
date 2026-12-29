@@ -96,12 +96,29 @@ impl WgpuMirrorRenderer {
         // 且平台窗口在释放本渲染器之后才销毁底层原生窗口句柄。
         let surface = unsafe { instance.create_surface_unsafe(target)? };
 
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        }))?;
+        let request_adapter = |force_fallback_adapter| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter,
+                apply_limit_buckets: false,
+            }))
+        };
+        let adapter = match request_adapter(false) {
+            Ok(adapter) => adapter,
+            Err(primary_err) => {
+                // 没有可用硬件适配器时仍尝试 WGPU 的软件适配器，保持窗口外壳和交互由本项目绘制。
+                tracing::warn!(
+                    %primary_err,
+                    "硬件 WGPU 适配器不可用，尝试软件适配器"
+                );
+                request_adapter(true).map_err(|fallback_err| {
+                    anyhow::anyhow!(
+                        "WGPU 硬件与软件适配器均不可用: hardware={primary_err}; software={fallback_err}"
+                    )
+                })?
+            }
+        };
 
         let (device, queue) = pollster::block_on(
             adapter.request_device(&wgpu::DeviceDescriptor {

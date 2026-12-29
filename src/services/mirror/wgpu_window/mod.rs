@@ -16,6 +16,9 @@ pub(crate) const MIRROR_WGPU_READY_TIMEOUT: Duration = Duration::from_secs(9);
 /// 宿主等待子进程 `WindowEvent::Ready` 的预算（略长于子进程 1 秒，确保先收到明确 `Failed`）。
 pub(crate) const MIRROR_HOST_READY_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// 原生窗口线程返回的初始化结果；失败文本会沿 IPC 传回宿主，便于定位窗口或适配器问题。
+pub(crate) type WgpuReadyResult = Result<(), String>;
+
 const _: () = {
     assert!(MIRROR_IPC_ACCEPT_TIMEOUT.as_secs() >= 5);
     assert!(MIRROR_WGPU_READY_TIMEOUT.as_secs() >= 9);
@@ -92,7 +95,7 @@ impl MirrorWgpuWindowHandle {
         let mailbox = Arc::new(LatestFrameMailbox::default());
         let alive = Arc::new(AtomicBool::new(true));
 
-        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<WgpuReadyResult>(1);
         let title = resolve_mirror_device_title(&context, source_ip);
         let source_ip_owned = source_ip.to_string();
         let source_ip_win = source_ip_owned.clone();
@@ -118,10 +121,18 @@ impl MirrorWgpuWindowHandle {
             .ok()?;
 
         // 等待原生窗口与 wgpu surface 初始化完成
-        if !ready_rx
-            .recv_timeout(MIRROR_WGPU_READY_TIMEOUT)
-            .unwrap_or(false)
-        {
+        let ready = match ready_rx.recv_timeout(MIRROR_WGPU_READY_TIMEOUT) {
+            Ok(Ok(())) => true,
+            Ok(Err(reason)) => {
+                tracing::warn!(%reason, source_ip, ?codec, "WGPU 投屏窗口初始化失败");
+                false
+            }
+            Err(err) => {
+                tracing::warn!(%err, source_ip, ?codec, "等待 WGPU 投屏窗口初始化结果超时或失败");
+                false
+            }
+        };
+        if !ready {
             alive.store(false, Ordering::Release);
             mailbox.notify_waiters();
             let _ = win_thread.join();
@@ -270,10 +281,10 @@ fn run_platform_wgpu_window(
     _mailbox: Arc<LatestFrameMailbox>,
     _alive: Arc<AtomicBool>,
     _stop_flag: Arc<AtomicBool>,
-    ready_tx: std::sync::mpsc::SyncSender<bool>,
+    ready_tx: std::sync::mpsc::SyncSender<WgpuReadyResult>,
     _context: MirrorWindowBackend,
 ) {
-    let _ = ready_tx.send(false);
+    let _ = ready_tx.send(Err("当前平台不支持 WGPU 投屏窗口".into()));
 }
 
 /// 顺序向宿主回传窗口事件；写出终结事件（`Closed` / `Failed`）后立即退出并释放写端，
@@ -478,17 +489,20 @@ fn run_subprocess_platform_window(
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
 
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<WgpuReadyResult>(1);
     let ready_event_tx = event_tx.clone();
     std::thread::Builder::new()
         .name("mirror-win-ready-fwd".into())
         .spawn(move || match ready_rx.recv_timeout(MIRROR_WGPU_READY_TIMEOUT) {
-            Ok(true) => {
+            Ok(Ok(())) => {
                 let _ = ready_event_tx.send(WindowEvent::Ready);
             }
-            _ => {
+            Ok(Err(reason)) => {
+                let _ = ready_event_tx.send(WindowEvent::Failed { reason });
+            }
+            Err(err) => {
                 let _ = ready_event_tx.send(WindowEvent::Failed {
-                    reason: "macOS wgpu 投屏窗口初始化失败".into(),
+                    reason: format!("等待 macOS WGPU 投屏窗口初始化结果失败: {err}"),
                 });
             }
         })
@@ -548,17 +562,20 @@ fn run_subprocess_platform_window(
     backend: MirrorWindowBackend,
     event_tx: std::sync::mpsc::Sender<WindowEvent>,
 ) {
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<bool>(1);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<WgpuReadyResult>(1);
     let ready_event_tx = event_tx.clone();
     std::thread::Builder::new()
         .name("mirror-win-ready-fwd".into())
         .spawn(move || match ready_rx.recv_timeout(MIRROR_WGPU_READY_TIMEOUT) {
-            Ok(true) => {
+            Ok(Ok(())) => {
                 let _ = ready_event_tx.send(WindowEvent::Ready);
             }
-            _ => {
+            Ok(Err(reason)) => {
+                let _ = ready_event_tx.send(WindowEvent::Failed { reason });
+            }
+            Err(err) => {
                 let _ = ready_event_tx.send(WindowEvent::Failed {
-                    reason: "wgpu 投屏窗口初始化失败".into(),
+                    reason: format!("等待 WGPU 投屏窗口初始化结果失败: {err}"),
                 });
             }
         })

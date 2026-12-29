@@ -6,7 +6,7 @@ use super::input::{ChromeAction, MirrorInputHandler};
 use super::renderer::WgpuMirrorRenderer;
 use super::session_control::{query_protocol_video_aspect, MirrorWindowBackend};
 use super::windows_scroll::WheelScroll;
-use super::{notify_mirror_window_closed_backend, LatestFrameMailbox};
+use super::{notify_mirror_window_closed_backend, LatestFrameMailbox, WgpuReadyResult};
 use crate::services::mirror::protocol::command_type;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -226,7 +226,7 @@ pub(super) fn run_platform_wgpu_window(
     mailbox: Arc<LatestFrameMailbox>,
     alive: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
-    ready_tx: std::sync::mpsc::SyncSender<bool>,
+    ready_tx: std::sync::mpsc::SyncSender<WgpuReadyResult>,
     context: MirrorWindowBackend,
 ) {
     use raw_window_handle::{
@@ -248,8 +248,8 @@ pub(super) fn run_platform_wgpu_window(
     unsafe {
         let hinstance = match GetModuleHandleW(None) {
             Ok(h) => h,
-            Err(_) => {
-                let _ = ready_tx.send(false);
+            Err(err) => {
+                let _ = ready_tx.send(Err(format!("获取 Win32 模块句柄失败: {err}")));
                 return;
             }
         };
@@ -296,8 +296,8 @@ pub(super) fn run_platform_wgpu_window(
             None,
         ) {
             Ok(h) => h,
-            Err(_) => {
-                let _ = ready_tx.send(false);
+            Err(err) => {
+                let _ = ready_tx.send(Err(format!("创建 Win32 投屏窗口失败: {err}")));
                 return;
             }
         };
@@ -307,13 +307,13 @@ pub(super) fn run_platform_wgpu_window(
         let mut client = RECT::default();
         if GetClientRect(hwnd, &mut client).is_err() || client.right <= 0 || client.bottom <= 0 {
             let _ = DestroyWindow(hwnd);
-            let _ = ready_tx.send(false);
+            let _ = ready_tx.send(Err("获取 Win32 投屏窗口客户区失败".into()));
             return;
         }
         let (init_w, init_h) = (client.right as u32, client.bottom as u32);
         let Some(hwnd_nz) = NonZeroIsize::new(hwnd.0 as isize) else {
             let _ = DestroyWindow(hwnd);
-            let _ = ready_tx.send(false);
+            let _ = ready_tx.send(Err("Win32 投屏窗口句柄无效".into()));
             return;
         };
         let mut win_handle = Win32WindowHandle::new(hwnd_nz);
@@ -325,9 +325,9 @@ pub(super) fn run_platform_wgpu_window(
         let mut renderer = match WgpuMirrorRenderer::new(raw_display, raw_window, init_w, init_h) {
             Ok(r) => r,
             Err(err) => {
-                warn!("Failed to initialize Windows wgpu mirror renderer: {err}");
+                warn!(%err, "初始化 Windows WGPU 投屏渲染器失败");
                 let _ = DestroyWindow(hwnd);
-                let _ = ready_tx.send(false);
+                let _ = ready_tx.send(Err(format!("初始化 Windows WGPU 投屏渲染器失败: {err}")));
                 return;
             }
         };
@@ -349,7 +349,7 @@ pub(super) fn run_platform_wgpu_window(
             (&mut *state as *mut Win32WindowState) as isize,
         );
 
-        let _ = ready_tx.send(true);
+        let _ = ready_tx.send(Ok(()));
         state.renderer.render_frame();
 
         let mut last_seq = 0u64;
