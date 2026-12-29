@@ -14,6 +14,7 @@
 #![deny(clippy::undocumented_unsafe_blocks)]
 
 pub mod audio_sink;
+pub(crate) mod lan;
 pub mod lyra_adv;
 mod media;
 pub mod protocol;
