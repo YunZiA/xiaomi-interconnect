@@ -2,11 +2,16 @@
 
 use anyhow::{bail, Context};
 use interconnect_core::driver_api::network::{
-    linux_nmcli_connect_args, LocalInterfaceInfo, NetworkInterfaceInfo, WifiJoinRequest,
+    linux_nmcli_active_wifi_args, linux_nmcli_connect_args, parse_linux_iw_link_ssid,
+    parse_linux_nmcli_active_ssid, LocalInterfaceInfo, NetworkInterfaceInfo, SsidCache,
+    WifiJoinRequest,
 };
 use std::net::Ipv4Addr;
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
+
+/// 缓存最近查询到的 Wi-Fi SSID，避免周期性 WLAN 刷新频繁 fork+exec `iw`/`nmcli`。
+static SSID_CACHE: SsidCache = SsidCache::new(Duration::from_secs(30), Duration::from_secs(30));
 
 /// 枚举可用的非回环 IPv4 接口，不识别上层线路介质。
 pub fn ipv4_interfaces() -> anyhow::Result<Vec<LocalInterfaceInfo>> {
@@ -96,53 +101,56 @@ pub fn network_interfaces() -> anyhow::Result<Vec<NetworkInterfaceInfo>> {
     Ok(entries.into_iter().map(|(name, point_to_point)| NetworkInterfaceInfo { name, point_to_point }).collect())
 }
 
-/// 当前 Wi-Fi SSID；探测失败或没有有效网络时返回 None。
-pub fn preferred_lan_ssid() -> Option<String> {
-    {
-        if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
-            for entry in entries.flatten() {
-                let iface = entry.file_name();
-                let iface_str = iface.to_string_lossy();
-                if !entry.path().join("wireless").exists() {
-                    continue;
-                }
-                if let Ok(output) = std::process::Command::new("iw")
-                    .args(["dev", &iface_str, "link"])
-                    .output()
-                {
-                    if output.status.success() {
-                        let stdout = String::from_utf8_lossy(&output.stdout);
-                        for line in stdout.lines() {
-                            if let Some(ssid) = line.trim().strip_prefix("SSID:") {
-                                let ssid = ssid.trim();
-                                if !ssid.is_empty() {
-                                    return Some(ssid.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
+fn query_lan_ssid() -> Option<String> {
+    if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+        for entry in entries.flatten() {
+            let iface = entry.file_name();
+            let iface_str = iface.to_string_lossy();
+            if !entry.path().join("wireless").exists() {
+                continue;
             }
-        }
-        if let Ok(output) = std::process::Command::new("nmcli")
-            .env("LC_ALL", "C")
-            .args(["-t", "-f", "active,ssid", "dev", "wifi"])
-            .output()
-        {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                for line in stdout.lines() {
-                    if let Some(ssid) = line.strip_prefix("yes:") {
-                        let ssid = ssid.trim();
-                        if !ssid.is_empty() {
-                            return Some(ssid.to_string());
-                        }
+            if let Ok(output) = Command::new("iw")
+                .args(["dev", &iface_str, "link"])
+                .output()
+            {
+                if output.status.success() {
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    if let Some(ssid) = parse_linux_iw_link_ssid(&stdout) {
+                        return Some(ssid);
                     }
                 }
             }
         }
     }
+    if let Ok(output) = Command::new("nmcli")
+        .env("LC_ALL", "C")
+        .args(linux_nmcli_active_wifi_args())
+        .output()
+    {
+        if output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            if let Some(ssid) = parse_linux_nmcli_active_ssid(&stdout) {
+                return Some(ssid);
+            }
+        }
+    }
     None
+}
+
+/// 当前 Wi-Fi SSID；优先读取 30 秒回退缓存（未订阅系统切网推送），探测失败或没有有效网络时返回 `None`。
+pub fn preferred_lan_ssid() -> Option<String> {
+    SSID_CACHE.get(false, query_lan_ssid)
+}
+
+/// 主动失效本地 SSID 缓存，供切网、入组或恢复连接后立即刷新观察结果。
+pub(crate) fn invalidate_ssid_cache() {
+    SSID_CACHE.invalidate();
+}
+
+/// 失效缓存后实时查询当前 Wi-Fi SSID，避免切网前或状态核验时读到过期快照。
+pub(crate) fn preferred_lan_ssid_live() -> Option<String> {
+    SSID_CACHE.invalidate();
+    SSID_CACHE.get(false, query_lan_ssid)
 }
 
 fn run_nmcli_bounded(
@@ -197,7 +205,7 @@ pub fn connect_wifi_network(
     if is_cancelled() {
         bail!("连接热点 Wi-Fi 已取消");
     }
-    if preferred_lan_ssid().as_deref() == Some(ssid) {
+    if preferred_lan_ssid_live().as_deref() == Some(ssid) {
         return Ok(());
     }
     let deadline = Instant::now() + request.timeout;
@@ -212,6 +220,7 @@ pub fn connect_wifi_network(
         let args = linux_nmcli_connect_args(ssid, &request.password, wait_secs);
         let output = run_nmcli_bounded(&args, remaining.min(Duration::from_secs(14)), is_cancelled)?;
         if output.status.success() {
+            invalidate_ssid_cache();
             return Ok(());
         }
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();

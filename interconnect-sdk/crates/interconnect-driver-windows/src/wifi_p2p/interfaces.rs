@@ -3,6 +3,8 @@
 
 use super::cache::InterfaceCache;
 use super::native::{self, WlanInterface};
+use crate::network::connected_profile_for_adapter;
+use crate::wlan_acm::query_interface_state;
 use interconnect_core::driver_api::wifi_p2p::{
     LiveWifiAssociation, NetworkInterfaceId, WifiConnectionState, WifiInterfaceInfo,
 };
@@ -112,7 +114,7 @@ impl WifiInterfaces {
             }
             None => (None, String::new(), None),
         };
-        // WifiInterfaceInfo 必须描述同一张网卡。空闲候选网卡没有当前 BSS，不能借用主网频率。
+        // WifiInterfaceInfo 必须描述同一张网卡。空闲候选网卡没有当前连接，不能借用主网频率。
         let frequency_mhz = candidate_guid
             .filter(|iface| iface.connected)
             .map_or(0, |iface| {
@@ -120,7 +122,7 @@ impl WifiInterfaces {
                 let id = native::guid_to_string(&guid);
                 match measure {
                     Some(handle) => self.frequency.read_or_refresh(&id, || {
-                        native::bss_frequency_mhz(handle, &guid).unwrap_or(0)
+                        native::interface_frequency_mhz(handle, &guid).unwrap_or(0)
                     }),
                     None => self.frequency.fresh(&id).unwrap_or(0),
                 }
@@ -161,17 +163,17 @@ impl WifiInterfaces {
                 };
             }
             let connected_ssid =
-                native::current_state(handle, &guid).and_then(|(state, ssid, _, _, profile)| {
-                    if state != wlan_interface_state_connected {
-                        return None;
-                    }
-                    let name = if ssid.trim().is_empty() {
-                        profile.trim()
-                    } else {
-                        ssid.trim()
-                    };
-                    (!name.is_empty()).then(|| name.to_owned())
-                });
+                (query_interface_state(handle, &guid) == Some(wlan_interface_state_connected))
+                    .then(|| connected_profile_for_adapter(&guid))
+                    .flatten()
+                    .and_then(|profile| {
+                        let name = if profile.ssid.trim().is_empty() {
+                            profile.profile_name.trim()
+                        } else {
+                            profile.ssid.trim()
+                        };
+                        (!name.is_empty()).then(|| name.to_owned())
+                    });
             LiveWifiAssociation {
                 state: WifiConnectionState::Connected,
                 connected_ssid,

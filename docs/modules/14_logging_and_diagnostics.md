@@ -90,11 +90,12 @@
 - **五态并发能力矩阵**：分别展示 `STA + GO 并发`、`STA + GC 并发`、`同信道并发（SCC）` 与 `跨信道并发（MCC）` 的五级可信状态（`Unknown`、`Unsupported`、`Advertised`、`Verified`、`Unstable`），以及命中的兼容性规则与熔断状态。
 - **主网保护与平台环境**：主 Wi-Fi 连接态、网络保护守卫状态、历史主网中断计数、最近一次直连结果，以及 Windows 下的 Private / Public Profile 防火墙放行状态。
 
-Windows 刷新设备信息、注册蓝牙服务和采集诊断快照时不主动测量频率。只有当前候选网卡仍处于连接状态、接口 GUID 与观测记录一致且记录未满 30 秒时，才复用该候选网卡的实测频率。频率未知时，诊断卡片隐藏「当前频段与信道」整行，也不把特定频段的历史验证或熔断结果当作当前状态。历史记录仍供主动直连时复核。
+Windows 在后台刷新与主动操作（直连协商、热点入网、无线网卡自检）全路径均实现**零位置权限 API 调用**：
 
-WLAN 监听器仍每 5 秒刷新本机设备信息和发现广播。Windows 通过 `GetConnectedSsid()` 读取系统首选 Wi-Fi 名称。若默认出口是有线网络或 VPN，仅在活跃 WLAN 的名称唯一时使用该名称。无法确定名称时留空。各身份共享查询结果，包括空结果。收到 `NetworkStatusChanged` 通知后，下一次读取会重新查询。为防漏收通知，缓存最长保留 60 秒，订阅失败时缩短至 15 秒。
-
-后台不会为补齐名称或频率查询包含 BSSID 的连接详情或接入点列表。主动直连、热点入网和无线网卡自检仍可能产生位置访问记录。相关接口的权限要求见[微软的 Wi-Fi 与位置访问说明](https://learn.microsoft.com/windows/win32/nativewifi/wi-fi-access-location-changes)。
+- **SSID 读取**：通过 `GetConnectedSsid()` 读取系统首选 Wi-Fi 名称。若默认出口是有线网络或 VPN，仅在活跃 WLAN 的名称唯一时使用该名称，无法确定时留空。各身份共享跨平台 `SsidCache` 查询结果（含空结果）；收到 `NetworkStatusChanged` 通知后下一次读取重新查询，为防漏收通知，缓存最长保留 60 秒，订阅失败时缩短至 15 秒。
+- **连接态监测与入组等待**：使用 `WlanRegisterNotification(WLAN_NOTIFICATION_SOURCE_ACM)` 事件通知，不轮询包含 BSSID 的连接详情。
+- **频率与信道观测**：刷新设备信息、注册蓝牙服务和采集诊断快照时不主动测量频率，仅在当前候选网卡仍处于连接状态、接口 GUID 与观测记录一致且记录未满 30 秒时复用该候选网卡的实测频率；主动观测时优先通过 `wlan_intf_opcode_realtime_connection_quality` 读取中心频率，不可用时回退至 `wlan_intf_opcode_channel_number`。频率未知时，诊断卡片隐藏「当前频段与信道」整行，也不把特定频段的历史验证或熔断结果当作当前状态。
+- **禁用清单与 `winrt_p2p`**：全路径禁止调用 `WlanScan`、`WlanGetAvailableNetworkList`、`WlanGetNetworkBssList`、`wlan_intf_opcode_current_connection` 等受位置权限门控的接口（由 `scripts/check_arch.sh` 静态门禁强制校验）；诊断中的 `winrt_p2p` 直接反映 `host_autonomous_go` 能力，不再启动后台 `FindAllAsyncAqsFilter` 枚举。相关平台权限说明见[微软的 Wi-Fi 与位置访问说明](https://learn.microsoft.com/windows/win32/nativewifi/wi-fi-access-location-changes)。
 
 ### 两阶段无线网卡兼容性自检（`LocalGoVerified` vs `Verified`）
 

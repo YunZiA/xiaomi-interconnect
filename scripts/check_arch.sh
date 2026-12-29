@@ -1017,6 +1017,168 @@ then
     FAILED=1
 fi
 
+# Windows 零位置权限 Wi-Fi API 防回退门禁：
+# 1. 剥离注释与字符串字面量后扫描 interconnect-driver-windows/src 全部 .rs 文件，
+#    禁止在可执行代码中重新引入触发 Windows 位置权限审计的 WLAN/WinRT API；
+# 2. 校验 interconnect-driver-windows/Cargo.toml 不引入 Devices_WiFi 或 Devices_Geolocation 特性。
+if ! python3 - <<'PY'
+import pathlib, re, sys
+
+FORBIDDEN_WIN_LOCATION_RE = re.compile(
+    r"\b("
+    r"wlan_intf_opcode_current_connection|"
+    r"WlanGetNetworkBssList|"
+    r"WlanGetAvailableNetworkList|"
+    r"WlanScan|"
+    r"WLAN_NOTIFICATION_SOURCE_MSM|"
+    r"GetLanIdentifiers|"
+    r"Geolocator|"
+    r"WiFiAdapter"
+    r")\b"
+)
+FORBIDDEN_CARGO_FEATURE_RE = re.compile(
+    r"(?<!\w)(Devices_WiFi|Devices_Geolocation)(?!\w)"
+)
+
+
+def strip_rust_comments_and_strings(src: str) -> str:
+    """将 Rust 注释与字符串/字符字面量替换为空格，严格保留换行符以保持行号不变。"""
+    out = []
+    n = len(src)
+    i = 0
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        # 行注释
+        if ch == "/" and nxt == "/":
+            out.append("  ")
+            i += 2
+            while i < n and src[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        # 块注释（支持 Rust 嵌套块注释）
+        if ch == "/" and nxt == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                elif src[i] == "\n":
+                    out.append("\n")
+                    i += 1
+                else:
+                    out.append(" ")
+                    i += 1
+            continue
+        # 原始字符串字面量: r"...", r#"..."#, br#"..."#, cr#"..."#
+        raw_prefix = 0
+        if ch == "r":
+            raw_prefix = 1
+        elif ch in ("b", "c") and nxt == "r":
+            raw_prefix = 2
+        if raw_prefix:
+            j = i + raw_prefix
+            hashes = 0
+            while j < n and src[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and src[j] == '"':
+                out.append(" " * (j - i + 1))
+                i = j + 1
+                closing = '"' + ("#" * hashes)
+                while i < n:
+                    if src.startswith(closing, i):
+                        out.append(" " * len(closing))
+                        i += len(closing)
+                        break
+                    out.append("\n" if src[i] == "\n" else " ")
+                    i += 1
+                continue
+        # 普通字符串 / 字节字符串 / C 字符串
+        if ch == '"' or (ch in ("b", "c") and nxt == '"'):
+            step = 2 if ch in ("b", "c") else 1
+            out.append(" " * step)
+            i += step
+            while i < n:
+                c = src[i]
+                if c == "\\" and i + 1 < n:
+                    out.append(" ")
+                    out.append("\n" if src[i + 1] == "\n" else " ")
+                    i += 2
+                elif c == '"':
+                    out.append(" ")
+                    i += 1
+                    break
+                else:
+                    out.append("\n" if c == "\n" else " ")
+                    i += 1
+            continue
+        # 字符 / 字节字符字面量（排除生命周期 'a）
+        if ch == "'" or (ch == "b" and nxt == "'"):
+            start_q = i + (1 if ch == "b" else 0)
+            if start_q + 2 < n and src[start_q + 1] == "\\":
+                end_q = start_q + 3
+                while end_q < n and end_q <= start_q + 10 and src[end_q] != "'" and src[end_q] != "\n":
+                    end_q += 1
+                if end_q < n and src[end_q] == "'":
+                    out.append(" " * (end_q - i + 1))
+                    i = end_q + 1
+                    continue
+            elif start_q + 2 < n and src[start_q + 2] == "'" and src[start_q + 1] != "\n":
+                out.append(" " * (start_q + 3 - i))
+                i = start_q + 3
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+errors = []
+win_src = pathlib.Path("interconnect-sdk/crates/interconnect-driver-windows/src")
+if not win_src.is_dir():
+    errors.append(f"缺少目录: {win_src.as_posix()}")
+else:
+    for path in sorted(win_src.rglob("*.rs")):
+        rel = path.as_posix()
+        text = path.read_text(encoding="utf-8")
+        stripped = strip_rust_comments_and_strings(text)
+        for m in FORBIDDEN_WIN_LOCATION_RE.finditer(stripped):
+            line_no = stripped.count("\n", 0, m.start()) + 1
+            errors.append(
+                f"{rel}:{line_no}: Windows 驱动禁止调用受位置权限门控的 API `{m.group(1)}`"
+            )
+
+win_cargo = pathlib.Path("interconnect-sdk/crates/interconnect-driver-windows/Cargo.toml")
+if not win_cargo.is_file():
+    errors.append(f"缺少文件: {win_cargo.as_posix()}")
+else:
+    for line_no, raw_line in enumerate(win_cargo.read_text(encoding="utf-8").splitlines(), 1):
+        code_part = raw_line.split("#", 1)[0]
+        for m in FORBIDDEN_CARGO_FEATURE_RE.finditer(code_part):
+            errors.append(
+                f"{win_cargo.as_posix()}:{line_no}: Windows 驱动 Cargo.toml 禁止启用 `{m.group(1)}` 特性"
+            )
+
+if errors:
+    print("[门禁失败] Windows 零位置权限 Wi-Fi API 静态门禁检查未通过：", file=sys.stderr)
+    for err in errors[:50]:
+        print("  " + err, file=sys.stderr)
+    if len(errors) > 50:
+        print(f"  ... 共 {len(errors)} 处违规", file=sys.stderr)
+    sys.exit(1)
+PY
+then
+    FAILED=1
+fi
+
 if [[ "$FAILED" -ne 0 ]]; then
     echo "架构防回退门禁检查未通过。" >&2
     exit 1

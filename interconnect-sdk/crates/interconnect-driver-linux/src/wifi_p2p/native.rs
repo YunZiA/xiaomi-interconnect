@@ -133,8 +133,8 @@ fn should_restore_previous_connection(
     true
 }
 
-impl Drop for TemporaryConnection {
-    fn drop(&mut self) {
+impl TemporaryConnection {
+    fn cleanup(&mut self) {
         let current_name = self
             .runner
             .run(
@@ -230,6 +230,14 @@ impl Drop for TemporaryConnection {
             }
             _ => tracing::warn!("Previous Wi-Fi restoration is not confirmed after P2P session"),
         }
+    }
+}
+
+impl Drop for TemporaryConnection {
+    fn drop(&mut self) {
+        self.cleanup();
+        // 清理临时连接并尝试恢复原 Wi-Fi 后统一失效 SSID 缓存，避免后续读到切网前快照。
+        crate::network::invalidate_ssid_cache();
     }
 }
 

@@ -345,7 +345,7 @@ pub(super) fn snapshot_primary_network() -> Option<PrimaryNetworkSnapshot> {
     let default_route = default_route_info();
     let connected = info.state == WifiConnectionState::Connected
         || (info.state == WifiConnectionState::Unknown && !local_addresses.is_empty());
-    let network_token = crate::network::preferred_lan_ssid().unwrap_or_default();
+    let network_token = crate::network::preferred_lan_ssid_live().unwrap_or_default();
     let network_fingerprint = compute_network_fingerprint(&iface_name, &network_token);
     let connectivity = if !connected {
         ConnectivityState::Disconnected
@@ -403,9 +403,7 @@ pub(super) fn local_wifi_info() -> Option<WifiInterfaceInfo> {
 pub(super) fn live_wifi_association() -> Option<LiveWifiAssociation> {
     let info = local_wifi_info()?;
     let connected_ssid = if info.state == WifiConnectionState::Connected {
-        with_default_interface(|iface| iface.ssid())
-            .flatten()
-            .or_else(crate::network::preferred_lan_ssid)
+        crate::network::preferred_lan_ssid_live()
     } else {
         None
     };
@@ -421,6 +419,132 @@ enum CoreWlanAssociateOutcome {
     NotFound,
     Cancelled,
     Error(String),
+}
+
+/// CoreWLAN 单次关联未直接成功时，下一步应执行的降级动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JoinFallbackAction {
+    /// 先尝试免定位权限的 `/usr/sbin/networksetup` 兜底关联。
+    TryNetworksetup,
+    /// `networksetup` 兜底已失败且扫描仍未命中时，作为最后手段请求 CoreLocation 扫描授权。
+    RequestLocationAuth,
+    /// 无需额外降级动作，继续按重试预算轮询扫描。
+    RetryOnly,
+}
+
+/// `NotFound` 场景下允许通过免定位 `networksetup` 尝试关联的最大次数（首次 + 2 次瞬时重试），
+/// 覆盖手机 P2P GO 尚未开始广播的冷启动窗口，避免过早回退到 `CoreLocation`。
+const MAX_NETWORKSETUP_NOT_FOUND_ATTEMPTS: u8 = 3;
+
+/// P2P 入组循环的降级决策状态机（免定位优先：`networksetup` 先于 `CoreLocation`）。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct JoinFallbackState {
+    networksetup_attempts: u8,
+    networksetup_stopped: bool,
+    requested_location_auth: bool,
+}
+
+impl JoinFallbackState {
+    /// 记录一次 `networksetup` 失败；若表现为鉴权/口令错误，则立即停止后续兜底重试且不再请求定位授权。
+    fn note_networksetup_failure(&mut self, err_msg: &str) {
+        if looks_like_auth_error(err_msg) {
+            self.networksetup_stopped = true;
+        }
+    }
+
+    /// 根据本次 `CoreWLAN` 失败类型推进状态并返回下一步降级动作。
+    ///
+    /// 约束：
+    /// - `NotFound` 在未触发终止条件时优先尝试最多 `MAX_NETWORKSETUP_NOT_FOUND_ATTEMPTS` 次免定位 `networksetup` 兜底；
+    /// - 仅在 `NotFound`、未因鉴权错误中止且 `networksetup` 重试耗尽后，才允许最多请求一次 `CoreLocation` 授权；
+    /// - `Error` 场景最多尝试一次 `networksetup` 兜底，绝不主动请求 `CoreLocation` 授权。
+    fn decide(&mut self, outcome: &CoreWlanAssociateOutcome) -> JoinFallbackAction {
+        match outcome {
+            CoreWlanAssociateOutcome::NotFound => {
+                if !self.networksetup_stopped
+                    && self.networksetup_attempts < MAX_NETWORKSETUP_NOT_FOUND_ATTEMPTS
+                {
+                    self.networksetup_attempts += 1;
+                    JoinFallbackAction::TryNetworksetup
+                } else if !self.networksetup_stopped && !self.requested_location_auth {
+                    self.requested_location_auth = true;
+                    JoinFallbackAction::RequestLocationAuth
+                } else {
+                    JoinFallbackAction::RetryOnly
+                }
+            }
+            CoreWlanAssociateOutcome::Error(_) => {
+                if !self.networksetup_stopped && self.networksetup_attempts == 0 {
+                    self.networksetup_attempts += 1;
+                    JoinFallbackAction::TryNetworksetup
+                } else {
+                    JoinFallbackAction::RetryOnly
+                }
+            }
+            CoreWlanAssociateOutcome::Connected | CoreWlanAssociateOutcome::Cancelled => {
+                JoinFallbackAction::RetryOnly
+            }
+        }
+    }
+}
+
+enum NetworksetupJoinOutcome {
+    Connected { temporary_preference: bool },
+    Cancelled,
+    Failed(String),
+}
+
+/// 通过免定位权限的 `/usr/sbin/networksetup` 尝试一次临时热点关联，
+/// 关联前记录目标是否原本未保存，以便退出时仅清理本次新增的首选项条目。
+fn try_networksetup_join(
+    iface_name: &str,
+    ssid: &str,
+    pwd: &str,
+    deadline: Instant,
+    active: &dyn Fn() -> bool,
+    commit_associate: &dyn Fn() -> bool,
+    association_attempted: &mut bool,
+) -> NetworksetupJoinOutcome {
+    if deadline.saturating_duration_since(Instant::now()).is_zero() {
+        return NetworksetupJoinOutcome::Failed(
+            "剩余入组预算不足，跳过 networksetup 兜底".to_owned(),
+        );
+    }
+    let temporary = restore::is_unsaved(iface_name, ssid, active);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return NetworksetupJoinOutcome::Failed(
+            "剩余入组预算不足，跳过 networksetup 兜底".to_owned(),
+        );
+    }
+    if !commit_associate() {
+        return NetworksetupJoinOutcome::Cancelled;
+    }
+    *association_attempted = true;
+    let mut cmd = Command::new("/usr/sbin/networksetup");
+    cmd.args(macos_networksetup_join_args(iface_name, ssid, pwd));
+    match run_command_bounded(cmd, remaining.min(Duration::from_secs(6)), active) {
+        Ok(output) => {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if let Some(err_msg) =
+                macos_networksetup_output_error(&stdout, &stderr, output.status.success())
+            {
+                NetworksetupJoinOutcome::Failed(err_msg)
+            } else {
+                NetworksetupJoinOutcome::Connected {
+                    temporary_preference: temporary,
+                }
+            }
+        }
+        Err(fallback_err) => {
+            if !active() {
+                NetworksetupJoinOutcome::Cancelled
+            } else {
+                NetworksetupJoinOutcome::Failed(fallback_err.to_string())
+            }
+        }
+    }
 }
 
 fn corewlan_associate_once(
@@ -595,7 +719,7 @@ pub(super) fn join(
         .unwrap_or_else(|| "en0".to_owned());
     let was_connected = info.state == WifiConnectionState::Connected
         || has_non_p2p_ipv4(&iface_name, cfg.peer_ipv4);
-    let previous_ssid = crate::network::preferred_lan_ssid();
+    let previous_ssid = crate::network::preferred_lan_ssid_live();
 
     info!(
         interface = %iface_name,
@@ -623,72 +747,71 @@ pub(super) fn join(
     let connect_deadline = Instant::now() + CONNECT_BUDGET;
     let mut saw_network = false;
     let mut last_error: Option<String> = None;
-    let mut checked_authorization = false;
-    let mut tried_networksetup_fallback = false;
+    let mut fallback_state = JoinFallbackState::default();
 
     while Instant::now() < connect_deadline.min(total_deadline) {
         if !active() {
             return Err(cancelled());
         }
-        match corewlan_associate_once(
-            &ssid, pwd, cfg.mac_addr.trim(), &commit_associate, &mut guard.association_attempted,
-        ) {
+        let outcome = corewlan_associate_once(
+            &ssid,
+            pwd,
+            cfg.mac_addr.trim(),
+            &commit_associate,
+            &mut guard.association_attempted,
+        );
+        match outcome {
             CoreWlanAssociateOutcome::Cancelled => return Err(cancelled()),
             CoreWlanAssociateOutcome::Connected => {
                 guard.associated = true;
                 break;
             }
             CoreWlanAssociateOutcome::NotFound => {
-                if !checked_authorization && active() {
-                    checked_authorization = true;
-                    authorization::request_for_scan();
-                }
                 last_error.get_or_insert_with(|| "未扫描到手机 P2P 热点".to_owned());
             }
-            CoreWlanAssociateOutcome::Error(err) => {
+            CoreWlanAssociateOutcome::Error(ref err) => {
                 saw_network = true;
-                last_error = Some(err);
+                last_error = Some(err.clone());
                 warn!("CoreWLAN 关联手机 P2P 热点失败");
-                if !tried_networksetup_fallback {
-                    tried_networksetup_fallback = true;
-                    let temporary = restore::is_unsaved(&iface_name, &ssid, &active);
-                    let remaining = connect_deadline
-                        .min(total_deadline)
-                        .saturating_duration_since(Instant::now());
-                    if !remaining.is_zero() {
-                        if !commit_associate() {
-                            return Err(cancelled());
+            }
+        }
+
+        match fallback_state.decide(&outcome) {
+            JoinFallbackAction::TryNetworksetup => {
+                match try_networksetup_join(
+                    &iface_name,
+                    &ssid,
+                    pwd,
+                    connect_deadline.min(total_deadline),
+                    &active,
+                    &commit_associate,
+                    &mut guard.association_attempted,
+                ) {
+                    NetworksetupJoinOutcome::Connected {
+                        temporary_preference,
+                    } => {
+                        guard.associated = true;
+                        guard.temporary_preference = temporary_preference;
+                        break;
+                    }
+                    NetworksetupJoinOutcome::Cancelled => return Err(cancelled()),
+                    NetworksetupJoinOutcome::Failed(err_msg) => {
+                        fallback_state.note_networksetup_failure(&err_msg);
+                        if looks_like_auth_error(&err_msg) {
+                            saw_network = true;
                         }
-                        guard.association_attempted = true;
-                        let mut cmd = Command::new("/usr/sbin/networksetup");
-                        cmd.args(macos_networksetup_join_args(&iface_name, &ssid, pwd));
-                        match run_command_bounded(cmd, remaining.min(Duration::from_secs(6)), &active) {
-                            Ok(output) => {
-                                let stdout = String::from_utf8_lossy(&output.stdout);
-                                let stderr = String::from_utf8_lossy(&output.stderr);
-                                if let Some(err_msg) = macos_networksetup_output_error(
-                                    &stdout,
-                                    &stderr,
-                                    output.status.success(),
-                                ) {
-                                    last_error = Some(err_msg);
-                                } else {
-                                    guard.associated = true;
-                                    guard.temporary_preference = temporary;
-                                    break;
-                                }
-                            }
-                            Err(fallback_err) => {
-                                if !active() {
-                                    return Err(cancelled());
-                                }
-                                last_error = Some(fallback_err.to_string());
-                            }
-                        }
+                        last_error = Some(err_msg);
                     }
                 }
             }
+            JoinFallbackAction::RequestLocationAuth => {
+                if active() {
+                    authorization::request_for_scan();
+                }
+            }
+            JoinFallbackAction::RetryOnly => {}
         }
+
         let remaining = connect_deadline
             .min(total_deadline)
             .saturating_duration_since(Instant::now());
@@ -712,6 +835,7 @@ pub(super) fn join(
         return Err(join_error(result, message));
     }
 
+    crate::network::invalidate_ssid_cache();
     info!(interface = %iface_name, "已关联手机临时热点");
 
     let dhcp_deadline = (Instant::now() + DHCP_BUDGET).min(total_deadline);
@@ -835,5 +959,76 @@ Ethernet Address: 02:00:00:00:00:02
         let ver = macos_os_version().expect("macOS sysctl 应返回系统版本");
         assert!(ver.starts_with("macOS "));
         let _ = snapshot_primary_network();
+    }
+
+    #[test]
+    fn fallback_state_retries_networksetup_three_times_before_corelocation_on_not_found() {
+        let mut state = JoinFallbackState::default();
+        for _ in 0..MAX_NETWORKSETUP_NOT_FOUND_ATTEMPTS {
+            assert_eq!(
+                state.decide(&CoreWlanAssociateOutcome::NotFound),
+                JoinFallbackAction::TryNetworksetup
+            );
+            state.note_networksetup_failure("Could not find network");
+        }
+        assert_eq!(
+            state.decide(&CoreWlanAssociateOutcome::NotFound),
+            JoinFallbackAction::RequestLocationAuth
+        );
+        assert_eq!(
+            state.decide(&CoreWlanAssociateOutcome::NotFound),
+            JoinFallbackAction::RetryOnly
+        );
+    }
+
+    #[test]
+    fn fallback_state_stops_retries_and_skips_corelocation_on_auth_error() {
+        let mut state = JoinFallbackState::default();
+        assert_eq!(
+            state.decide(&CoreWlanAssociateOutcome::NotFound),
+            JoinFallbackAction::TryNetworksetup
+        );
+        state.note_networksetup_failure("Failed to join network: invalid password");
+        assert_eq!(
+            state.decide(&CoreWlanAssociateOutcome::NotFound),
+            JoinFallbackAction::RetryOnly
+        );
+        assert_eq!(
+            state.decide(&CoreWlanAssociateOutcome::Error("assoc error".into())),
+            JoinFallbackAction::RetryOnly
+        );
+        assert!(!state.requested_location_auth);
+    }
+
+    #[test]
+    fn fallback_state_tries_networksetup_once_without_corelocation_on_error() {
+        let mut state = JoinFallbackState::default();
+        let err = CoreWlanAssociateOutcome::Error("association failed".into());
+        assert_eq!(state.decide(&err), JoinFallbackAction::TryNetworksetup);
+        assert_eq!(state.decide(&err), JoinFallbackAction::RetryOnly);
+        assert!(!state.requested_location_auth);
+    }
+
+    #[test]
+    fn fallback_state_exhausts_remaining_attempts_then_requests_corelocation_once_after_error() {
+        let mut state = JoinFallbackState::default();
+        let err = CoreWlanAssociateOutcome::Error("scan error".into());
+        assert_eq!(state.decide(&err), JoinFallbackAction::TryNetworksetup);
+        assert_eq!(
+            state.decide(&CoreWlanAssociateOutcome::NotFound),
+            JoinFallbackAction::TryNetworksetup
+        );
+        assert_eq!(
+            state.decide(&CoreWlanAssociateOutcome::NotFound),
+            JoinFallbackAction::TryNetworksetup
+        );
+        assert_eq!(
+            state.decide(&CoreWlanAssociateOutcome::NotFound),
+            JoinFallbackAction::RequestLocationAuth
+        );
+        assert_eq!(
+            state.decide(&CoreWlanAssociateOutcome::NotFound),
+            JoinFallbackAction::RetryOnly
+        );
     }
 }

@@ -77,18 +77,20 @@ netsh wlan show drivers
 | B. WinRT `WiFiDirectDevice.FromIdAsync` 主动入组 | 通过 WinRT 设备枚举与配对协商加入手机组 | 发现周期 >5 s 且绕开手机下发的 SSID/口令模型 | 不采用（仅保留诊断探针） |
 | **C. Windows 虚拟网卡 Autonomous GO（推荐优先）** | `WiFiDirectAdvertisementPublisher`（Autonomous GO + LegacySettings）+ `WiFiDirectConnectionListener` + IP Helper 非 APIPA 网关自检 | 无线网卡与驱动支持 Wi-Fi Direct 虚拟适配器；无移动热点资源冲突 | 主方案（失败/APIPA 时自动回退路线 A） |
 
-### 2.1 路线 A 的 API 序列
+### 2.1 路线 A 的 API 序列（零位置权限）
+
+> 为避免触发 Windows 位置权限审计，Windows 驱动在后台刷新与主动入组/自检全路径均**零位置权限 API 调用**：不再调用 `WlanScan`、`WlanGetAvailableNetworkList`、`WlanGetNetworkBssList` 或 `wlan_intf_opcode_current_connection`（由 `scripts/check_arch.sh` 静态门禁锁死）。
 
 | 步骤 | API | 说明 |
 |---|---|---|
-| 打开会话 | `WlanOpenHandle(2, NULL, &ver, &h)` | 普通用户可调用 |
+| 打开会话 | `WlanOpenHandle(2, NULL, &ver, &h)` | 普通用户可调用，无位置权限要求 |
 | 选接口 | `WlanEnumInterfaces` | 排除描述含 `Wi-Fi Direct` / `Hyper-V` 的虚拟适配器 |
-| 可用网络 | `WlanGetAvailableNetworkList(WLAN_AVAILABLE_NETWORK_INCLUDE_ALL_MANUAL_HIDDEN_PROFILES)` | 记录 `bNetworkConnectable` 与 `wlanNotConnectableReason` |
-| 写 profile | `WlanSetProfile(h, &guid, WLAN_PROFILE_USER, xml, NULL, true, NULL, &reason)` | **`WLAN_PROFILE_USER` 是免提权的关键** |
-| 唤醒扫描 | `WlanScan` | 700 ms 一轮，最多 2 s；只为诊断与日志，profile 可连隐藏 SSID |
-| 等连接 | 轮询 `WlanQueryInterface(h, &guid, wlan_intf_opcode_current_connection, …)` | 返回 `WLAN_CONNECTION_ATTRIBUTES`；当前实现核对关联状态与目标 SSID |
+| 订阅通知 | `WlanRegisterNotification(h, WLAN_NOTIFICATION_SOURCE_ACM, ...)` | 仅订阅 ACM 连接生命周期事件，不触发位置权限 |
+| 写 profile | `WlanSetProfile(h, &guid, WLAN_PROFILE_USER, xml, NULL, true, NULL, &reason)` | **`WLAN_PROFILE_USER` 是免提权的关键**；profile 可直连隐藏 SSID，无需前置扫描 |
+| 发起关联 | `WlanConnect` | 直接按 profile 名发起关联 |
+| 等连接 | `WlanRegisterNotification(ACM)` 事件 + `GetConnectedSsid()` | 通过 ACM 关联完成/失败通知与 `GetConnectedSsid()` 核对目标 SSID，不再轮询 `wlan_intf_opcode_current_connection` |
 | 等地址 | `ConvertInterfaceGuidToLuid` + `GetAdaptersAddresses(AF_UNSPEC)` | 只看已加入接口的无线地址；优先手机声明的 `/24` 网段，默认 `192.168.49.0/24` 仅回退 |
-| 清理 | 仅当仍连着本次目标 SSID 时 `WlanDisconnect`，随后删除唯一临时 profile 并关闭句柄 | 避免 Drop 断开用户已经切换到的其它 WLAN；Windows 尝试回连原网络 |
+| 清理 | 仅当 `GetConnectedSsid()` 仍连着本次目标 SSID 时 `WlanDisconnect`，随后删除唯一临时 profile 并关闭句柄 | 避免 Drop 断开用户已经切换到的其它 WLAN；Windows 尝试回连原网络 |
 
 profile XML 的 `name` 为 `xiaomi-p2p-gc-<pid>-<serial>`（每会话唯一，避免覆盖或删除用户已有的同名 profile）；下例仅展示 SSID/认证结构：
 
@@ -124,7 +126,7 @@ DeviceInformation::FindAllAsyncAqsFilter(...)    -> Ok（耗时 5.27 s）
 
 即**枚举**并未被包身份拦下，只是要等系统的 P2P 发现周期（5 s 以上）。因此：
 
-- 诊断里的 `p2p.winrt_p2p` 由后台线程探测，未完成前为 `false`，不进快照的同步路径；
+- 诊断里的 `p2p.winrt_p2p` 已改为直接反映 `P2pCapabilities::host_autonomous_go` 能力（即 `WiFiDirectAdvertisementPublisher` 建组能力），**不再启动后台 `FindAllAsyncAqsFilter` 枚举**；
 - 依旧不用它做**接入**：`FromIdAsync` 会走微软自己的 GO 协商与配网，而协议要求
   加入手机已经建好、且用 `ssid`/`pwd` 明文下发的那一组，并连 `192.168.49.1` 的 KCP。
   两条路即使都“连上”，地址与路由模型也不一致，收益不抵成本。
@@ -186,12 +188,11 @@ pub enum P2pStatus {
 }
 
 pub struct P2pCapabilities {
-    pub join_legacy_ap: bool,   // WlanSetProfile + WlanConnect 可用
-    pub discover_group: bool,   // WlanScan / WlanGetAvailableNetworkList 可用
+    pub join_legacy_ap: bool,      // WlanSetProfile + WlanConnect 可用
+    pub host_autonomous_go: bool,  // WiFiDirectAdvertisementPublisher 虚拟网卡建组可用
 }
 
-// `Windows.Devices.WiFiDirect` 只做诊断展示，不进 `P2pStatus`：
-// 枚举要 5 s 以上，必须后台探测。
+// `winrt_p2p` 直接反映 `host_autonomous_go` 能力，不再启动后台 `FindAllAsyncAqsFilter` 枚举。
 pub fn winrt_p2p_available() -> bool;
 ```
 
@@ -250,10 +251,11 @@ sequenceDiagram
 
 ### 3.5 MAC 与频率
 
-| 数据 | Windows 实现 |
+| 数据 | Windows 实现（零位置权限） |
 |---|---|
 | Wi-Fi MAC | 通过 `GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST \| GAA_FLAG_SKIP_MULTICAST, …)` 读取目标无线网卡（`IF_TYPE_IEEE80211`）的 `PhysicalAddress`，以大写十六进制表示，各字节用冒号分隔。读取地址不需要查询 BSS 列表。 |
-| 频率 | 直连协商或自检时，通过 `WlanGetNetworkBssList` 按当前 BSSID 读取 `ulChCenterFrequency`（kHz），除以 1000 得到 MHz。无法确认时用 `0` 表示未知。 |
+| SSID | 统一通过 WinRT `ConnectionProfile::GetConnectedSsid()` 读取（不调用 `wlan_intf_opcode_current_connection`），跨身份共享 `SsidCache`。 |
+| 频率 | 优先通过免位置权限的 `WlanQueryInterface(..., wlan_intf_opcode_realtime_connection_quality, ...)` 读取当前链路频率，不可用时回退至 `wlan_intf_opcode_channel_number` 换算中心频率（MHz）；不再调用 `WlanGetNetworkBssList`。无法确认时用 `0` 表示未知。 |
 | 蓝牙 MAC | `BluetoothAdapter::GetDefaultAsync()?.BluetoothAddress()`（`Devices_Bluetooth` 特性已有，`winrt_adapter.rs` 已在用）→ `u64` 转 `AA:BB:CC:DD:EE:FF` |
 
 入组前，驱动在同一次 WLAN 接口枚举中选择候选网卡并观察主网连接态。多网卡时优先用空闲网卡入组。`WifiInterfaceInfo` 的 MAC 与频率始终绑定候选接口，候选接口空闲时频率为 `0`，不借用另一张已连接网卡的频率。主网频率由独立的主网快照供网络保护和信道规划使用，详见[无线网卡诊断](modules/14_logging_and_diagnostics.md#并发能力画像诊断视图)。
@@ -275,13 +277,9 @@ sequenceDiagram
 命名细节（都在 `windows::Win32::NetworkManagement` 下）：
 
 - 接口枚举：`WlanEnumInterfaces` → `WLAN_INTERFACE_INFO_LIST`，状态判 `wlan_interface_state_connected`。
-- opcode 是 newtype：`wlan_intf_opcode_current_connection` / `wlan_intf_opcode_channel_number`
-  （**不是** `WLAN_INTF_OPCODE_CURRENT_CONNECTION`）。
-- 可用网络标志：`WLAN_AVAILABLE_NETWORK_INCLUDE_ALL_MANUAL_HIDDEN_PROFILES`。
+- 频率与连接事件：使用免位置权限的 `WlanRegisterNotification(WLAN_NOTIFICATION_SOURCE_ACM)`、`wlan_intf_opcode_realtime_connection_quality`（回退 `wlan_intf_opcode_channel_number`）及 `GetConnectedSsid()`；禁止调用 `wlan_intf_opcode_current_connection`、`WlanScan`、`WlanGetAvailableNetworkList`、`WlanGetNetworkBssList`（由 `scripts/check_arch.sh` 静态门禁阻断）。
 - `IF_TYPE_IEEE80211 = 71` 在 `IpHelper` 模块里，不在 `Ndis`。
 - 结构体字段是 camelCase（`wlanConnectionMode` / `strProfile` / `dot11BssType` / `dwFlags`）。
-- `WLAN_CONNECTION_ATTRIBUTES.strProfileName` 是定长 `[u16; 256]`，需自行截到首个 NUL 再转 `String`；
-  关联成功的判断用 `isState` + `wlanAssociationAttributes.dot11Ssid`（长度在 `DOT11_SSID.uSSIDLength`）。
 
 ### 3.7 声明一致性
 
@@ -312,7 +310,7 @@ sequenceDiagram
   "preference": "auto",                   // auto | always | never（MISHARE_P2P）
   "wifi_mac": "AA:BB:CC:DD:EE:FF",
   "wifi_frequency": 5745,
-  "winrt_p2p": false,                     // Windows.Devices.WiFiDirect 探针
+  "winrt_p2p": false,                     // 反映 host_autonomous_go 能力（不启动后台 FindAllAsyncAqsFilter）
   "joins": 3,                             // 成功 + 失败
   "failures": 1,
   "last_join": {

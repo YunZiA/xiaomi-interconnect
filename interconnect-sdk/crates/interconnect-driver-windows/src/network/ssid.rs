@@ -1,19 +1,84 @@
 //! 后台只读取连接配置中的 SSID，避免查询包含 BSSID 的当前连接详情而触发位置访问。
 //! 参见微软 2025-05-30 的说明 <https://learn.microsoft.com/windows/win32/nativewifi/wi-fi-access-location-changes>。
 
-mod cache;
-
-use self::cache::SsidCache;
+use interconnect_core::driver_api::network::SsidCache;
 use std::sync::OnceLock;
-use windows::core::HSTRING;
+use std::time::Duration;
+use windows::core::{GUID, HSTRING};
 use windows::Networking::Connectivity::{
     ConnectionProfile, NetworkConnectivityLevel, NetworkInformation,
     NetworkStatusChangedEventHandler,
 };
 
 // 所有身份共享同一份系统网络状态。仅注册一次进程级通知，不捕获运行时或账号对象。
-static CACHE: SsidCache = SsidCache::new();
+static CACHE: SsidCache = SsidCache::new(Duration::from_secs(60), Duration::from_secs(15));
 static SUBSCRIPTION: OnceLock<Option<i64>> = OnceLock::new();
+
+/// 主动使进程级 SSID 缓存失效，确保下次读取重新向系统查询。
+pub(crate) fn invalidate_ssid_cache() {
+    CACHE.invalidate();
+}
+
+/// 指定无线网卡当前活跃连接的 SSID 与系统配置名。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdapterConnectionProfile {
+    pub ssid: String,
+    pub profile_name: String,
+}
+
+/// 通过 WinRT `NetworkInformation` 查询指定网卡 GUID 当前已连接的 WLAN SSID 与配置名。
+///
+/// 该路径不读取 BSSID，不触发 Windows 位置权限门控。
+pub(crate) fn connected_profile_for_adapter(guid: &GUID) -> Option<AdapterConnectionProfile> {
+    crate::com::ensure_com_initialized();
+    let profiles = NetworkInformation::GetConnectionProfiles().ok()?;
+    let count = profiles.Size().ok()?;
+    for index in 0..count {
+        let Ok(profile) = profiles.GetAt(index) else {
+            continue;
+        };
+        if profile.IsWlanConnectionProfile() != Ok(true) {
+            continue;
+        }
+        let Ok(level) = profile.GetNetworkConnectivityLevel() else {
+            continue;
+        };
+        if level == NetworkConnectivityLevel::None {
+            continue;
+        }
+        let Ok(adapter) = profile.NetworkAdapter() else {
+            continue;
+        };
+        if adapter.NetworkAdapterId().ok() != Some(*guid) {
+            continue;
+        }
+        let ssid = profile
+            .WlanConnectionProfileDetails()
+            .ok()
+            .and_then(|details| details.GetConnectedSsid().ok())
+            .map(|value| value.to_string_lossy());
+        let profile_name = profile
+            .ProfileName()
+            .ok()
+            .map(|value| value.to_string_lossy());
+        if let Some(found) = build_adapter_connection_profile(ssid, profile_name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+/// 从读取到的 SSID 与系统配置名构造 `AdapterConnectionProfile`；SSID 缺失或为空时返回 `None`。
+fn build_adapter_connection_profile(
+    ssid: Option<String>,
+    profile_name: Option<String>,
+) -> Option<AdapterConnectionProfile> {
+    let ssid = ssid.filter(|value| !value.is_empty())?;
+    let profile_name = profile_name
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| ssid.clone());
+    Some(AdapterConnectionProfile { ssid, profile_name })
+}
 
 /// 优先取系统首选连接的 SSID。无活跃 WLAN、无法唯一确定名称或查询失败时返回 `None`。
 pub fn preferred_lan_ssid() -> Option<String> {
@@ -128,5 +193,41 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn adapter_connection_profile_falls_back_to_ssid_and_rejects_empty_ssid() {
+        assert_eq!(
+            build_adapter_connection_profile(
+                Some("示例热点".to_owned()),
+                Some("示例配置".to_owned()),
+            ),
+            Some(AdapterConnectionProfile {
+                ssid: "示例热点".to_owned(),
+                profile_name: "示例配置".to_owned(),
+            })
+        );
+        assert_eq!(
+            build_adapter_connection_profile(Some("示例热点".to_owned()), Some(String::new())),
+            Some(AdapterConnectionProfile {
+                ssid: "示例热点".to_owned(),
+                profile_name: "示例热点".to_owned(),
+            })
+        );
+        assert_eq!(
+            build_adapter_connection_profile(Some("示例热点".to_owned()), None),
+            Some(AdapterConnectionProfile {
+                ssid: "示例热点".to_owned(),
+                profile_name: "示例热点".to_owned(),
+            })
+        );
+        assert_eq!(
+            build_adapter_connection_profile(Some(String::new()), Some("示例配置".to_owned())),
+            None
+        );
+        assert_eq!(
+            build_adapter_connection_profile(None, Some("示例配置".to_owned())),
+            None
+        );
     }
 }

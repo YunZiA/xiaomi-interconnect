@@ -150,6 +150,7 @@ impl WifiP2pDriver for LinuxWifiP2pDriver {
         if let Ok(mut cache) = self.cached_concurrency.lock() {
             *cache = None;
         }
+        crate::network::invalidate_ssid_cache();
     }
 
     fn host_group(
@@ -195,7 +196,7 @@ impl WifiP2pDriver for LinuxWifiP2pDriver {
         if let Some((state, ssid)) = iface_name.and_then(nl80211::query_live_iw_link) {
             let connected_ssid = if state == WifiConnectionState::Connected {
                 ssid.or_else(|| {
-                    crate::network::preferred_lan_ssid().filter(|s| !s.trim().is_empty())
+                    crate::network::preferred_lan_ssid_live().filter(|s| !s.trim().is_empty())
                 })
             } else {
                 None
@@ -207,7 +208,7 @@ impl WifiP2pDriver for LinuxWifiP2pDriver {
             });
         }
         let connected_ssid = (info.state == WifiConnectionState::Connected)
-            .then(crate::network::preferred_lan_ssid)
+            .then(crate::network::preferred_lan_ssid_live)
             .flatten()
             .filter(|s| !s.trim().is_empty());
         Some(LiveWifiAssociation {
@@ -239,7 +240,7 @@ impl WifiP2pDriver for LinuxWifiP2pDriver {
     ) -> anyhow::Result<P2pAssociation> {
         stop.check()?;
         anyhow::ensure!(active(), "Wi-Fi 入组许可已撤销");
-        self.diagnostics.join_recorded(cfg, stop, |cfg, stop| {
+        let result = self.diagnostics.join_recorded(cfg, stop, |cfg, stop| {
             let (local_addr, interface, guard) =
                 native::connect_staged(cfg, stop, active, will_associate)?;
             Ok(P2pAssociation {
@@ -247,7 +248,9 @@ impl WifiP2pDriver for LinuxWifiP2pDriver {
                 interface: NetworkInterfaceId(interface),
                 guard: Box::new(guard),
             })
-        })
+        });
+        crate::network::invalidate_ssid_cache();
+        result
     }
 }
 

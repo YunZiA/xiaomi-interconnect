@@ -24,7 +24,6 @@ pub struct WindowsWifiP2pDriver {
     interfaces: Arc<WifiInterfaces>,
     concurrency_cache: Mutex<Option<(Instant, String, WifiConcurrencyCapabilities)>>,
     background_scan_suppressed: Arc<AtomicBool>,
-    winrt_probe: native::WinrtP2pProbe,
 }
 
 /// 在释放原生 P2P 入组守卫并触发原网络恢复后清空网卡状态与频率缓存。
@@ -43,6 +42,7 @@ impl Drop for CacheInvalidatingJoinGuard {
     fn drop(&mut self) {
         drop(self.inner.take());
         self.interfaces.clear();
+        crate::network::invalidate_ssid_cache();
     }
 }
 
@@ -76,9 +76,12 @@ impl WindowsWifiP2pDriver {
     pub fn join_stats(&self) -> (u64, u64) {
         self.diagnostics.join_stats()
     }
-    /// 非阻塞查询 `Windows.Devices.WiFiDirect` 设备枚举是否可用（仅用于诊断展示）。
+    /// 查询本机 `Windows.Devices.WiFiDirect` Autonomous GO 广播器是否可用（仅用于诊断展示）。
     pub fn winrt_p2p_available(&self) -> bool {
-        self.winrt_probe.available()
+        matches!(
+            self.status(),
+            P2pStatus::Ready { capabilities, .. } if capabilities.host_autonomous_go
+        )
     }
 
     fn hardware_capabilities(&self, status: &P2pStatus) -> WifiConcurrencyCapabilities {

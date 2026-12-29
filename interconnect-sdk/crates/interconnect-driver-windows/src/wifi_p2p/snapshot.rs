@@ -1,10 +1,12 @@
 //! Windows 主网络快照采集与虚拟 GO 实际工作频率反查。
 //!
-//! 基于 `WlanEnumInterfaces`、`WlanQueryInterface`、`GetAdaptersAddresses` 与 `GetBestRoute2`
-//! 采集主 STA 连接态、脱敏网络指纹、本地 IPv4、默认路由出口与当前中心频率，
-//! 供 `NetworkProtectionGuard` 与 `virtual_go` 建组前后复核使用。
+//! 基于 `WlanEnumInterfaces`、无位置门控频率查询、WinRT `NetworkInformation`、
+//! `GetAdaptersAddresses` 与 `GetBestRoute2` 采集主 STA 连接态、脱敏网络指纹、
+//! 本地 IPv4、默认路由出口与当前中心频率，供 `NetworkProtectionGuard` 与 `virtual_go` 建组前后复核使用。
 
 use super::native;
+use crate::network::connected_profile_for_adapter;
+use crate::wlan_acm::query_interface_state;
 use interconnect_core::driver_api::wifi_p2p::{
     compute_network_fingerprint, ConnectivityState, NetworkAnomaly, NetworkInterfaceId,
     P2pPrimaryNetworkError, PrimaryNetworkSnapshot, RouteInfo,
@@ -16,10 +18,7 @@ use windows::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceLuidToGuid, GetBestRoute2, MIB_IPFORWARD_ROW2,
 };
 use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
-use windows::Win32::NetworkManagement::WiFi::{
-    wlan_interface_state_connected, wlan_intf_opcode_channel_number, WlanCloseHandle,
-    WlanFreeMemory, WlanQueryInterface,
-};
+use windows::Win32::NetworkManagement::WiFi::{wlan_interface_state_connected, WlanCloseHandle};
 use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN, SOCKADDR_INET};
 
 /// 采集当前主物理无线网卡的网络快照；无可用无线网卡或 WLAN 服务不可用时返回 `None`。
@@ -49,30 +48,27 @@ fn capture_primary_network_with_handle(handle: HANDLE) -> Option<PrimaryNetworkS
         })?;
 
     let interface_guid = native::guid_to_string(&primary.guid);
-    let current = native::current_state(handle, &primary.guid);
-    let connected = current
-        .as_ref()
-        .map(|(state, _, _, _, _)| *state == wlan_interface_state_connected)
+    let connected = query_interface_state(handle, &primary.guid)
+        .map(|state| state == wlan_interface_state_connected)
         .unwrap_or(primary.connected);
-
-    let network_token = current
-        .as_ref()
-        .filter(|(state, _, _, _, _)| *state == wlan_interface_state_connected)
-        .map(|(_, ssid, bssid, _, _)| {
-            format!(
-                "{ssid}|{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-                bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5]
-            )
-        })
-        .unwrap_or_default();
 
     let local_addresses = primary_interface_ipv4s(&primary.guid);
     let default_route = query_default_ipv4_route();
+    let network_token = if connected {
+        let profile = connected_profile_for_adapter(&primary.guid);
+        let gateway = default_route.as_ref().and_then(|route| route.gateway);
+        build_network_token(
+            profile.as_ref().map(|item| item.ssid.as_str()),
+            gateway,
+            &local_addresses,
+        )
+    } else {
+        String::new()
+    };
     let network_fingerprint = compute_network_fingerprint(&interface_guid, &network_token);
 
     let frequency_mhz = if connected {
-        native::bss_frequency_mhz(handle, &primary.guid)
-            .or_else(|| query_interface_channel_frequency_mhz(handle, &primary.guid))
+        native::interface_frequency_mhz(handle, &primary.guid)
     } else {
         None
     };
@@ -103,13 +99,40 @@ fn capture_primary_network_with_handle(handle: HANDLE) -> Option<PrimaryNetworkS
 /// 仅返回系统明确观测到的真实频率；未查到时必须返回 `None`，严禁伪填期望频率。
 pub(super) fn hosted_virtual_go_frequency_mhz(guid: &GUID) -> Option<u32> {
     let handle = native::open_handle().ok()?;
-    let frequency = native::bss_frequency_mhz(handle, guid)
-        .or_else(|| query_interface_channel_frequency_mhz(handle, guid));
+    let frequency = native::interface_frequency_mhz(handle, guid);
     // SAFETY: `handle` 由本函数通过 `native::open_handle()` 打开并独占，所有查询已完成，此处仅关闭一次。
     unsafe {
         let _ = WlanCloseHandle(handle, None);
     }
     frequency
+}
+
+/// 基于无位置门控字段（SSID、默认网关与排序后的本地 IPv4）构造脱敏指纹输入令牌。
+fn build_network_token(
+    ssid: Option<&str>,
+    gateway: Option<IpAddr>,
+    local_addresses: &[IpAddr],
+) -> String {
+    let ssid = ssid.map(str::trim).filter(|value| !value.is_empty());
+    let mut ipv4s: Vec<Ipv4Addr> = local_addresses
+        .iter()
+        .filter_map(|addr| match addr {
+            IpAddr::V4(v4) => Some(*v4),
+            IpAddr::V6(_) => None,
+        })
+        .collect();
+    ipv4s.sort_unstable();
+    ipv4s.dedup();
+    if ssid.is_none() && gateway.is_none() && ipv4s.is_empty() {
+        return String::new();
+    }
+    let ips = ipv4s
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let gw = gateway.map(|ip| ip.to_string()).unwrap_or_default();
+    format!("{}|{}|{}", ssid.unwrap_or_default(), gw, ips)
 }
 
 /// 读取指定 WLAN 接口当前绑定的非回环 IPv4 地址列表。
@@ -184,46 +207,6 @@ fn extract_ipv4_from_sockaddr_inet(addr: &SOCKADDR_INET) -> Option<Ipv4Addr> {
     // SAFETY: 已验证地址族为 `AF_INET`，按 `Ipv4` 变体读取 `S_addr` 合法。
     let raw = unsafe { addr.Ipv4.sin_addr.S_un.S_addr };
     Some(Ipv4Addr::from(raw.to_ne_bytes()))
-}
-
-/// 通过 `wlan_intf_opcode_channel_number` 读取接口当前信道号并转换为中心频率（MHz）。
-fn query_interface_channel_frequency_mhz(handle: HANDLE, guid: &GUID) -> Option<u32> {
-    let mut size = 0u32;
-    let mut data: *mut core::ffi::c_void = std::ptr::null_mut();
-    // SAFETY: `handle` 与 `guid` 在调用期间有效，`size` 与 `data` 为有效输出指针；非空 `data` 在下方释放。
-    let code = unsafe {
-        WlanQueryInterface(
-            handle,
-            guid,
-            wlan_intf_opcode_channel_number,
-            None,
-            &mut size,
-            &mut data,
-            None,
-        )
-    };
-    if code != ERROR_SUCCESS.0 || data.is_null() || size < 4 {
-        if !data.is_null() {
-            // SAFETY: `data` 由 `WlanQueryInterface` 分配且非空，异常路径释放一次防泄漏。
-            unsafe { WlanFreeMemory(data) };
-        }
-        return None;
-    }
-    // SAFETY: 已确认返回 `ERROR_SUCCESS`、`data` 非空且 `size >= 4`，该操作码返回 32 位信道号。
-    let channel = unsafe { *(data as *const u32) };
-    // SAFETY: `data` 由本次 `WlanQueryInterface` 分配，读取完成后仅释放一次。
-    unsafe { WlanFreeMemory(data) };
-    channel_number_to_frequency_mhz(channel)
-}
-
-/// 将 2.4 GHz / 5 GHz 常见 802.11 信道号换算为中心频率（MHz）；未知信道返回 `None`。
-fn channel_number_to_frequency_mhz(channel: u32) -> Option<u32> {
-    match channel {
-        1..=13 => Some(2407 + channel * 5),
-        14 => Some(2484),
-        32..=177 => Some(5000 + channel * 5),
-        _ => None,
-    }
 }
 
 /// 反查持有指定 IPv4 地址的网络适配器 GUID，供工作频率和主网路由复核共用。
@@ -331,13 +314,27 @@ mod tests {
     }
 
     #[test]
-    fn channel_number_converts_24ghz_and_5ghz() {
-        assert_eq!(channel_number_to_frequency_mhz(1), Some(2412));
-        assert_eq!(channel_number_to_frequency_mhz(6), Some(2437));
-        assert_eq!(channel_number_to_frequency_mhz(14), Some(2484));
-        assert_eq!(channel_number_to_frequency_mhz(36), Some(5180));
-        assert_eq!(channel_number_to_frequency_mhz(149), Some(5745));
-        assert_eq!(channel_number_to_frequency_mhz(0), None);
+    fn build_network_token_is_deterministic_without_bssid() {
+        let a = build_network_token(
+            Some("示例主网"),
+            Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+            &[
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20)),
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            ],
+        );
+        let b = build_network_token(
+            Some("示例主网"),
+            Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+            &[
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 20)),
+                IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            ],
+        );
+        assert_eq!(a, b);
+        assert_eq!(a, "示例主网|192.0.2.1|192.0.2.10,192.0.2.20");
+        assert_eq!(build_network_token(None, None, &[]), "");
     }
 
     #[test]

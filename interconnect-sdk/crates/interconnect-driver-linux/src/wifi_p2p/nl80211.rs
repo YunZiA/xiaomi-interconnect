@@ -657,7 +657,7 @@ pub(super) fn snapshot_primary_network(primary_iface: Option<&str>) -> Option<Pr
     let frequency_mhz = read_interface_frequency_mhz(&iface);
     let connected = state == WifiConnectionState::Connected
         || (state == WifiConnectionState::Unknown && !local_addresses.is_empty());
-    let token = crate::network::preferred_lan_ssid().unwrap_or_default();
+    let token = crate::network::preferred_lan_ssid_live().unwrap_or_default();
     let network_fingerprint = compute_network_fingerprint(&iface, &token);
     let connectivity = if !connected {
         ConnectivityState::Disconnected
