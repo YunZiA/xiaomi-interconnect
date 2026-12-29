@@ -1,5 +1,9 @@
 //! 平台原生网络接口观察与个人热点 Wi-Fi 入网，不解释 NetBus 介质或业务。
 
+mod ssid;
+
+pub use ssid::preferred_lan_ssid;
+
 use anyhow::{bail, Context};
 use interconnect_core::driver_api::network::{
     windows_hotspot_profile_xml, LocalInterfaceInfo, NetworkInterfaceInfo, WifiJoinRequest,
@@ -11,9 +15,8 @@ use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
 use windows::Win32::NetworkManagement::WiFi::{
     dot11_BSS_type_infrastructure, wlan_connection_mode_profile, wlan_interface_state_connected,
     wlan_intf_opcode_current_connection, WlanCloseHandle, WlanConnect, WlanEnumInterfaces,
-    WlanFreeMemory, WlanOpenHandle, WlanQueryInterface, WlanSetProfile,
-    WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST,
-    WLAN_PROFILE_USER,
+    WlanFreeMemory, WlanOpenHandle, WlanQueryInterface, WlanSetProfile, WLAN_CONNECTION_ATTRIBUTES,
+    WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST, WLAN_INTERFACE_STATE, WLAN_PROFILE_USER,
 };
 
 /// 枚举本机可用的非回环、非链路本地 IPv4 网络接口，不识别上层线路介质。
@@ -55,14 +58,6 @@ pub fn network_interfaces() -> anyhow::Result<Vec<NetworkInterfaceInfo>> {
             point_to_point: false,
         })
         .collect())
-}
-
-/// 返回当前首选无线局域网 SSID；无活跃连接或查询失败时返回 `None`。
-pub fn preferred_lan_ssid() -> Option<String> {
-    let guard = WlanHandleGuard::open().ok()?;
-    let guid = guard.first_interface_guid().ok()?;
-    let (state, ssid) = current_connection_ssid(guard.handle, &guid)?;
-    (state == wlan_interface_state_connected && !ssid.is_empty()).then_some(ssid)
 }
 
 struct WlanHandleGuard {
@@ -110,10 +105,8 @@ impl Drop for WlanHandleGuard {
     }
 }
 
-fn current_connection_ssid(
-    handle: HANDLE,
-    guid: &GUID,
-) -> Option<(windows::Win32::NetworkManagement::WiFi::WLAN_INTERFACE_STATE, String)> {
+/// 仅用于主动连接热点时校验目标网卡，后台刷新使用 `preferred_lan_ssid`。
+fn current_connection_ssid(handle: HANDLE, guid: &GUID) -> Option<(WLAN_INTERFACE_STATE, String)> {
     let mut size = 0u32;
     let mut data_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
     // SAFETY: `handle` 与 `guid` 在调用期间有效，`size` 与 `data_ptr` 为有效栈变量输出指针；成功分配的 `data_ptr` 在下方释放。

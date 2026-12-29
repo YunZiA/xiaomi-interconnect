@@ -310,11 +310,31 @@ impl P2pPolicy {
 
     /// 返回融合驱动探测、本机兼容性历史记录与静态修正规则后的生效并发能力画像。
     pub fn effective_concurrency_capabilities(&self) -> WifiConcurrencyCapabilities {
-        let raw = self.driver.concurrency_capabilities();
         let band = self.current_band();
-        let now_ms = Self::current_unix_ms();
-        let mut effective = self.history.lock()
-            .effective_capabilities(&raw, band, now_ms);
+        let raw = self.driver.concurrency_capabilities();
+        let effective = self
+            .history
+            .lock()
+            .effective_capabilities(&raw, band, Self::current_unix_ms());
+        self.apply_compatibility_rules(effective)
+    }
+
+    /// 周期诊断使用同一份被动快照计算频段与并发能力，避免为补全频段再次触发主动查询。
+    pub fn wifi_diagnostics(&self) -> (WifiInterfaceInfo, WifiConcurrencyCapabilities) {
+        let wifi = self.driver.passive_wifi_info().unwrap_or_default();
+        let band = WifiBand::from_frequency_mhz(wifi.frequency_mhz);
+        let raw = self.driver.concurrency_capabilities();
+        let caps = self
+            .history
+            .lock()
+            .diagnostic_capabilities(&raw, band, Self::current_unix_ms());
+        (wifi, self.apply_compatibility_rules(caps))
+    }
+
+    fn apply_compatibility_rules(
+        &self,
+        mut effective: WifiConcurrencyCapabilities,
+    ) -> WifiConcurrencyCapabilities {
         let compat = self.compatibility_policy_for(&effective);
         if compat.disable_concurrent_go {
             effective.sta_go = CapabilityState::Unsupported;
@@ -742,6 +762,7 @@ impl P2pPolicy {
         self.driver.as_ref()
     }
 
+    /// 直连协商和自检需要的网卡信息，可能触发位置权限。周期采样使用 [`Self::wifi_diagnostics`]。
     pub fn local_wifi_info(&self) -> WifiInterfaceInfo {
         self.driver.local_wifi_info().unwrap_or_default()
     }
@@ -776,7 +797,7 @@ impl P2pPolicy {
                 preference = ?self.p2p_preference(),
                 peer_on_lan = ?peer_on_lan,
                 lan_peer = self.lan_peer_visible(),
-                lan_wifi = ?self.local_wifi_info().state,
+                lan_wifi = ?self.driver.passive_wifi_info().unwrap_or_default().state,
                 "Wi-Fi Direct medium advertisement changed"
             );
         }

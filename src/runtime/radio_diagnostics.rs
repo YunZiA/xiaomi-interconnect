@@ -287,13 +287,14 @@ impl Runtime {
             self.p2p_policy.note_lan_peer_visible();
         }
         let p2p = {
+            // Windows 先刷新被动选卡结果，再让就绪状态和能力画像使用同一张候选网卡。
+            let (wifi, caps) = self.p2p_policy.wifi_diagnostics();
             let status = self.p2p_driver.status();
             let preference = match self.p2p_policy.p2p_preference() {
                 interconnect_core::sdk::P2pPreference::Auto => "auto",
                 interconnect_core::sdk::P2pPreference::Always => "always",
                 interconnect_core::sdk::P2pPreference::Never => "never",
             };
-            let wifi = self.p2p_policy.local_wifi_info();
             #[cfg(target_os = "windows")]
             let winrt_p2p = self.p2p_driver.winrt_p2p_available();
             #[cfg(not(target_os = "windows"))]
@@ -306,7 +307,6 @@ impl Runtime {
                 error: record.error,
                 at_ms: record.at_ms,
             });
-            let caps = self.p2p_policy.effective_concurrency_capabilities();
             let primary_interruptions = self.p2p_policy.primary_interruption_count();
             let active_path = {
                 use crate::host::device_profile::ActiveDiagnosticPath;

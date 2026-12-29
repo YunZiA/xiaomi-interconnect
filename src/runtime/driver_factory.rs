@@ -29,7 +29,7 @@ pub(super) fn register_ble_extensions(
         crate::services::file_transfer::ble_peripheral::peripheral_services(
             move || host.snapshot().local_device.device_name,
             move || {
-                let info = wifi.local_wifi_info().unwrap_or_default();
+                let info = wifi.passive_wifi_info().unwrap_or_default();
                 (info.mac_addr, info.frequency_mhz)
             },
         )

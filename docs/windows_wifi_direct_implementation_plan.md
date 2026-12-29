@@ -252,11 +252,13 @@ sequenceDiagram
 
 | 数据 | Windows 实现 |
 |---|---|
-| Wi-Fi MAC | `GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST\|SKIP_MULTICAST, …)`，取 `IfType == IF_TYPE_IEEE80211(71)`、描述不含 `Wi-Fi Direct` / `virtual` 的适配器，`PhysicalAddress` 格式化成大写冒号 |
-| 频率 | `WlanGetNetworkBssList` 按当前 BSSID 读取 `ulChCenterFrequency`（kHz），除以 1000 得 MHz；不按有歧义的信道号推断频段；未知时返回 `0` |
+| Wi-Fi MAC | 通过 `GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_SKIP_ANYCAST \| GAA_FLAG_SKIP_MULTICAST, …)` 读取目标无线网卡（`IF_TYPE_IEEE80211`）的 `PhysicalAddress`，以大写十六进制表示，各字节用冒号分隔。读取地址不需要查询 BSS 列表。 |
+| 频率 | 直连协商或自检时，通过 `WlanGetNetworkBssList` 按当前 BSSID 读取 `ulChCenterFrequency`（kHz），除以 1000 得到 MHz。无法确认时用 `0` 表示未知。 |
 | 蓝牙 MAC | `BluetoothAdapter::GetDefaultAsync()?.BluetoothAddress()`（`Devices_Bluetooth` 特性已有，`winrt_adapter.rs` 已在用）→ `u64` 转 `AA:BB:CC:DD:EE:FF` |
 
-当前版本通过 WLAN API / IP Helper 读取无线 MAC 与当前 BSS 中心频率；频率无法确认时为 `0`，不再仅凭信道号猜测频段。
+入组前，驱动在同一次 WLAN 接口枚举中选择候选网卡并观察主网连接态。多网卡时优先用空闲网卡入组。`WifiInterfaceInfo` 的 MAC 与频率始终绑定候选接口，候选接口空闲时频率为 `0`，不借用另一张已连接网卡的频率。主网频率由独立的主网快照供网络保护和信道规划使用，详见[无线网卡诊断](modules/14_logging_and_diagnostics.md#并发能力画像诊断视图)。
+
+入组后，`ClientIntroduction` 握手使用实际入组接口 GUID 对应的 MAC。频率优先采用手机在 `WifiP2pConfig.channel` 中明确指定的中心频率或可识别的信道号。该字段缺失或无法识别时，只使用实际入组接口的实测频率，不能借用另一张网卡的主网频率。
 
 ### 3.6 依赖
 

@@ -58,7 +58,7 @@ pub(super) fn probe_concurrency_capabilities(
     let adapter_fingerprint =
         desensitized_adapter_fingerprint(vendor_id, device_id, bus_type, interface_guid);
 
-    let (dual_sta, bands) = query_wlan_hardware_traits();
+    let (dual_sta, bands) = query_wlan_hardware_traits(interface_guid);
 
     let sta_go = if winrt_go_available {
         CapabilityState::Advertised
@@ -259,23 +259,19 @@ fn read_devnode_registry_bytes(devinst: u32, property: u32) -> Option<Vec<u8>> {
     Some(buffer)
 }
 
-/// 通过 `wlanapi` 查询主无线网卡的 Dual-STA 支持态与物理层频段列表。
-fn query_wlan_hardware_traits() -> (CapabilityState, Vec<WifiBand>) {
+/// 只查询与能力画像指纹对应的接口，避免重新选卡时将其他网卡能力写入此画像。
+fn query_wlan_hardware_traits(interface_guid: &str) -> (CapabilityState, Vec<WifiBand>) {
     let Ok(handle) = native::open_handle() else {
         return (CapabilityState::Unknown, Vec::new());
     };
     let result = (|| {
         let interfaces = native::enumerate_interfaces(handle).ok()?;
-        let iface = native::pick_interface(&interfaces)?;
+        let iface = interfaces
+            .iter()
+            .find(|iface| iface.ready && native::guid_to_string(&iface.guid) == interface_guid)?;
         let dual_sta = query_dual_sta_capability(handle, &iface.guid);
-        let mut bands = query_interface_bands(handle, &iface.guid);
-        if let Some(freq) = native::bss_frequency_mhz(handle, &iface.guid) {
-            if let Some(band) = WifiBand::from_frequency_mhz(freq) {
-                if !bands.contains(&band) {
-                    bands.push(band);
-                }
-            }
-        }
+        // 能力画像也由后台诊断刷新，只读驱动声明，不能为补充频段查询含位置数据的 BSS 列表。
+        let bands = query_interface_bands(handle, &iface.guid);
         Some((dual_sta, bands))
     })();
     // SAFETY: `handle` 由本函数通过 `native::open_handle()` 打开并独占，所有查询已结束，此处仅关闭一次。

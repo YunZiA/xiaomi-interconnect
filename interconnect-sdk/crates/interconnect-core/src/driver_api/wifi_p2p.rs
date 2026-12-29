@@ -115,7 +115,14 @@ pub struct LiveWifiAssociation {
 
 /// 独占关联所需资源并在释放时恢复网络。守卫仅由取得它的工作线程持有，
 /// 以兼容具有线程约束的原生 API 句柄。驱动不得将恢复责任转移给业务。
-pub trait P2pJoinGuard {}
+pub trait P2pJoinGuard {
+    /// 读取本次入组实际使用的接口，用于构造 ClientIntroduction。对端已指定信道时
+    /// `include_frequency` 为 false，驱动可跳过频率查询。仅不支持按关联读取的守卫
+    /// 返回 `None`；支持的守卫在字段读取失败时保留空地址或零频率，避免误用其他网卡。
+    fn associated_wifi_info(&self, _include_frequency: bool) -> Option<WifiInterfaceInfo> {
+        None
+    }
+}
 
 /// 成功加入对端 Wi-Fi Direct 组后返回的已建立关联及其生命周期守卫。
 pub struct P2pAssociation {
@@ -133,7 +140,13 @@ pub trait WifiP2pDriver: Send + Sync + 'static {
     /// 查询本机无线接口当前状态与工作频率；不可用时返回 `None`。
     fn local_wifi_info(&self) -> Option<WifiInterfaceInfo>;
 
-    /// 绕过驱动内部短期状态缓存（如 Windows 的 5 秒 `wifi_state` 缓存）实时读取无线网卡关联状态与当前 SSID。
+    /// 供设备发现、蓝牙广播与诊断快照使用。若查询频率需要位置权限，驱动必须覆盖此方法，
+    /// 仅复用未过期的观测值，缺失时频率填 `0`。接口不可用时返回 `None`。
+    fn passive_wifi_info(&self) -> Option<WifiInterfaceInfo> {
+        self.local_wifi_info()
+    }
+
+    /// 绕过驱动内部短期状态缓存（如 Windows 的 5 秒选卡缓存）实时读取无线网卡关联状态与当前 SSID。
     /// 默认从 `local_wifi_info()` 派生；具备缓存或可读取实时关联 SSID 的平台驱动必须覆盖本方法。
     fn live_wifi_association(&self) -> Option<LiveWifiAssociation> {
         self.local_wifi_info().map(|info| LiveWifiAssociation {

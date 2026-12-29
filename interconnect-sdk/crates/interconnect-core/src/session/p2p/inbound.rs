@@ -231,14 +231,11 @@ impl Upgrade {
             }
         }
         stop.check()?;
-        let wifi = policy.local_wifi_info();
-        let frequency = p2p::resolve_p2p_frequency_mhz(self.config.channel, wifi.frequency_mhz);
-        let intro = p2p::client_introduction(
+        let intro = policy.client_introduction_for(
+            &association,
             &self.short_id,
-            &association.local_addr.to_string(),
-            frequency,
+            self.config.channel,
             capabilities,
-            &wifi.mac_addr,
         );
         session.send_message(&encode_logical_transport_packet(
             self.local_id,

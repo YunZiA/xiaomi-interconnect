@@ -204,6 +204,54 @@ fn auto_keeps_wlan_for_clipboard_but_allows_mishare_p2p_on_lan() {
 }
 
 #[test]
+fn diagnostics_skip_frequency_probes_but_direct_negotiation_measures_the_channel() {
+    #[derive(Default)]
+    struct CountingDriver(AtomicUsize);
+
+    impl WifiP2pDriver for CountingDriver {
+        fn capabilities(&self) -> P2pCapabilities {
+            P2pCapabilities {
+                join_legacy_ap: true,
+                ..Default::default()
+            }
+        }
+
+        fn passive_wifi_info(&self) -> Option<WifiInterfaceInfo> {
+            Some(WifiInterfaceInfo {
+                state: WifiConnectionState::Connected,
+                mac_addr: "示例地址".into(),
+                ..Default::default()
+            })
+        }
+
+        fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Some(WifiInterfaceInfo {
+                frequency_mhz: 5955,
+                ..self.passive_wifi_info()?
+            })
+        }
+
+        fn join_group(&self, _: &P2pJoinConfig, _: StopToken) -> anyhow::Result<P2pAssociation> {
+            unreachable!()
+        }
+    }
+
+    let driver = Arc::new(CountingDriver::default());
+    let policy = P2pPolicy::new(driver.clone(), P2pPreference::Auto);
+    for _ in 0..3 {
+        let (wifi, _) = policy.wifi_diagnostics();
+        assert_eq!(wifi.mac_addr, "示例地址");
+        assert_eq!(wifi.frequency_mhz, 0);
+        assert!(policy.p2p_advertise_medium());
+    }
+    assert_eq!(driver.0.load(Ordering::Relaxed), 0);
+    let query = policy.build_p2p_upgrade_query_frame().server_query.unwrap();
+    assert_eq!(query.client_config.unwrap().frequency, 5955);
+    assert_eq!(driver.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn different_instances_keep_preference_and_lan_observation_independent() {
     let first = P2pPolicy::new(
         Arc::new(MockDriver(WifiConnectionState::Unknown)),

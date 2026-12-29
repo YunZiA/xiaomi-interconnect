@@ -401,7 +401,7 @@ impl HostAdapter for ApplicationHostAdapter {
     }
 
     fn local_network_identity(&self) -> LocalNetworkIdentity {
-        let wifi_mac = self.wifi.local_wifi_info().unwrap_or_default().mac_addr;
+        let wifi_mac = self.wifi.passive_wifi_info().unwrap_or_default().mac_addr;
         LocalNetworkIdentity {
             bluetooth_mac: self.bluetooth_identity.address(),
             wifi_mac,

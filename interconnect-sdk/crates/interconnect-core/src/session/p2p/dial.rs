@@ -4,8 +4,8 @@ use super::inbound::check_network_protection;
 use super::{P2pDataChannel, PreparedOutboundLocalGo};
 use crate::driver_api::wifi_p2p::{P2pAction, P2pAssociation};
 use crate::transport::p2p::{
-    client_introduction, connect_control_session_from, encode_physical_open, encode_physical_sync,
-    resolve_p2p_frequency_mhz, P2pPhysicalInfo, P2pPolicy, P2P_MEDIUM_TYPE,
+    connect_control_session_from, encode_physical_open, encode_physical_sync, P2pPhysicalInfo,
+    P2pPolicy, P2P_MEDIUM_TYPE,
 };
 use crate::{
     auth::d2d_cipher::DirectionalD2dKeys,
@@ -161,7 +161,7 @@ impl P2pDial<'_> {
         &self,
         policy: &P2pPolicy,
         config: &WifiP2pConfig,
-        local_addr: std::net::IpAddr,
+        association: &P2pAssociation,
         auth: &BleAuthentication,
     ) -> Result<ControlOpening> {
         let short_id = resolve_local_short_id(
@@ -240,8 +240,12 @@ impl P2pDial<'_> {
                 })
             }
             P2pOpening::Resume { local, remote, id } => {
-                let wifi = policy.local_wifi_info();
-                let frequency = resolve_p2p_frequency_mhz(config.channel, wifi.frequency_mhz);
+                let introduction = policy.client_introduction_for(
+                    association,
+                    &short_id,
+                    config.channel,
+                    info.wifi_capabilities,
+                );
                 Ok(ControlOpening {
                     root: None,
                     service: Route {
@@ -252,13 +256,7 @@ impl P2pDial<'_> {
                         request: self.request.clone(),
                     },
                     first_packet: None,
-                    introduction: Some(client_introduction(
-                        &short_id,
-                        &local_addr.to_string(),
-                        frequency,
-                        info.wifi_capabilities,
-                        &wifi.mac_addr,
-                    )),
+                    introduction: Some(introduction),
                     physical: encode_physical_sync(&info)?,
                     first_response_timeout: Duration::from_secs(6),
                     port_timeout: Duration::from_secs(15),
@@ -306,7 +304,7 @@ impl P2pDial<'_> {
         check_network_protection(policy, &mut protection, action, &mut user_switched_wifi)?;
         let mut auth =
             BleAuthentication::new(self.identity.cloned(), self.keys, self.peer_key_index);
-        let mut opening = self.prepare_control(policy, config, association.local_addr, &auth)?;
+        let mut opening = self.prepare_control(policy, config, &association, &auth)?;
         let mut control = connect_control_session_from(
             Some(association.local_addr),
             endpoint,
@@ -621,12 +619,8 @@ impl P2pDial<'_> {
         };
         let mut auth =
             BleAuthentication::new(self.identity.cloned(), self.keys, self.peer_key_index);
-        let mut opening = self.prepare_control(
-            policy,
-            &WifiP2pConfig::default(),
-            association.local_addr,
-            &auth,
-        )?;
+        let mut opening =
+            self.prepare_control(policy, &WifiP2pConfig::default(), &association, &auth)?;
         let short_id = resolve_local_short_id(
             None,
             self.identity.map(|id| id.did.as_str()),
