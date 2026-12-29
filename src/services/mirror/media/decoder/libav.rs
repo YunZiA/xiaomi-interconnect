@@ -75,6 +75,11 @@ impl LinuxAvCodecDecoder {
         Self::open_from_candidates(codec, &LIBRARY_CANDIDATE_PAIRS)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn supports(codec: VideoCodec) -> bool {
+        Self::new(codec).is_some()
+    }
+
     fn open_from_candidates(codec: VideoCodec, candidates: &[(&str, &str)]) -> Option<Self> {
         use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_LAZY};
         candidates

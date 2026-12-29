@@ -872,8 +872,9 @@ fn create_window_on_main(
     stop_flag: Arc<AtomicBool>,
     tick_gate: Arc<MainTickGate>,
     context: MirrorWindowBackend,
-) -> Option<MainThreadControllerHandle> {
-    let mtm = MainThreadMarker::new()?;
+) -> Result<MainThreadControllerHandle, String> {
+    let mtm = MainThreadMarker::new()
+        .ok_or_else(|| "macOS 投屏窗口必须在主线程创建".to_string())?;
     let (screen_w, screen_h) = current_screen_logical_size(mtm);
     let initial_backing_scale = current_screen_backing_scale(mtm);
     const DEFAULT_MACOS_TITLEBAR_PT: f32 = 28.0;
@@ -952,7 +953,8 @@ fn create_window_on_main(
     view.addTrackingArea(&tracking_area);
     window.setContentView(Some(&view));
 
-    let view_ptr = NonNull::new(Retained::as_ptr(&view) as *mut std::ffi::c_void)?;
+    let view_ptr = NonNull::new(Retained::as_ptr(&view) as *mut std::ffi::c_void)
+        .ok_or_else(|| "macOS 投屏视图句柄无效".to_string())?;
     let raw_display = RawDisplayHandle::AppKit(AppKitDisplayHandle::new());
     let raw_window = RawWindowHandle::AppKit(AppKitWindowHandle::new(view_ptr));
     let (phys_w, phys_h) =
@@ -966,7 +968,7 @@ fn create_window_on_main(
             Err(err) => {
                 warn!("初始化 macOS Metal 投屏渲染器失败: {err}");
                 window.close();
-                return None;
+                return Err(format!("初始化 macOS Metal 投屏渲染器失败: {err}"));
             }
         };
     // `WgpuMirrorRenderer::new` 首次 `surface.configure` 完成后，显式锁定层树内所有 `CAMetalLayer` 为 sRGB。
@@ -1004,7 +1006,7 @@ fn create_window_on_main(
     window.makeKeyAndOrderFront(None);
     sync_surface_size_on_main(&controller);
 
-    Some(MainThreadControllerHandle::from_rc(&controller))
+    Ok(MainThreadControllerHandle::from_rc(&controller))
 }
 
 /// 后台泵循环：先通过 `MainTickGate` 等待在途主线程渲染彻底完成，再按动画/空闲节拍等待帧信箱，
@@ -1051,7 +1053,8 @@ pub(super) fn run_platform_wgpu_window(
         return;
     }
 
-    let (init_tx, init_rx) = mpsc::sync_channel::<Option<MainThreadControllerHandle>>(1);
+    let (init_tx, init_rx) =
+        mpsc::sync_channel::<Result<MainThreadControllerHandle, String>>(1);
     let tick_gate = Arc::new(MainTickGate::new());
     let source_ip_main = source_ip.clone();
     let title_main = title;
@@ -1077,9 +1080,13 @@ pub(super) fn run_platform_wgpu_window(
     });
 
     let handle = match init_rx.recv_timeout(Duration::from_secs(2)) {
-        Ok(Some(handle)) => handle,
-        _ => {
-            let _ = ready_tx.send(Err("macOS 投屏窗口创建失败或主队列超时".into()));
+        Ok(Ok(handle)) => handle,
+        Ok(Err(reason)) => {
+            let _ = ready_tx.send(Err(reason));
+            return;
+        }
+        Err(err) => {
+            let _ = ready_tx.send(Err(format!("等待 macOS 主队列创建投屏窗口超时或失败: {err}")));
             return;
         }
     };

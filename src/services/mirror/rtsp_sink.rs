@@ -259,6 +259,7 @@ pub struct WfdRtspSession {
     auth_params: Option<MiPlayCallKey>,
     chosen_auth_key_type: u32,
     chosen_auth_alg: u32,
+    advertise_hevc: bool,
 }
 
 impl WfdRtspSession {
@@ -282,7 +283,13 @@ impl WfdRtspSession {
             auth_params: None,
             chosen_auth_key_type: 0,
             chosen_auth_alg: 0,
+            advertise_hevc: false,
         }
+    }
+
+    /// 设置本机是否支持原生 HEVC 解码；决定 M3 `xiaomi_codec_type` 响应是否宣告 HEVC（`1`）。
+    pub fn set_hevc_supported(&mut self, supported: bool) {
+        self.advertise_hevc = supported;
     }
 
     pub fn set_socket_endpoints(
@@ -725,13 +732,9 @@ impl WfdRtspSession {
                     lines.push("xiaomi_Cast_Mode: 0".to_string());
                 }
                 "xiaomi_codec_type" => {
-                    // Windows 原生路径依赖系统 Media Foundation，HEVC 解码器可能未安装；
-                    // 只向手机宣告 H.264，避免协商到无法创建 WGPU 视频窗口的 HEVC 流。
-                    let codecs = if cfg!(target_os = "windows") {
-                        "0"
-                    } else {
-                        "0 1"
-                    };
+                    // 按运行期探测到的原生 HEVC 解码能力决定是否向手机宣告 HEVC，
+                    // 避免未安装对应解码器时协商到无法原生解码的 HEVC 流。
+                    let codecs = if self.advertise_hevc { "0 1" } else { "0" };
                     lines.push(format!("xiaomi_codec_type: {codecs}"));
                 }
                 "xiaomi_mouse_support" => {
@@ -1273,5 +1276,40 @@ mod tests {
         assert!(m3_resp.contains("wfd_buffer_capabity: 102\r\n"));
         assert!(m3_resp.contains("wfd_data_encrypt: 1\r\n"));
         assert!(m3_resp.contains("lib_version: 0_\r\n"));
+    }
+
+    #[test]
+    fn m3_xiaomi_codec_type_tracks_reported_hevc_capability() {
+        let mut deframer = RtspStreamDeframer::new();
+        let mut session = WfdRtspSession::new("192.0.2.60", RtpTransportMode::TcpInterleaved);
+
+        deframer.push_bytes(
+            b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\nRequire: org.wfa.wfd1.0\r\n\r\n",
+        );
+        let Some(RtspStreamFrame::Message(m1)) = deframer.next_frame().unwrap() else {
+            panic!("expected M1");
+        };
+        session.handle_message(&m1).unwrap();
+
+        let m3_body = "xiaomi_codec_type\r\n";
+        let m3_raw = format!(
+            "GET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 2\r\nContent-Type: text/parameters\r\nContent-Length: {}\r\n\r\n{}",
+            m3_body.len(),
+            m3_body
+        );
+        deframer.push_bytes(m3_raw.as_bytes());
+        let Some(RtspStreamFrame::Message(m3)) = deframer.next_frame().unwrap() else {
+            panic!("expected M3");
+        };
+
+        let h264_only = session.handle_message(&m3).unwrap();
+        let h264_only_str = String::from_utf8_lossy(&h264_only[0]);
+        assert!(h264_only_str.contains("xiaomi_codec_type: 0\r\n"));
+        assert!(!h264_only_str.contains("xiaomi_codec_type: 0 1"));
+
+        session.set_hevc_supported(true);
+        let with_hevc = session.handle_message(&m3).unwrap();
+        let with_hevc_str = String::from_utf8_lossy(&with_hevc[0]);
+        assert!(with_hevc_str.contains("xiaomi_codec_type: 0 1\r\n"));
     }
 }

@@ -435,7 +435,7 @@ pub fn run_mirror_window_process(endpoint: &str, data_dir: &Path) {
             }
         });
 
-    run_subprocess_platform_window(
+    let window_ready = run_subprocess_platform_window(
         source_ip,
         title,
         mailbox,
@@ -447,11 +447,42 @@ pub fn run_mirror_window_process(endpoint: &str, data_dir: &Path) {
 
     alive.store(false, Ordering::Release);
     stop_flag.store(true, Ordering::Release);
-    let _ = event_tx.send(WindowEvent::Closed);
+    if window_ready {
+        let _ = event_tx.send(WindowEvent::Closed);
+    }
     drop(event_tx);
     if let Some(handle) = writer_thread {
         let _ = handle.join();
     }
+}
+
+/// 启动窗口初始化结果转发线程，返回值表示是否已成功发出 `WindowEvent::Ready`。
+/// 窗口主循环结束后必须 `join` 该线程，保证 `WindowEvent::Failed` 在进程收尾前已入队，
+/// 避免被 `WindowEvent::Closed` 抢跑截断。
+fn spawn_ready_forwarder(
+    ready_rx: std::sync::mpsc::Receiver<WgpuReadyResult>,
+    event_tx: std::sync::mpsc::Sender<WindowEvent>,
+    timeout: Duration,
+    timeout_label: &'static str,
+) -> std::io::Result<std::thread::JoinHandle<bool>> {
+    std::thread::Builder::new()
+        .name("mirror-win-ready-fwd".into())
+        .spawn(move || match ready_rx.recv_timeout(timeout) {
+            Ok(Ok(())) => {
+                let _ = event_tx.send(WindowEvent::Ready);
+                true
+            }
+            Ok(Err(reason)) => {
+                let _ = event_tx.send(WindowEvent::Failed { reason });
+                false
+            }
+            Err(err) => {
+                let _ = event_tx.send(WindowEvent::Failed {
+                    reason: format!("{timeout_label}: {err}"),
+                });
+                false
+            }
+        })
 }
 
 #[cfg(target_os = "macos")]
@@ -463,7 +494,7 @@ fn run_subprocess_platform_window(
     stop_flag: Arc<AtomicBool>,
     backend: MirrorWindowBackend,
     event_tx: std::sync::mpsc::Sender<WindowEvent>,
-) {
+) -> bool {
     use dispatch2::DispatchQueue;
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
@@ -477,7 +508,7 @@ fn run_subprocess_platform_window(
         let _ = event_tx.send(WindowEvent::Failed {
             reason: "macOS 投屏窗口子进程必须在主线程启动".into(),
         });
-        return;
+        return false;
     };
 
     let app = NSApplication::sharedApplication(mtm);
@@ -490,23 +521,20 @@ fn run_subprocess_platform_window(
     app.activateIgnoringOtherApps(true);
 
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<WgpuReadyResult>(1);
-    let ready_event_tx = event_tx.clone();
-    std::thread::Builder::new()
-        .name("mirror-win-ready-fwd".into())
-        .spawn(move || match ready_rx.recv_timeout(MIRROR_WGPU_READY_TIMEOUT) {
-            Ok(Ok(())) => {
-                let _ = ready_event_tx.send(WindowEvent::Ready);
-            }
-            Ok(Err(reason)) => {
-                let _ = ready_event_tx.send(WindowEvent::Failed { reason });
-            }
-            Err(err) => {
-                let _ = ready_event_tx.send(WindowEvent::Failed {
-                    reason: format!("等待 macOS WGPU 投屏窗口初始化结果失败: {err}"),
-                });
-            }
-        })
-        .ok();
+    let ready_fwd = match spawn_ready_forwarder(
+        ready_rx,
+        event_tx.clone(),
+        MIRROR_WGPU_READY_TIMEOUT,
+        "等待 macOS WGPU 投屏窗口初始化结果失败",
+    ) {
+        Ok(handle) => handle,
+        Err(err) => {
+            let _ = event_tx.send(WindowEvent::Failed {
+                reason: format!("启动投屏窗口就绪转发线程失败: {err}"),
+            });
+            return false;
+        }
+    };
 
     // 派发到主队列后在 `app.run()` 进入运行循环的第一时间启动工作线程，保证 `is_appkit_running()` 为真。
     DispatchQueue::main().exec_async(move || {
@@ -550,6 +578,7 @@ fn run_subprocess_platform_window(
     });
 
     app.run();
+    ready_fwd.join().unwrap_or(false)
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -561,29 +590,27 @@ fn run_subprocess_platform_window(
     stop_flag: Arc<AtomicBool>,
     backend: MirrorWindowBackend,
     event_tx: std::sync::mpsc::Sender<WindowEvent>,
-) {
+) -> bool {
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<WgpuReadyResult>(1);
-    let ready_event_tx = event_tx.clone();
-    std::thread::Builder::new()
-        .name("mirror-win-ready-fwd".into())
-        .spawn(move || match ready_rx.recv_timeout(MIRROR_WGPU_READY_TIMEOUT) {
-            Ok(Ok(())) => {
-                let _ = ready_event_tx.send(WindowEvent::Ready);
-            }
-            Ok(Err(reason)) => {
-                let _ = ready_event_tx.send(WindowEvent::Failed { reason });
-            }
-            Err(err) => {
-                let _ = ready_event_tx.send(WindowEvent::Failed {
-                    reason: format!("等待 WGPU 投屏窗口初始化结果失败: {err}"),
-                });
-            }
-        })
-        .ok();
+    let ready_fwd = match spawn_ready_forwarder(
+        ready_rx,
+        event_tx.clone(),
+        MIRROR_WGPU_READY_TIMEOUT,
+        "等待 WGPU 投屏窗口初始化结果失败",
+    ) {
+        Ok(handle) => handle,
+        Err(err) => {
+            let _ = event_tx.send(WindowEvent::Failed {
+                reason: format!("启动投屏窗口就绪转发线程失败: {err}"),
+            });
+            return false;
+        }
+    };
 
     run_platform_wgpu_window(
         source_ip, title, mailbox, alive, stop_flag, ready_tx, backend,
     );
+    ready_fwd.join().unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -700,6 +727,64 @@ mod tests {
             );
             client_thread.join().expect("写线程应在终结事件后立即退出");
             drop(_extra_clone);
+        }
+    }
+
+    #[test]
+    fn subprocess_init_failure_delivers_failed_reason_without_closed_race() {
+        use super::super::window_ipc::{MirrorIpcServer, connect_mirror_window};
+
+        for _ in 0..20 {
+            let base_dir = cfg!(unix).then(|| Path::new("/tmp"));
+            let server = MirrorIpcServer::bind(base_dir).expect("绑定投屏通道");
+            let endpoint = server.endpoint().to_string();
+            let token = server.token().to_string();
+
+            let (event_tx, event_rx) = std::sync::mpsc::channel::<WindowEvent>();
+            let writer_thread = std::thread::spawn(move || {
+                let (reader, writer) =
+                    connect_mirror_window(&endpoint, &token).expect("客户端握手连接");
+                drop(reader);
+                run_window_event_writer_loop(event_rx, writer);
+            });
+
+            let (mut host_reader, _host_writer) = server
+                .accept_with_timeout(Duration::from_secs(2))
+                .expect("宿主接受连接");
+            let _ = host_reader.set_read_timeout(Some(Duration::from_secs(2)));
+
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<WgpuReadyResult>(1);
+            let ready_fwd = spawn_ready_forwarder(
+                ready_rx,
+                event_tx.clone(),
+                Duration::from_secs(2),
+                "等待 WGPU 投屏窗口初始化结果失败",
+            )
+            .expect("启动就绪转发线程");
+
+            ready_tx
+                .send(Err("mock-adapter-error".into()))
+                .expect("发送初始化失败原因");
+            drop(ready_tx);
+
+            let window_ready = ready_fwd.join().expect("等待就绪转发线程退出");
+            assert!(!window_ready);
+            if window_ready {
+                let _ = event_tx.send(WindowEvent::Closed);
+            }
+            drop(event_tx);
+            writer_thread.join().expect("等待事件写线程退出");
+
+            assert_eq!(
+                host_reader.read_window_event().expect("读取失败事件"),
+                Some(WindowEvent::Failed {
+                    reason: "mock-adapter-error".into(),
+                })
+            );
+            assert_eq!(
+                host_reader.read_window_event().expect("读取终结后的 EOF"),
+                None
+            );
         }
     }
 }

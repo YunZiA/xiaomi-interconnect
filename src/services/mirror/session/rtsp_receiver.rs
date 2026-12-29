@@ -259,6 +259,9 @@ pub(super) fn run_rtsp_sink_loop(
     let udp_pair: Option<(UdpSocket, Option<UdpSocket>, u16)> = None;
     let transport_mode = RtpTransportMode::TcpInterleaved;
     let mut rtsp = WfdRtspSession::new(source_ip.clone(), transport_mode);
+    rtsp.set_hevc_supported(
+        crate::services::mirror::media::MirrorVideoDecoder::supports_native(VideoCodec::Hevc),
+    );
     let local_addr = stream.local_addr().ok();
     let peer_addr = stream.peer_addr().ok();
     rtsp.set_socket_endpoints(

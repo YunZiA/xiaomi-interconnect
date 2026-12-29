@@ -522,6 +522,11 @@ impl VideoToolboxDecoder {
         self.codec
     }
 
+    /// macOS 13+ 系统内置 VideoToolbox 同时支持 H.264 与 HEVC 解码。
+    pub(super) fn supports(_codec: VideoCodec) -> bool {
+        true
+    }
+
     #[cfg(test)]
     pub(super) fn set_force_session_init_fail_for_test(&mut self, fail: bool) {
         self.force_session_init_fail = fail;

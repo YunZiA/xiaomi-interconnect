@@ -9,7 +9,7 @@
 > - `src/services/mirror/rtp_receiver.rs`：RTP + MPEG-2 TS（PAT/PMT/PES）与 RFC 6184 H.264/HEVC NALU 解复用器
 > - `src/services/mirror/protocol.rs` / `protocol/`：控制通道服务入口、消息模型、编解码、对端状态与入站/出站分发
 > - `src/services/mirror/touch_injector.rs`：反向多指触控、滚轮、按键与 `ControlMessage` 二进制编码器
-> - `src/services/mirror/session.rs` / `session/`：投屏生命周期、MiPlay 接收器、RTSP 循环、RTP 重排与回退窗口
+> - `src/services/mirror/session.rs` / `session/`：投屏生命周期、MiPlay 接收器、RTSP 循环、RTP 重排与 WGPU 视频窗口
 > - `src/services/mirror/audio_sink.rs`：投屏音频低延迟解码（ADTS AAC-LC / 小米 `0x83` 与 WFD `0xA0` LPCM）及跨平台声卡播放（Linux `libpulse-simple` / Windows `winmm` `waveOutWrite`）
 > - `src/services/mirror/wgpu_window/` 管理窗口生命周期、最新帧信箱、布局几何、反向输入、wgpu 渲染与 Linux、Win32、macOS 原生窗口后端。WGSL 位于独立的 `mirror.wgsl`，协议会话访问集中在 `session_control.rs`。
 > - `src/services/mirror/media/decoder/`：独立 H.264/HEVC 解码层（Linux `libavcodec` / Windows Media Foundation / `ffmpeg` 回退），统一输出紧密排列的 YUV420P 帧。
