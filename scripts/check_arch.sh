@@ -511,6 +511,23 @@ if ! python3 scripts/check_pe_icon.py --self-test >/dev/null; then
     FAILED=1
 fi
 
+# Windows 投屏窗口 WM_PAINT 与首帧/重建补绘防回退门禁
+if ! rg -q 'WM_PAINT' src/services/mirror/wgpu_window/windows.rs \
+    || ! rg -q '\b(ValidateRect|BeginPaint)\b' src/services/mirror/wgpu_window/windows.rs; then
+    echo "[门禁失败] Windows 投屏窗口必须处理 WM_PAINT 并校验更新区域（ValidateRect/BeginPaint）"
+    echo "src/services/mirror/wgpu_window/windows.rs"
+    echo
+    FAILED=1
+fi
+
+WIN_RENDER_CALLS="$(rg -n '\.render_frame\(\)' src/services/mirror/wgpu_window/windows.rs | rg -v ':[0-9]+:\s*//' | wc -l | tr -d ' ')"
+if [[ "${WIN_RENDER_CALLS}" != "1" ]] || ! rg -q 'present_with' src/services/mirror/wgpu_window/windows.rs; then
+    echo "[门禁失败] Windows 投屏窗口必须通过单一呈现入口（present_with）检查 RenderOutcome，禁止散落裸调用 render_frame()"
+    echo "src/services/mirror/wgpu_window/windows.rs (render_frame 调用数=${WIN_RENDER_CALLS:-0})"
+    echo
+    FAILED=1
+fi
+
 # Windows D3D11 预编译着色器防回退门禁
 if ! python3 - <<'PY'
 import pathlib, re, struct, sys

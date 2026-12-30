@@ -42,6 +42,8 @@ pub(crate) use session_control::{
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(any(target_os = "windows", test))]
+mod windows_redraw;
+#[cfg(any(target_os = "windows", test))]
 mod windows_scroll;
 #[cfg(target_os = "windows")]
 use self::windows::run_platform_wgpu_window;
