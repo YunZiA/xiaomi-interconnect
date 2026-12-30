@@ -310,14 +310,28 @@ impl TextInput {
     }
 
     fn map_raw_to_display_offset(&self, raw_offset: usize) -> usize {
+        let mut clamped = raw_offset.min(self.content.len());
+        while clamped > 0 && !self.content.is_char_boundary(clamped) {
+            clamped -= 1;
+        }
         if self.obscure && !self.content.is_empty() {
-            let graphemes = self.content[..raw_offset.min(self.content.len())]
-                .graphemes(true)
-                .count();
+            let total = self.content.graphemes(true).count();
+            let graphemes = self.content[..clamped].graphemes(true).count().min(total);
             graphemes * "•".len()
         } else {
-            raw_offset.min(self.content.len())
+            clamped
         }
+    }
+
+    /// 将原始字节坐标下的输入法预编辑范围投影到显示文本坐标。
+    ///
+    /// 密码遮罩模式下显示文本由 3 字节 `"•"` 组成；直接传递原始字节范围会导致 `TextRun`
+    /// 切在多字节字符内部或越界，进而触发 Windows DirectWrite 切片 panic。
+    fn display_marked_range(&self) -> Option<Range<usize>> {
+        let range = self.marked_range.as_ref()?;
+        let start = self.map_raw_to_display_offset(range.start);
+        let end = self.map_raw_to_display_offset(range.end);
+        (start < end).then_some(start..end)
     }
 
     fn map_display_to_raw_offset(&self, display_offset: usize) -> usize {
@@ -1060,6 +1074,112 @@ mod interaction_tests {
         view.read_with(cx, |v, cx| {
             assert_eq!(v.changed_count, 1);
             assert_eq!(v.input.read(cx).text(), "修改标题");
+        });
+    }
+
+    #[gpui::test]
+    fn password_ime_marked_range_maps_to_display_char_boundaries(cx: &mut TestAppContext) {
+        use super::paragraph;
+        use crate::note_document::Paragraph;
+        use gpui::{black, EntityInputHandler, Font};
+
+        let assert_display_runs_valid =
+            |input: &TextInput, expected_display: &str, expected_runs: &[(usize, bool)]| {
+                let display = input.display_text();
+                assert_eq!(display.as_ref(), expected_display);
+                let runs = paragraph::runs(
+                    0..display.len(),
+                    None,
+                    input.display_marked_range().as_ref(),
+                    &Font::default(),
+                    black(),
+                    black(),
+                    Paragraph::default(),
+                );
+                let mut offset = 0usize;
+                let actual: Vec<(usize, bool)> = runs
+                    .iter()
+                    .map(|run| {
+                        assert!(display.is_char_boundary(offset));
+                        assert!(display.is_char_boundary(offset + run.len));
+                        let _ = &display[offset..offset + run.len];
+                        offset += run.len;
+                        (run.len, run.underline.is_some())
+                    })
+                    .collect();
+                assert_eq!(offset, display.len());
+                assert_eq!(actual, expected_runs);
+            };
+
+        // 反例校验：若未做坐标映射而把原始 0..1 直接传入 3 字节 `"•"`，首段 run 会落在字符内部。
+        let raw_bad_runs = paragraph::runs(
+            0.."•".len(),
+            None,
+            Some(&(0..1)),
+            &Font::default(),
+            black(),
+            black(),
+            Paragraph::default(),
+        );
+        assert_eq!(raw_bad_runs[0].len, 1);
+        assert!(!"•".is_char_boundary(raw_bad_runs[0].len));
+
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new(cx, "密码", true));
+        cx.update(|window, cx| {
+            let focus = input.read(cx).focus_handle.clone();
+            window.focus(&focus, cx);
+        });
+        cx.run_until_parked();
+
+        // 1. 空密码框内通过输入法输入单字节 ASCII 预编辑 `"a"`（Windows 闪退精确复现场景）。
+        input.update_in(cx, |input, window, cx| {
+            input.replace_and_mark_text_in_range(None, "a", None, window, cx);
+        });
+        cx.run_until_parked();
+        input.read_with(cx, |input, _| {
+            assert_eq!(input.marked_range, Some(0..1));
+            assert_eq!(input.display_marked_range(), Some(0..3));
+            assert_eq!(input.last_visual_lines[0].shaped.text.as_ref(), "•");
+            assert_display_runs_valid(input, "•", &[(3, true)]);
+        });
+
+        // 2. 提交 `"12"` 后继续追加预编辑 `"ni"`。
+        input.update_in(cx, |input, window, cx| {
+            input.replace_text_in_range(None, "12", window, cx);
+            input.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+        });
+        cx.run_until_parked();
+        input.read_with(cx, |input, _| {
+            assert_eq!(input.content.as_ref(), "12ni");
+            assert_eq!(input.marked_range, Some(2..4));
+            assert_eq!(input.display_marked_range(), Some(6..12));
+            assert_eq!(input.last_visual_lines[0].shaped.text.as_ref(), "••••");
+            assert_display_runs_valid(input, "••••", &[(6, false), (6, true)]);
+        });
+
+        // 3. 已有 `"1234"` 时在偏移 2 处插入 4 字节 emoji 预编辑 `"😀"`。
+        input.update_in(cx, |input, window, cx| {
+            input.set_text_silent("1234", cx);
+            input.move_to(2, cx);
+            input.replace_and_mark_text_in_range(None, "😀", None, window, cx);
+        });
+        cx.run_until_parked();
+        input.read_with(cx, |input, _| {
+            assert_eq!(input.content.as_ref(), "12😀34");
+            assert_eq!(input.marked_range, Some(2..6));
+            assert_eq!(input.display_marked_range(), Some(6..9));
+            assert_eq!(input.last_visual_lines[0].shaped.text.as_ref(), "•••••");
+            assert_display_runs_valid(input, "•••••", &[(6, false), (3, true), (6, false)]);
+        });
+
+        // 4. 取消预编辑标记后恢复单段无下划线显示。
+        input.update_in(cx, |input, window, cx| {
+            input.unmark_text(window, cx);
+        });
+        cx.run_until_parked();
+        input.read_with(cx, |input, _| {
+            assert_eq!(input.display_marked_range(), None);
+            assert_display_runs_valid(input, "•••••", &[(15, false)]);
         });
     }
 }

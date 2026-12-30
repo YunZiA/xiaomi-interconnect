@@ -135,7 +135,7 @@ fn styled_run(
     }
 }
 
-fn runs(
+pub(super) fn runs(
     range: Range<usize>,
     styles: Option<&Styles>,
     marked: Option<&Range<usize>>,
@@ -315,7 +315,7 @@ pub(super) fn shape_document_lines(
         }
         let runs = runs(
             offset..offset + line.len(),
-            styles.filter(|_| !input.content.is_empty()),
+            styles.filter(|_| !input.content.is_empty() && !input.obscure),
             marked,
             &font,
             color,

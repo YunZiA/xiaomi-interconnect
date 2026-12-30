@@ -125,6 +125,40 @@ struct ShapeRequest {
 }
 
 impl ShapeRequest {
+    fn for_input(
+        input: &TextInput,
+        text_style: &gpui::TextStyle,
+        font_size: Pixels,
+        placeholder_color: Hsla,
+        note_colors: NoteColors,
+        wrap_width: Option<Pixels>,
+    ) -> (Self, bool) {
+        let content = input.display_text();
+        let empty = content.is_empty();
+        let request = Self {
+            text: if empty {
+                input.placeholder_text()
+            } else {
+                content
+            },
+            font: text_style.font(),
+            color: if empty {
+                placeholder_color
+            } else {
+                text_style.color
+            },
+            note_colors,
+            marked_range: if empty {
+                None
+            } else {
+                input.display_marked_range()
+            },
+            font_size,
+            wrap_width,
+        };
+        (request, empty)
+    }
+
     fn shape(&self, input: &TextInput, window: &mut Window) -> Vec<VisualLine> {
         shape_document_lines(
             self.text.as_ref(),
@@ -188,24 +222,17 @@ impl Element for TextElement {
                     _ => None,
                 });
                 let input = input_entity.read(cx);
-                let content = input.display_text();
                 let text_style = window.text_style();
                 let font_size = text_style.font_size.to_pixels(window.rem_size());
                 let line_h = window.line_height();
-                let (text, color, marked_range) = if content.is_empty() {
-                    (input.placeholder_text(), placeholder_col, None)
-                } else {
-                    (content, text_style.color, input.marked_range.clone())
-                };
-                let request = ShapeRequest {
-                    text,
-                    font: text_style.font(),
-                    color,
-                    note_colors,
-                    marked_range,
+                let (request, _) = ShapeRequest::for_input(
+                    input,
+                    &text_style,
                     font_size,
-                    wrap_width: wrap_w,
-                };
+                    placeholder_col,
+                    note_colors,
+                    wrap_w,
+                );
                 let mut cache = measured_lines.borrow_mut();
                 if cache
                     .as_ref()
@@ -238,7 +265,6 @@ impl Element for TextElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let input = self.input.read(cx);
-        let content = input.display_text();
         let multiline = input.multiline;
         let read_only = input.read_only;
         let selected_range = input.selected_range.clone();
@@ -247,28 +273,14 @@ impl Element for TextElement {
         let font_size = style.font_size.to_pixels(window.rem_size());
         let wrap_w = multiline.then_some(bounds.size.width);
 
-        let empty = content.is_empty();
-        let request = ShapeRequest {
-            text: if empty {
-                input.placeholder_text()
-            } else {
-                content
-            },
-            font: style.font(),
-            color: if empty {
-                self.placeholder_color
-            } else {
-                style.color
-            },
-            note_colors: self.note_colors,
-            marked_range: if empty {
-                None
-            } else {
-                input.marked_range.clone()
-            },
+        let (request, empty) = ShapeRequest::for_input(
+            input,
+            &style,
             font_size,
-            wrap_width: wrap_w,
-        };
+            self.placeholder_color,
+            self.note_colors,
+            wrap_w,
+        );
         let measured = request_layout.lines.borrow_mut().take();
         let mut paint_lines = match measured {
             Some((previous, lines)) if previous == request => lines,
