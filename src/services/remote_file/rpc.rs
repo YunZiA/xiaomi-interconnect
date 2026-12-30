@@ -2,6 +2,60 @@
 
 use super::*;
 
+/// 将手机端 `onNotifyEvent` 协议事件映射为静态脱敏日志点与稳定状态码，避免对端任意文本进入落盘日志。
+fn log_notify_event(device_id: &str, event: &str) {
+    match event {
+        "authIng" | "authing" => {
+            info!(%device_id, %event, status = 1i64, "收到手机 DistributedFile onNotifyEvent: authIng");
+        }
+        "authBind" => {
+            info!(%device_id, %event, status = 2i64, "收到手机 DistributedFile onNotifyEvent: authBind");
+        }
+        "authPcBind" => {
+            info!(%device_id, %event, status = 3i64, "收到手机 DistributedFile onNotifyEvent: authPcBind");
+        }
+        "authPcPin" => {
+            info!(%device_id, %event, status = 4i64, "收到手机 DistributedFile onNotifyEvent: authPcPin");
+        }
+        "authTipPhonePin" => {
+            info!(%device_id, %event, status = 5i64, "收到手机 DistributedFile onNotifyEvent: authTipPhonePin");
+        }
+        "authTipPCPin" => {
+            info!(%device_id, %event, status = 6i64, "收到手机 DistributedFile onNotifyEvent: authTipPCPin");
+        }
+        "authGuide" => {
+            warn!(%device_id, %event, status = 10i64, code = "authentication_failed", "收到手机 DistributedFile onNotifyEvent: authGuide");
+        }
+        "authReject" => {
+            warn!(%device_id, %event, status = 11i64, code = "authentication_failed", "收到手机 DistributedFile onNotifyEvent: authReject");
+        }
+        "userReject" => {
+            warn!(%device_id, %event, status = 12i64, code = "authentication_failed", "收到手机 DistributedFile onNotifyEvent: userReject");
+        }
+        "authFail" => {
+            warn!(%device_id, %event, status = 13i64, code = "authentication_failed", "收到手机 DistributedFile onNotifyEvent: authFail");
+        }
+        "authFailPin" => {
+            warn!(%device_id, %event, status = 14i64, code = "authentication_failed", "收到手机 DistributedFile onNotifyEvent: authFailPin");
+        }
+        "authRiskChange" => {
+            warn!(%device_id, %event, status = 15i64, "收到手机 DistributedFile onNotifyEvent: authRiskChange");
+        }
+        "authRiskTimeout" => {
+            warn!(%device_id, %event, status = 16i64, code = "timeout", "收到手机 DistributedFile onNotifyEvent: authRiskTimeout");
+        }
+        "authPcPopPinError" => {
+            warn!(%device_id, %event, status = 17i64, code = "authentication_failed", "收到手机 DistributedFile onNotifyEvent: authPcPopPinError");
+        }
+        "serverDead" => {
+            warn!(%device_id, %event, status = 20i64, code = "disconnected", "收到手机 DistributedFile onNotifyEvent: serverDead");
+        }
+        _ => {
+            info!(%device_id, %event, status = -1i64, "收到手机 DistributedFile onNotifyEvent: 未知事件");
+        }
+    }
+}
+
 impl RemoteFileService {
     pub fn enqueue_rpc(&self, raw_device_id: &str, packet: Vec<u8>) {
         let device_id = canonical_peer_key(raw_device_id);
@@ -95,7 +149,7 @@ impl RemoteFileService {
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("未知 RPC 错误");
-            warn!(%device_id, code, msg, "DistributedFile RPC 返回错误");
+            warn!(%device_id, status = code, msg, "DistributedFile RPC 返回错误");
             self.record_channel_error(device_id, format!("远程文件服务 RPC 错误 ({code}): {msg}"));
             return None;
         }
@@ -203,7 +257,7 @@ impl RemoteFileService {
                             }
                             warn!(
                                 %device_id,
-                                code,
+                                status = code,
                                 ?samba_keys,
                                 "DistributedFile onInitResult 返回 code=0 但缺少有效的 SambaUserInfo"
                             );
@@ -216,19 +270,17 @@ impl RemoteFileService {
                             ctx.smb_backend = None;
                             should_unmount_windows = true;
                         }
-                        // 若本次连接周期中 `onNotifyEvent` 已记录更具体原因（如 `authGuide` / `authReject`），保留该原因。
+                        // 若本次连接周期中 `onNotifyEvent` 已记录终态拒绝/错误原因（如 `authGuide` / `authReject`），保留该原因；
+                        // 收到非 0 `onInitResult` 时本次 `init` 已结束，不再滞留 `waiting_phone_confirm`。
                         let has_specific_notify_error = state.last_error.is_some()
-                            && matches!(
-                                state.auth_status.as_str(),
-                                "rejected" | "waiting_phone_confirm" | "error"
-                            );
+                            && matches!(state.auth_status.as_str(), "rejected" | "error");
                         if !has_specific_notify_error {
                             state.auth_status = format!("rejected({code})");
                             state.last_error = Some(format!(
                                 "手机端 SMB 文件服务未就绪 (code={code})，已自动使用索引通道"
                             ));
                         }
-                        warn!(%device_id, code, auth_status = %state.auth_status, "DistributedFile onInitResult 返回非成功状态");
+                        warn!(%device_id, status = code, auth_status = %state.auth_status, "DistributedFile onInitResult 返回非成功状态");
                     }
                     Self::recompute_engines(state);
                     state.updated_at_ms = unix_ms_i64();
@@ -240,6 +292,7 @@ impl RemoteFileService {
                 if let Some(info) = &samba_info {
                     info!(
                         %device_id,
+                        status = 0i64,
                         user = %info.user_name,
                         port = info.effective_port(),
                         share = %info.effective_share_name(),
@@ -299,7 +352,7 @@ impl RemoteFileService {
                     .and_then(|a| a.get(1))
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                info!(%device_id, %event, "收到手机 DistributedFile onNotifyEvent 回调");
+                log_notify_event(device_id, event);
                 let Ok(mut session) = self.session.write() else {
                     return;
                 };
@@ -312,6 +365,7 @@ impl RemoteFileService {
                         | "userReject"
                         | "authFail"
                         | "authFailPin"
+                        | "authRiskTimeout"
                         | "serverDead"
                 );
                 #[cfg(target_os = "windows")]
@@ -320,7 +374,7 @@ impl RemoteFileService {
                 }
                 let state = &mut ctx.state;
                 match event {
-                    "authing" => {
+                    "authIng" | "authing" => {
                         state.auth_status = "waiting_phone_confirm".to_string();
                         state.last_error =
                             Some("手机端需要确认文件访问，请在手机上点击允许".to_string());
@@ -329,6 +383,12 @@ impl RemoteFileService {
                         state.auth_status = "waiting_phone_confirm".to_string();
                         state.last_error =
                             Some("手机端正在校验跨设备信任绑定，请按手机提示完成确认".to_string());
+                    }
+                    "authTipPhonePin" | "authTipPCPin" => {
+                        if state.auth_status == "waiting_phone_confirm" {
+                            state.auth_status = "connecting".to_string();
+                            state.last_error = None;
+                        }
                     }
                     "authGuide" => {
                         state.auth_status = "rejected".to_string();
@@ -346,7 +406,7 @@ impl RemoteFileService {
                             Some("手机端拒绝了文件访问，请检查手机端互联权限设置".to_string());
                         Self::recompute_engines(state);
                     }
-                    "authFail" | "authFailPin" => {
+                    "authFail" | "authFailPin" | "authRiskTimeout" => {
                         state.auth_status = "rejected".to_string();
                         state.samba_info = None;
                         state.last_error = Some("手机端跨设备信任校验失败，请重试连接".to_string());
@@ -390,10 +450,30 @@ impl RemoteFileService {
             .and_then(Value::as_str)
             .unwrap_or("");
         match file_type {
-            "android_DB" => self.ingest_sqlite_media_db(device_id, data).unwrap_or(0),
+            "android_DB" => {
+                let count = self.ingest_sqlite_media_db(device_id, data).unwrap_or(0);
+                if count > 0 {
+                    info!(
+                        %device_id,
+                        count = count as u64,
+                        bytes = data.len() as u64,
+                        "已同步手机 DistributedFile 文件索引"
+                    );
+                }
+                count
+            }
             "android_type_DB" => {
                 let text = String::from_utf8_lossy(data);
-                self.ingest_type_db_json(device_id, &text).unwrap_or(0)
+                let count = self.ingest_type_db_json(device_id, &text).unwrap_or(0);
+                if count > 0 {
+                    info!(
+                        %device_id,
+                        count = count as u64,
+                        bytes = data.len() as u64,
+                        "已同步手机 DistributedFile 文件索引"
+                    );
+                }
+                count
             }
             "search_result_type" => {
                 let text = String::from_utf8_lossy(data);

@@ -129,10 +129,11 @@ impl RemoteFilesView {
                 .background_executor()
                 .spawn(async move {
                     let states = client_clone.remote_file().connect(&dev_clone).await;
-                    if states.is_err() {
-                        let snapshot = client_clone.remote_file().status_snapshot().await.ok();
-                        return (states, snapshot, None);
-                    }
+                    let snapshot = if states.is_err() {
+                        client_clone.remote_file().status_snapshot().await.ok()
+                    } else {
+                        None
+                    };
                     let entries = if let Some(c) = cat {
                         client_clone
                             .remote_file()
@@ -144,24 +145,30 @@ impl RemoteFilesView {
                             .list(&dev_clone, &path_clone)
                             .await
                     };
-                    (states, None, entries.ok())
+                    (states, snapshot, entries.ok())
                 })
                 .await;
-            let mut need_follow_up = false;
             let _ = this.update(cx, |this, cx| {
                 if !this.finish_request(generation, cx) {
                     return;
                 }
-                let toast_msg = match states_res {
+                if let Some((resolved_path, entries)) = entries_res {
+                    if this.remote_file_category.is_none() {
+                        this.remote_file_current_path = resolved_path;
+                    }
+                    this.remote_file_entries = Arc::new(entries);
+                }
+                match states_res {
                     Err(error) => {
                         if let Some(states) = refreshed_states {
                             this.remote_file_states = states;
                         }
                         this.watch_connection(cx);
-                        if this.remote_file_states.iter().any(|s| {
-                            s.device_id.eq_ignore_ascii_case(&device_id)
-                                && s.auth_status == "waiting_phone_confirm"
-                        }) {
+                        let target_state = this
+                            .remote_file_states
+                            .iter()
+                            .find(|s| s.device_id.eq_ignore_ascii_case(&device_id));
+                        if target_state.is_some_and(|s| s.auth_status == "waiting_phone_confirm") {
                             this.show_toast(
                                 tr(
                                     "请在手机上确认文件访问请求",
@@ -176,11 +183,25 @@ impl RemoteFilesView {
                                 cx,
                             );
                         }
+                        let should_follow_up_index = this.remote_file_entries.is_empty()
+                            && target_state.is_some_and(|s| {
+                                connection::smb_init_failed(s) && s.indexed_file_count == 0
+                            });
+                        if should_follow_up_index {
+                            this.spawn_index_follow_up(
+                                device_id.clone(),
+                                path.clone(),
+                                cat,
+                                generation,
+                                account_generation,
+                                true,
+                                cx,
+                            );
+                        }
                         cx.notify();
-                        return;
                     }
                     Ok((msg, states)) => {
-                        need_follow_up = states
+                        let need_follow_up = states
                             .iter()
                             .find(|s| s.device_id.eq_ignore_ascii_case(&device_id))
                             .is_some_and(|s| {
@@ -192,76 +213,107 @@ impl RemoteFilesView {
                             });
                         this.remote_file_states = states;
                         this.watch_connection(cx);
-                        msg
-                    }
-                };
-                if let Some((resolved_path, entries)) = entries_res {
-                    if this.remote_file_category.is_none() {
-                        this.remote_file_current_path = resolved_path;
-                    }
-                    this.remote_file_entries = Arc::new(entries);
-                }
-                this.show_toast(toast_msg, cx);
-                cx.notify();
-            });
-            // 大体积 MediaStore 数据库或 SMB 初始化可能超过 4 秒，做有界异步跟进刷新。
-            if need_follow_up {
-                for _ in 0..3 {
-                    cx.background_executor()
-                        .timer(std::time::Duration::from_secs(2))
-                        .await;
-                    let dev_poll = device_id.clone();
-                    let path_poll = path.clone();
-                    let client_poll = client.clone();
-                    let (poll_states, poll_entries) = cx
-                        .background_executor()
-                        .spawn(async move {
-                            let states = client_poll.remote_file().status_snapshot().await;
-                            let entries = if let Some(c) = cat {
-                                client_poll
-                                    .remote_file()
-                                    .category(&dev_poll, c)
-                                    .map(|list| (path_poll, list))
-                            } else {
-                                client_poll.remote_file().list(&dev_poll, &path_poll).await
-                            };
-                            (states, entries)
-                        })
-                        .await;
-                    let mut should_continue = true;
-                    let _ = this.update(cx, |this, cx| {
-                        if this.request_generation != generation
-                            || this.runtime.read(cx).account_generation() != account_generation
-                        {
-                            should_continue = false;
-                            return;
+                        if need_follow_up {
+                            this.spawn_index_follow_up(
+                                device_id.clone(),
+                                path.clone(),
+                                cat,
+                                generation,
+                                account_generation,
+                                false,
+                                cx,
+                            );
                         }
-                        if let Ok(states) = poll_states {
-                            let done = states
-                                .iter()
-                                .find(|s| s.device_id.eq_ignore_ascii_case(&device_id))
-                                .is_some_and(|s| {
+                        this.show_toast(msg, cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// 大体积 MediaStore 数据库或 SMB 初始化可能晚于连接返回，按代次做有界异步跟进刷新。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn spawn_index_follow_up(
+        &self,
+        device_id: String,
+        path: String,
+        cat: Option<RemoteFileCategory>,
+        generation: u64,
+        account_generation: u64,
+        awaiting_index_after_smb_fail: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let client = self.client.clone();
+        let max_polls = if awaiting_index_after_smb_fail { 5 } else { 3 };
+        cx.spawn(async move |this, cx| {
+            for _ in 0..max_polls {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(2))
+                    .await;
+                let dev_poll = device_id.clone();
+                let path_poll = path.clone();
+                let client_poll = client.clone();
+                let (poll_states, poll_entries) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let states = client_poll.remote_file().status_snapshot().await;
+                        let entries = if let Some(c) = cat {
+                            client_poll
+                                .remote_file()
+                                .category(&dev_poll, c)
+                                .map(|list| (path_poll, list))
+                        } else {
+                            client_poll.remote_file().list(&dev_poll, &path_poll).await
+                        };
+                        (states, entries)
+                    })
+                    .await;
+                let mut should_continue = true;
+                let _ = this.update(cx, |this, cx| {
+                    if this.request_generation != generation
+                        || this.runtime.read(cx).account_generation() != account_generation
+                    {
+                        should_continue = false;
+                        return;
+                    }
+                    let mut loaded_non_empty = false;
+                    if let Ok((resolved_path, entries)) = poll_entries {
+                        loaded_non_empty = !entries.is_empty();
+                        if this.remote_file_category.is_none() {
+                            this.remote_file_current_path = resolved_path;
+                        }
+                        this.remote_file_entries = Arc::new(entries);
+                    }
+                    if let Ok(states) = poll_states {
+                        let done = states
+                            .iter()
+                            .find(|s| s.device_id.eq_ignore_ascii_case(&device_id))
+                            .map_or(true, |s| {
+                                if awaiting_index_after_smb_fail {
+                                    loaded_non_empty
+                                        || s.indexed_file_count > 0
+                                        || s.mount_ready
+                                        || !connection::smb_init_failed(s)
+                                } else {
                                     !s.storage_info.is_empty()
                                         || s.indexed_file_count > 0
                                         || s.mount_ready
                                         || s.last_error.is_some()
-                                });
-                            this.remote_file_states = states;
-                            if done {
-                                should_continue = false;
-                            }
+                                }
+                            });
+                        this.remote_file_states = states;
+                        if done {
+                            should_continue = false;
                         }
-                        if let Ok((resolved_path, entries)) = poll_entries {
-                            if this.remote_file_category.is_none() {
-                                this.remote_file_current_path = resolved_path;
-                            }
-                            this.remote_file_entries = Arc::new(entries);
-                        }
-                        cx.notify();
-                    });
-                    if !should_continue {
-                        break;
+                    } else if awaiting_index_after_smb_fail && loaded_non_empty {
+                        should_continue = false;
                     }
+                    cx.notify();
+                });
+                if !should_continue {
+                    break;
                 }
             }
         })

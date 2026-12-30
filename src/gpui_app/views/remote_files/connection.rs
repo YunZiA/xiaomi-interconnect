@@ -14,6 +14,11 @@ pub(super) fn pending(state: &RemoteDeviceFileState) -> bool {
         || (!state.mount_ready && state.auth_status == "connecting" && state.last_error.is_none())
 }
 
+/// 手机端控制面已响应但 `onInitResult` 返回非 0 状态（如 522），处于只读目录索引模式。
+pub(super) fn smb_init_failed(state: &RemoteDeviceFileState) -> bool {
+    state.auth_status.starts_with("rejected(")
+}
+
 /// 已授权后通道仍可能断开，保留的授权标记不能覆盖本轮错误或手机确认请求。
 pub(super) fn ready(state: &RemoteDeviceFileState) -> bool {
     state.last_error.is_none()
@@ -109,6 +114,25 @@ impl RemoteFilesView {
                     }
                     if ready(current) {
                         self.reload_current_query(cx);
+                        return false;
+                    }
+                    if !pending(current) && smb_init_failed(current) {
+                        if current.indexed_file_count > 0 {
+                            self.reload_current_query(cx);
+                        } else if self.remote_file_entries.is_empty() && !expired {
+                            let path = self.remote_file_current_path.clone();
+                            let cat = self.remote_file_category;
+                            let account_generation = self.runtime.read(cx).account_generation();
+                            self.spawn_index_follow_up(
+                                device.to_owned(),
+                                path,
+                                cat,
+                                generation,
+                                account_generation,
+                                true,
+                                cx,
+                            );
+                        }
                         return false;
                     }
                     if !pending(current) || !expired {

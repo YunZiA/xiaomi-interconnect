@@ -410,6 +410,9 @@ impl RemoteFilesView {
             .unwrap_or_else(|| tr("选择手机设备", "Select Device").to_string());
 
         let smb_ready = active_state.as_ref().is_some_and(connection::ready);
+        let smb_readonly_index = active_state
+            .as_ref()
+            .is_some_and(connection::smb_init_failed);
         let waiting_confirmation = active_state
             .as_ref()
             .is_some_and(|s| s.auth_status == "waiting_phone_confirm");
@@ -784,7 +787,7 @@ impl RemoteFilesView {
                             })
                             .text_color(palette.text_primary)
                             .text_size(px(FONT_CAPTION))
-                            .child(if waiting_confirmation {
+                            .child(if waiting_confirmation || smb_readonly_index {
                                 hint.to_string()
                             } else {
                                 match current_locale() {

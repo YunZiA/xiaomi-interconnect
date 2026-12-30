@@ -5,7 +5,7 @@ use std::{fs, io::Read};
 
 mod kcp;
 
-fn capture(work: impl FnOnce()) -> Vec<Record> {
+pub(crate) fn capture(work: impl FnOnce()) -> Vec<Record> {
     let (tx, rx) = mpsc::sync_channel(32);
     let layer = LogLayer {
         role: Role::App,
@@ -308,4 +308,8 @@ fn links_cannot_redirect_writes_or_exports() {
     assert!(export(dir, dir, &()).is_err());
     assert!(clear(dir).is_err());
     assert_eq!(fs::read(target).unwrap(), b"fixture-private");
+}
+
+pub(crate) fn checked_record(bytes: &[u8]) -> Option<Record> {
+    Record::checked(bytes)
 }

@@ -1208,6 +1208,130 @@ mod tests {
     }
 
     #[test]
+    fn auth_ing_and_tip_events_transition_cleanly_before_on_init_result_522() {
+        let root = std::env::temp_dir().join(format!(
+            "remote-file-authing-522-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let svc = RemoteFileService::new("LOCAL001", &root);
+        let dev = "AABBCCDD";
+        svc.register_peer(dev, "FixturePhone", "192.0.2.10");
+
+        // 1. 手机发送真实协议事件名 `authIng`（含大写 I）应进入 waiting_phone_confirm。
+        let auth_ing = json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "serverstatuslistener@1.onNotifyEvent",
+            "params": [dev, "authIng", 0, ""]
+        });
+        assert!(svc
+            .handle_rpc_packet(dev, &serde_json::to_vec(&auth_ing).unwrap())
+            .is_some());
+        let st = svc.device_states().into_iter().next().unwrap();
+        assert_eq!(st.auth_status, "waiting_phone_confirm");
+        assert!(st
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("请在手机上点击允许")));
+
+        // 2. 用户确认后收到 `authTipPhonePin`，应清除确认中状态回到 connecting。
+        let tip = json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "serverstatuslistener@1.onNotifyEvent",
+            "params": [dev, "authTipPhonePin", 0, ""]
+        });
+        assert!(svc
+            .handle_rpc_packet(dev, &serde_json::to_vec(&tip).unwrap())
+            .is_some());
+        let st = svc.device_states().into_iter().next().unwrap();
+        assert_eq!(st.auth_status, "connecting");
+        assert_eq!(st.last_error, None);
+
+        // 3. 即使没有中间提示事件，从 `authIng` 直接收到终态 `onInitResult(522)` 也不得滞留 waiting_phone_confirm。
+        assert!(svc
+            .handle_rpc_packet(dev, &serde_json::to_vec(&auth_ing).unwrap())
+            .is_some());
+        let init_522 = json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "serverstatuslistener@1.onInitResult",
+            "params": [dev, 522, Value::Null]
+        });
+        assert!(svc
+            .handle_rpc_packet(dev, &serde_json::to_vec(&init_522).unwrap())
+            .is_some());
+        let st = svc.device_states().into_iter().next().unwrap();
+        assert_eq!(st.auth_status, "rejected(522)");
+        assert!(st
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("SMB 文件服务未就绪 (code=522)")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn remote_file_rpc_logs_capture_status_and_event_without_leaking_peer_strings() {
+        use crate::host::logging::{tests as log_tests, Reason};
+
+        let temp = tempfile::tempdir().unwrap();
+        let svc = RemoteFileService::new("LOCAL001", temp.path());
+        let private_peer = "fixture-private-peer";
+        let unknown_event = "fixture-private-unknown-event";
+        svc.register_peer(private_peer, "FixturePhone", "192.0.2.10");
+
+        let rows = log_tests::capture(|| {
+            for payload in [
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "serverstatuslistener@1.onNotifyEvent",
+                    "params": [private_peer, "authIng", 0, ""]
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "serverstatuslistener@1.onNotifyEvent",
+                    "params": [private_peer, unknown_event, 0, ""]
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "serverstatuslistener@1.onInitResult",
+                    "params": [private_peer, 522, Value::Null]
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "serverstatuslistener@1.onNotifyEvent",
+                    "params": [private_peer, "authGuide", 0, ""]
+                }),
+            ] {
+                let bytes = serde_json::to_vec(&payload).unwrap();
+                let _ = svc.handle_rpc_packet(private_peer, &bytes);
+            }
+        });
+
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].message, "收到手机 DistributedFile onNotifyEvent: authIng");
+        assert_eq!(rows[0].metrics.status, Some(1));
+        assert_eq!(rows[1].message, "收到手机 DistributedFile onNotifyEvent: 未知事件");
+        assert_eq!(rows[1].metrics.status, Some(-1));
+        assert_eq!(rows[2].message, "DistributedFile onInitResult 返回非成功状态");
+        assert_eq!(rows[2].metrics.status, Some(522));
+        assert_eq!(rows[3].message, "收到手机 DistributedFile onNotifyEvent: authGuide");
+        assert_eq!(rows[3].metrics.status, Some(10));
+        assert_eq!(rows[3].metrics.code, Some(Reason::Authentication));
+
+        let serialized = serde_json::to_string(&rows).unwrap();
+        assert!(!serialized.contains(private_peer));
+        assert!(!serialized.contains(unknown_event));
+        for row in &rows {
+            assert!(log_tests::checked_record(&serde_json::to_vec(row).unwrap()).is_some());
+        }
+    }
+
+    #[test]
     fn samba_share_name_and_gvfs_mount_normalize_slashes_and_case() {
         let samba = RemoteSambaUserInfo {
             user_name: "fixture-user".into(),
