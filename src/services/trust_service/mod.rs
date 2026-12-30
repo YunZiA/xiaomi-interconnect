@@ -48,6 +48,8 @@ const EVENT_QUICK_BIND_REPLY_A: i64 = 547;
 const EVENT_QUICK_CANCEL_USING: i64 = 560;
 const EVENT_QUICK_AUTH_REQUEST_B: i64 = 562;
 const EVENT_QUICK_AUTH_REPLY_A: i64 = 563;
+const EVENT_SHARED_STATUS_REPLY_A: i64 = 65;
+const EVENT_SHARED_STATUS_QUERY_B: i64 = 66;
 const EVENT_QUICK_STATUS_REPLY_A: i64 = 577;
 const EVENT_QUICK_STATUS_QUERY_B: i64 = 578;
 const EVENT_TLS_SERVER_HELLO: i64 = 593;
@@ -225,20 +227,20 @@ impl TrustService {
         self.identity.with(|guard| guard.clone())
     }
 
-    fn handle_status_check(&self, value: &Value) -> Vec<Vec<u8>> {
+    fn handle_status_check(&self, value: &Value, reply_event: i64) -> Vec<Vec<u8>> {
         let id = self.identity_snapshot();
         let Some(account_uid) = id.account_uid.as_deref().filter(|s| !s.trim().is_empty()) else {
-            return vec![encode_error_event(EVENT_QUICK_STATUS_REPLY_A, ERR_NOT_LOGGED_IN)];
+            return vec![encode_error_event(reply_event, ERR_NOT_LOGGED_IN)];
         };
         if id.local_device_id.trim().is_empty() {
-            return vec![encode_error_event(EVENT_QUICK_STATUS_REPLY_A, ERR_NOT_LOGGED_IN)];
+            return vec![encode_error_event(reply_event, ERR_NOT_LOGGED_IN)];
         }
         let Some(said_b) = value
             .get("shared_auth_id_B")
             .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
         else {
-            return vec![encode_error_event(EVENT_QUICK_STATUS_REPLY_A, ERR_INVALID_STATE)];
+            return vec![encode_error_event(reply_event, ERR_INVALID_STATE)];
         };
 
         let said_a = derive_shared_auth_id_a(account_uid, &id.local_device_id);
@@ -249,7 +251,7 @@ impl TrustService {
         let auth_support = caps.has_password || caps.has_biometry;
 
         let mut reply = serde_json::Map::new();
-        reply.insert("event_name".into(), json!(EVENT_QUICK_STATUS_REPLY_A));
+        reply.insert("event_name".into(), json!(reply_event));
         reply.insert("quick_auth_version_max".into(), json!(2));
         reply.insert("quick_auth_version_min".into(), json!(2));
         reply.insert("shared_auth_id_A".into(), json!(hex::encode(said_a)));
@@ -262,7 +264,7 @@ impl TrustService {
                     reply.insert("pubkey_hash_A".into(), json!(hex::encode(hash)));
                 }
                 Err(_) => {
-                    return vec![encode_error_event(EVENT_QUICK_STATUS_REPLY_A, ERR_INTERNAL)];
+                    return vec![encode_error_event(reply_event, ERR_INTERNAL)];
                 }
             }
         } else {
@@ -628,7 +630,13 @@ impl RpcChannelHandler for TrustServiceChannel {
         }
 
         let replies = match event {
-            Some(EVENT_QUICK_STATUS_QUERY_B) => self.service.handle_status_check(&value),
+            // 文件服务发起的共享认证查询使用 66 → 65，仍按现有同账号校验和真实绑定状态应答。
+            Some(EVENT_SHARED_STATUS_QUERY_B) => {
+                self.service.handle_status_check(&value, EVENT_SHARED_STATUS_REPLY_A)
+            }
+            Some(EVENT_QUICK_STATUS_QUERY_B) => {
+                self.service.handle_status_check(&value, EVENT_QUICK_STATUS_REPLY_A)
+            }
             Some(EVENT_TLS_CLIENT_HELLO) => self.service.handle_tls_client_hello(&peer_key, &value),
             Some(EVENT_TLS_CLIENT_KEY_EXCHANGE) => {
                 self.service.handle_tls_client_key_exchange(&peer_key, &value)
