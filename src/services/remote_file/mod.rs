@@ -7,7 +7,7 @@
 //!    `android_type_monitor_folder` 实时目录变更监听、`copyFile`/`moveFile`/`removeDirectory`/`isExist`/`getFileMd5`）。
 //! 2. **引擎一B (`midfs_smb`)**：通过 `distributedfile.init` 触发手机端 `DFSManager` 拉起系统级
 //!    `DistributedFileService` (`xiaomi.midfs.IMiDfs` / `smbd`)，获取动态 `SambaUserInfo(userName, 16位随机密码, port)`，
-//!    支持系统级原生挂载（Linux `gio mount` / GVFS 直读直写、Windows `net use`）与 `smbclient` 直接命令操作。
+//!    Windows 未挂载时通过 Rust SMB 客户端直连协商端口，其他平台保留原生挂载与 `smbclient` 命令。
 //! 3. **妙享远程内容服务 (`mirror_65538`)**：已有查询、文件操作的报文模型和复合帧编解码。
 //!    连接类型 `65538` 依赖独立的资源连接，目录浏览尚未接入。投屏握手声明端口不能证明查询成功。
 //! 4. **引擎三 (`mirror_api_v1`)**：`com.xiaomi.mirror` `/api/1.0/*` 资源通道（`V3.V`），支持跨屏单文件
@@ -68,6 +68,8 @@ mod rename;
 mod resource_http;
 mod rpc;
 mod smb;
+#[cfg(windows)]
+mod windows_smb;
 
 /// 单个账号生命周期内的远程文件会话状态，按规范化 `device_id` 聚合所有设备上下文。
 #[derive(Default)]
