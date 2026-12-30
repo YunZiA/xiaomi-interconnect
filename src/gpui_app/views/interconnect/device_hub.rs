@@ -196,9 +196,10 @@ impl InterconnectView {
                         tr("熄屏", "Screen off")
                     }
                 });
-                let has_actions = device.supports_mirror()
-                    || device.supports_file_transfer()
-                    || device.supports_ringfind()
+                let actions = super::actions::action_capabilities(snapshot, device);
+                let has_actions = actions.screen_mirror
+                    || actions.file_transfer
+                    || actions.ringfind
                     || snapshot.is_device_mirroring(&device.id, &device.ip_addresses)
                     || snapshot
                         .ringfind_operations
@@ -206,7 +207,8 @@ impl InterconnectView {
                         .any(|op| op.target.eq_ignore_ascii_case(&device.id) && op.wants_ringing())
                     || snapshot
                         .hotspot_for_device(&device.id)
-                        .is_some_and(|state| state.is_active_or_opening());
+                        .is_some_and(|state| state.is_active_or_opening())
+                    || super::actions::can_unlock_phone(snapshot, device, actions);
                 let place = places[slot];
                 let view = cx.weak_entity();
                 let drag = DeviceDrag {

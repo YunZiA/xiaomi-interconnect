@@ -71,7 +71,7 @@ pub(super) fn use_ble_if_wifi_off(
 
 /// 记录本轮实际构造的角色声明，避免重新查询策略时网卡状态已经变化。
 pub(super) fn log_requested_roles(query: &LogiConnServerQueryFrame) {
-    match (query.can_be_client, query.can_be_server == Some(true)) {
+    match (query.can_be_client_enabled(), query.can_be_server) {
         (true, true) => debug!("互传 P2P 协商：本机声明可建组或以客户端入组"),
         (false, true) => debug!("互传 P2P 协商：本机仅声明建组角色"),
         (true, false) => debug!("互传 P2P 协商：本机仅声明客户端角色"),
@@ -86,14 +86,14 @@ pub(super) fn client_reply(
     query: &LogiConnServerQueryFrame,
     peer_on_lan: bool,
 ) -> Result<LogiConnInnerFrame> {
-    if query.can_be_server == Some(false) {
+    if !query.can_be_server {
         debug!("互传 P2P 协商：本机未建组，手机明确不提供建组角色");
         anyhow::bail!(super::DirectUnavailable);
     }
     let Some(upgrade) = policy.p2p_query_response_for_named_service(
         service, true, true, Some(query), "", peer_on_lan,
     ) else {
-        if !query.can_be_client && query.can_be_server == Some(true) {
+        if !query.can_be_client_enabled() && query.can_be_server {
             debug!("互传 P2P 协商：手机仅声明建组角色，本机客户端角色不可用");
         } else {
             debug!("互传 P2P 协商：本机未建组，客户端角色不可用");
@@ -242,23 +242,25 @@ mod tests {
         let service = crate::host::device_profile::DeviceMode::XiaomiPc.mishare().target;
         let mut query = policy.build_p2p_upgrade_query_frame().server_query.unwrap();
         assert!(client_reply(&policy, service, &query, false).unwrap_err().is::<DirectUnavailable>());
-        query.can_be_server = Some(true);
+        query.can_be_server = true;
         query.role_select_type = 3;
         assert!(client_reply(&policy, service, &query, false).unwrap_err().is::<DirectUnavailable>());
         query.p2p_role_pair.as_mut().unwrap().role_pairs[0].can_be_server = true;
         let response = client_reply(&policy, service, &query, false).unwrap();
         assert!(matches!(response.frame, Some(Frame::ResponseAck(_))));
         let reply = response.upgrade.unwrap().server_query.unwrap();
-        assert!(reply.can_be_client && reply.can_be_server == Some(false));
+        assert!(reply.can_be_client_enabled() && !reply.can_be_server);
         assert_eq!(reply.role_select_type, 3);
         let blocked = P2pPolicy::new(Arc::new(Station), P2pPreference::Never);
         assert!(client_reply(&blocked, service, &query, false).unwrap_err().is::<DirectUnavailable>());
-        query.can_be_client = false;
+        query.can_be_client = Some(false);
         query.p2p_role_pair = None;
         assert!(client_reply(&blocked, service, &query, false).unwrap_err().is::<DirectUnavailable>());
-        query.can_be_server = None;
-        let legacy = client_reply(&policy, service, &query, false).unwrap();
-        assert!(legacy.upgrade.unwrap().server_query.unwrap().p2p_role_pair.is_none());
+        // 官方字段 2 缺省即为 false，缺少角色组合不能再被当成可建组的旧查询放行。
+        query.can_be_server = false;
+        assert!(client_reply(&policy, service, &query, false)
+            .unwrap_err()
+            .is::<DirectUnavailable>());
     }
 
     fn confirmation() -> LogiConnFrame {

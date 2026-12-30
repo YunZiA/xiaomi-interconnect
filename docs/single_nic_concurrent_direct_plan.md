@@ -716,9 +716,9 @@ pub struct NetworkAdvancedSettings {
 
 ### 10.3 GPUI 设置页与无线网卡诊断卡片改造
 
-- **设置 → 互联 → 网络与直连**（改造 [device_profile.rs](../src/gpui_app/views/control_center/device_profile.rs)）：
+- **设置 → 设备互联 → 网络与直连**（改造 [device_profile.rs](../src/gpui_app/views/control_center/device_profile.rs)）：
   - 顶部三档单选直接绑定 `WifiDirectMode`：「智能连接（推荐）」「仅使用局域网」「允许切换网络」，每档附一句清晰的行为边界说明；
-  - 下方「高级设置」折叠/卡片区仅展示正交开关：同网始终优先局域网、自动调整传输速度、投屏优先、纯局域网接收（小米电脑身份）、以及跳转到诊断页的「无线网卡诊断 >」入口。
+  - 下方「高级网络设置」卡片仅展示正交开关：同网始终优先局域网、自动调整传输速度、投屏播放优先、默认小米电脑方案的纯局域网接收以及无线网卡兼容性自检入口。副身份固定使用局域网，详见[业务分配](modules/16_identity_routing.md#网络策略)。
 - **设置 → 诊断 → 无线网卡与 Wi-Fi Direct**（扩展 [diagnostics.rs](../src/gpui_app/views/control_center/diagnostics.rs)）：
   - 动态展示：芯片厂商与总线类型（如 `Intel · PCIe`）、驱动版本、当前频段与信道（如 `5 GHz · 信道 149`）、局域网状态、`STA + GO 并发` / `STA + GC 并发` / `同信道并发` / `跨信道并发` 五态标签、当前通信路径、主 Wi-Fi 与网络保护状态、Windows 防火墙（Private/Public Profile）状态、上次直连结果与主网中断次数。
   - 所有复制/导出诊断文本严格脱敏：不包含完整 MAC、路由器 SSID、设备序列号或个人本地路径。

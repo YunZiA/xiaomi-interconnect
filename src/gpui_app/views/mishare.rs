@@ -87,6 +87,7 @@ impl MiShareView {
             let snapshot = runtime.read(cx).snapshot();
             if let MiShareSendMode::P2pOnly { device_mode, .. } = this.send_mode {
                 if !snapshot.cross_device_flow_enabled || device_mode != snapshot.device_profile.mode
+                    || !send_mode::offers_direct(snapshot.device_profile)
                     || snapshot.device_profile.wifi_direct_mode == WifiDirectMode::LanOnly
                 {
                     this.take_send_mode();
@@ -344,7 +345,11 @@ impl Render for MiShareView {
             .items_center()
             .children(grid.controls(sheet_covering, palette, cx))
             .child(
-                PageLayout::actions().ml_auto().child(self.direct_button(palette, cx)).child(
+                PageLayout::actions().ml_auto()
+                    .when(send_mode::offers_direct(snapshot.device_profile), |actions| {
+                        actions.child(self.direct_button(palette, cx))
+                    })
+                    .child(
                     ui_button(
                         "mishare-open-dl-dir-btn",
                         tr("接收目录", "Received Folder"),

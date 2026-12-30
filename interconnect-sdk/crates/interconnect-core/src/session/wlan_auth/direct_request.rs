@@ -37,7 +37,7 @@ pub(super) fn validate_root_service(service: &str, timeout: u32, trust: u32, reg
                 format!("直接业务根服务未准入: {error:#}"),
             )
         })?;
-    let profile = registry.wlan_profile(service).ok_or_else(|| {
+    let profile = registry.wlan_wire_profile(service).ok_or_else(|| {
         HandshakeError::local_gate(
             HandshakeErrorKind::NotSupported,
             HandshakeRejectStage::ServiceNotAdmitted,

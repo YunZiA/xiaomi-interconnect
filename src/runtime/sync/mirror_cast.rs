@@ -1,4 +1,4 @@
-//! 妙享投屏的线路选择和开屏信令。优先使用 SDK 认证 WLAN，必要时经 BLE 刷新地址或协商直连。
+//! 妙享投屏的线路选择和开屏信令。优先使用 SDK 认证 WLAN，仅主身份可经 BLE 刷新地址或协商直连。
 
 mod native;
 
@@ -7,9 +7,11 @@ use super::{
 };
 use crate::{
     continuity::auth::d2d_cipher::DirectionalD2dKeys,
+    host::device_profile::Business,
     runtime::Runtime,
     services::mirror::{
-        ble_gatt::{BleMirrorLanPolicy, MirrorBleNegotiatedEndpoint, MirrorGattSession},
+        ble_gatt::{MirrorBleNegotiatedEndpoint, MirrorGattSession},
+        lan::MirrorLanRoute,
         protocol::{
             MirrorCastMessage, ProtoScreenAction, MIRROR_CAST_FULL_SERVICE_NAME,
             MIRROR_CAST_PACKAGE, MIRROR_CAST_TRUST_LEVEL,
@@ -54,28 +56,6 @@ fn on_active_lan(
     })
 }
 
-/// 重新协商时排除本次操作中已经失败的局域网地址。
-pub(crate) fn next_ble_lan_policy(
-    failed_lan_addrs: &[SocketAddr],
-    force_p2p: bool,
-) -> BleMirrorLanPolicy {
-    if force_p2p {
-        BleMirrorLanPolicy::ForceP2p
-    } else {
-        BleMirrorLanPolicy::AllowExcept(failed_lan_addrs.to_vec())
-    }
-}
-
-/// 在尚无已就绪 WLAN 会话时，判断是否应先执行 20 秒原生 WLAN 拨号再回退 BLE 协商。
-/// 异网且存在可用 BLE 路由时跳过盲拨，直接交由 BLE 刷新地址或协商 P2P。
-fn should_dial_native_wlan_before_ble(
-    same_lan: bool,
-    has_ble_route: bool,
-    lan_addr: Option<SocketAddr>,
-) -> bool {
-    same_lan || !has_ble_route || lan_addr.is_some_and(|addr| addr.ip().is_loopback())
-}
-
 impl Runtime {
     fn persist_mirror_d2d_key(
         &self,
@@ -102,10 +82,10 @@ impl Runtime {
 
     /// 返回值表示投屏操作是否已提交。建链和播放失败由所属操作异步报告。
     pub(crate) fn send_xiaomi_mirror_cast(self: &Arc<Self>, target_device_id: &str) -> bool {
-        let Some(generation) = self.transport.current_generation() else {
+        let Some(engine) = self.business_engine(Business::Mirror) else {
             return false;
         };
-        let Some(stop) = self.engine.stop_token() else {
+        let Some(stop) = engine.stop_token() else {
             return false;
         };
         if self.check_native_mirror_run(&stop).is_err() {
@@ -132,9 +112,21 @@ impl Runtime {
             }
         }
         .cloned();
-        let Some(matched_device) = matched_device else {
+        let Some(mut matched_device) = matched_device else {
             return false;
         };
+        let primary = Arc::ptr_eq(&engine, &self.engine);
+        if !primary {
+            // 可见列表合并了两个身份，副身份只把它用于选中目标。地址与别名取自自己的认证线路。
+            matched_device.ip_addresses.clear();
+            matched_device.kcp_port = None;
+            if let Some(peer) = self.resolve_business_identity(Business::Mirror, &matched_device.device_id) {
+                matched_device.device_id = peer.short_id.to_string();
+                if let Some(endpoint) = peer.endpoint {
+                    matched_device.ip_addresses.push(endpoint.ip().to_string());
+                }
+            }
+        }
         // 关闭旧操作的 cast 租约，避免无请求标识的停止命令或迟到响应误投给新操作。
         if self
             .plugin_host
@@ -143,8 +135,8 @@ impl Runtime {
             .is_some_and(|operation| operation.is_stopped())
         {
             if let (Some(peer), Some(routes)) = (
-                self.resolve_sdk_peer(&matched_device.device_id),
-                self.engine.routing_handle(),
+                self.resolve_business_peer(Business::Mirror, &matched_device.device_id),
+                engine.routing_handle(),
             ) {
                 if let Some(sender) =
                     routes.sender_for(&peer.to_string(), MIRROR_CAST_FULL_SERVICE_NAME)
@@ -165,7 +157,7 @@ impl Runtime {
             .spawn(move || trace.run(|| {
                 let timer = Timer::start(Stage::Connect);
                 if let Err(err) = runtime.start_mirror_via_continuity_kcp(
-                    &generation,
+                    primary,
                     matched_device,
                     &worker_operation,
                 ) {
@@ -188,11 +180,18 @@ impl Runtime {
 
     fn start_mirror_via_continuity_kcp(
         self: &Arc<Self>,
-        generation: &Arc<super::ServiceGeneration>,
+        primary: bool,
         matched_device: crate::continuity::discovery::mdns::DiscoveredXiaomiDevice,
         stop: &Arc<StopToken>,
     ) -> anyhow::Result<()> {
         self.check_native_mirror_run(stop)?;
+        if !primary {
+            // 不读取主身份的端点、配对密钥和直连偏好。只允许复用副端 WLAN 或从副端发现缓存拨号。
+            let peer = self.wait_native_mirror_peer(&matched_device, None, None, false, stop)
+                .context("副身份尚未建立局域网投屏连接")?;
+            return self.open_native_mirror_cast(&peer, stop);
+        }
+        let generation = &self.transport.current_generation().context("投屏代次已停止")?;
         let data_dir = self.identity_data_dir();
         let dev_id_upper = matched_device.device_id.trim().to_ascii_uppercase();
         let peer_did = self.current_credential().and_then(|account| {
@@ -210,15 +209,15 @@ impl Runtime {
             local_cred,
             local_device_info,
         } = self.prepare_ble_credentials(Some(&dev_id_upper), peer_did.as_deref());
-        let mut failed_lan_addrs = Vec::new();
-        let mut lan_err = None;
         let interfaces = crate::platform::net_interfaces::ipv4_interfaces()?;
         let same_lan = on_active_lan(&matched_device.ip_addresses, &interfaces);
         let force_p2p = !same_lan && self.p2p_policy.p2p_preference() == P2pPreference::Always;
         let ble_route = self
             .admitted_ble_route_endpoint(&dev_id_upper)
             .zip(self.ble_central());
-        if !force_p2p {
+        let lan_route = if force_p2p {
+            MirrorLanRoute::ForceP2p
+        } else {
             if let Some(peer) = self.ready_native_mirror_peer(&matched_device, pin) {
                 return self.open_native_mirror_cast(&peer, stop);
             }
@@ -239,47 +238,38 @@ impl Runtime {
                     )
                 })
                 .or_else(|| ble_route.is_none().then(|| kcp_addrs.first().copied()).flatten());
-            if should_dial_native_wlan_before_ble(same_lan, ble_route.is_some(), lan_addr) {
-                match self.wait_native_mirror_peer(&matched_device, pin, lan_addr, false, stop) {
-                    Ok(peer) => return self.open_native_mirror_cast(&peer, stop),
-                    Err(err) => {
-                        self.check_native_mirror_run(stop)?;
-                        if same_lan {
-                            return Err(err).context("同网投屏连接失败，已保留当前 Wi-Fi");
-                        }
-                        if let Some(lan_addr) = lan_addr {
-                            failed_lan_addrs.push(lan_addr);
-                        }
-                        tracing::warn!(?lan_addr, %err, "原生 WLAN 未就绪，尝试 BLE 网络协商");
-                        lan_err = Some(err);
-                    }
-                }
-            } else {
-                if let Some(lan_addr) = lan_addr {
-                    failed_lan_addrs.push(lan_addr);
-                }
-                tracing::warn!(?lan_addr, "原生 WLAN 未就绪，尝试 BLE 网络协商");
-                lan_err = Some(anyhow::anyhow!("当前未处于同一局域网，直接经 BLE 协商网络"));
+            MirrorLanRoute::before_ble(same_lan, ble_route.is_some(), lan_addr)
+        };
+        if let MirrorLanRoute::DialFirst(lan_addr) = lan_route {
+            let err = match self.wait_native_mirror_peer(&matched_device, pin, lan_addr, false, stop) {
+                Ok(peer) => return self.open_native_mirror_cast(&peer, stop),
+                Err(err) => err,
+            };
+            self.check_native_mirror_run(stop)?;
+            if same_lan {
+                return Err(err).context("同网投屏连接失败，已保留当前 Wi-Fi");
             }
+            if ble_route.is_none() {
+                bail!("局域网直连失败且当前无可用 BLE 路由回退至 Wi-Fi Direct：{err}");
+            }
+            tracing::warn!(%err, "原生 WLAN 未就绪，尝试 BLE 网络协商");
+        } else if lan_route == MirrorLanRoute::RefreshOverBle {
+            tracing::info!("投屏未发现实时同网地址，先通过 BLE 刷新局域网端点");
         }
 
         let Some((endpoint, adapter)) = ble_route else {
-            if let Some(err) = lan_err {
-                bail!("局域网直连失败且当前无可用 BLE 路由回退至 Wi-Fi Direct：{err}");
-            }
             bail!(
                 "设备 {} 无局域网 KCP 地址且无可用 BLE 路由",
                 matched_device.device_id
             );
         };
-        if lan_err.is_some() {
+        if lan_route != MirrorLanRoute::ForceP2p {
             use crate::host::logging::{FallbackRoute, Reason, Timer};
             Timer::fallback(FallbackRoute::WlanToBle, Reason::Unavailable);
         }
         let account_generation = self.account_session_generation();
         {
             self.check_native_mirror_run(stop)?;
-            let lan_policy = next_ble_lan_policy(&failed_lan_addrs, force_p2p);
             let local_dev_name = self.device_name();
             let can_connect = || {
                 self.account_session_generation() == account_generation
@@ -294,7 +284,7 @@ impl Runtime {
                     result = MirrorGattSession::negotiate_mirror_p2p_over_gatt(
                         adapter.clone(), endpoint.clone(), self.local_ble_short_id(), &local_dev_name,
                         d2d_keys.clone(), peer_key_index, local_cred.clone(), identity.clone(),
-                        local_device_info.clone(), lan_policy, &can_connect, &self.p2p_policy,
+                        local_device_info.clone(), lan_route, &can_connect, &self.p2p_policy,
                     ) => result,
                 }
             })?;
@@ -643,29 +633,5 @@ mod tests {
         assert!(cast.is_operation_active("fixture-alias"));
         cast.stop_device("FIXTURE_PHONE");
         assert!(next.is_stopped());
-    }
-
-    #[test]
-    fn next_ble_lan_policy_respects_failed_addrs_and_force_p2p() {
-        let failed: SocketAddr = "192.0.2.1:12345".parse().unwrap();
-        assert_eq!(
-            next_ble_lan_policy(&[failed], false),
-            BleMirrorLanPolicy::AllowExcept(vec![failed])
-        );
-        assert_eq!(
-            next_ble_lan_policy(&[failed], true),
-            BleMirrorLanPolicy::ForceP2p
-        );
-    }
-
-    #[test]
-    fn off_lan_with_ble_skips_blind_wlan_dial_while_preserving_lan_and_loopback() {
-        let lan: SocketAddr = "192.0.2.10:52117".parse().unwrap();
-        let loopback: SocketAddr = "127.0.0.1:52117".parse().unwrap();
-        assert!(should_dial_native_wlan_before_ble(true, true, Some(lan)));
-        assert!(!should_dial_native_wlan_before_ble(false, true, Some(lan)));
-        assert!(!should_dial_native_wlan_before_ble(false, true, None));
-        assert!(should_dial_native_wlan_before_ble(false, false, Some(lan)));
-        assert!(should_dial_native_wlan_before_ble(false, true, Some(loopback)));
     }
 }

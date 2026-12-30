@@ -4,6 +4,7 @@ use super::ble_credentials::BleBusinessCredentials;
 use super::ServiceGeneration;
 use crate::continuity::identity::bootstrap::BootstrapPaths;
 use crate::runtime::Runtime;
+use crate::host::device_profile::Business;
 use crate::host::logging::{FallbackRoute, Reason, Stage, Timer};
 use interconnect_core::sdk::protocol::session::identity::IdentityStores;
 use crate::services::ringfind::remote_state::{BleRingAttempt, RemoteRingPhase, RingToken};
@@ -33,9 +34,9 @@ impl Runtime {
         let dev_id_upper = target_device_id.trim().to_ascii_uppercase();
         if dev_id_upper.is_empty() { return; }
         let ring = self.plugin_host.ringfind.impl_handle();
-        let peer = self.resolve_sdk_peer(target_device_id);
+        let peer = self.resolve_business_peer(Business::Ring, target_device_id);
         let token = ring.begin_remote(&dev_id_upper, &peer.map(|id| id.to_string()).unwrap_or_else(|| dev_id_upper.clone()), start);
-        if self.device_mode() == crate::host::device_profile::DeviceMode::MacBook {
+        if self.owns_business(Business::Ring) && self.device_mode() == crate::host::device_profile::DeviceMode::MacBook {
             self.send_cloud_ring(dev_id_upper, token, start);
             return;
         }
@@ -52,7 +53,11 @@ impl Runtime {
                 return;
             }
         }
-        let kcp_route_available = peer.is_some_and(|id| self.engine.snapshot().message_center_peers.iter()
+        let Some(engine) = self.business_engine(Business::Ring) else {
+            ring.remote_failure(&token, RemoteRingPhase::Failed, "响铃身份未就绪");
+            return;
+        };
+        let kcp_route_available = peer.is_some_and(|id| engine.snapshot().message_center_peers.iter()
             .any(|entry| entry.peer.short_id == id && entry.medium == interconnect_core::sdk::MediumKind::Wlan));
         let mut sent_to_kcp = false;
         if kcp_route_available {
@@ -64,11 +69,12 @@ impl Runtime {
                 if ring.remote_is_current(&token) && self.inbound_service_is_running(&mut slot) {
                     if let (Some(credential), Some(peer), Some(routes)) = (
                         self.current_credential(),
-                        self.resolve_sdk_peer(target_device_id),
-                        self.engine.routing_handle(),
+                        self.resolve_business_peer(Business::Ring, target_device_id),
+                        engine.routing_handle(),
                     ) {
                         let payload = crate::services::ringfind::packet::shared_command(
-                            &credential.user_id, &self.device_name(), crate::host::clock::unix_ms().to_string(), start,
+                            &credential.user_id, &self.business_device_name(Business::Ring).unwrap_or_default(),
+                            crate::host::clock::unix_ms().to_string(), start,
                         );
                         // 直接确认 SDK 邮箱是否接收指令，宿主事件总线入队成功不代表真实路由可用。
                         sent_to_kcp = match ring.queue_remote_delivery(&token, || Ok(routes.send_or_open_with_receipt(
@@ -114,6 +120,11 @@ impl Runtime {
 
     /// 显式经 BLE GATT 共享通道发送开始/停止响铃指令（供无 WLAN 路由或 WLAN 子路由失败回退调用）。
     fn send_xiaomi_ringfind_ble(self: &Arc<Self>, target_device_id: &str, start: bool, token: RingToken) {
+        if !self.owns_business(Business::Ring) {
+            self.plugin_host.ringfind.impl_handle().remote_failure(
+                &token, RemoteRingPhase::Failed, "副身份未建立可用的局域网响铃连接");
+            return;
+        }
         let dev_id_upper = target_device_id.trim().to_ascii_uppercase();
         let ring = self.plugin_host.ringfind.impl_handle();
         if !ring.remote_is_current(&token) { return; }

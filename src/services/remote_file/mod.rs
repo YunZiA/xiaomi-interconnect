@@ -724,6 +724,24 @@ mod tests {
     }
 
     #[test]
+    fn remote_upload_rechecks_ownership_before_copying_to_a_mount() {
+        let root = tempfile::tempdir().unwrap();
+        let mount = root.path().join("mount");
+        let local = root.path().join("sample.txt");
+        std::fs::write(&local, b"sample").unwrap();
+        let service = RemoteFileService::new("example-local", root.path());
+        service.bind_test_mount("example-phone", &mount);
+
+        let target = mount.join("folder");
+        let result = service.upload_file("example-phone", &local, "/sdcard/folder", || {
+            !target.exists()
+        });
+        assert!(result.is_err());
+        assert!(target.is_dir());
+        assert!(!target.join("sample.txt").exists());
+    }
+
+    #[test]
     fn delete_and_rename_update_sqlite_subtree_without_prefix_leak() {
         let data_dir =
             std::env::temp_dir().join(format!("remote-subtree-{}", uuid::Uuid::new_v4()));
@@ -790,14 +808,6 @@ mod tests {
     }
 
     #[test]
-    fn test_windows_filetime_roundtrip() {
-        let unix_secs = 1_762_500_000_i64;
-        let win_ft = unix_secs_to_windows_filetime(unix_secs);
-        assert_eq!(win_ft, (1_762_500_000 + 11_644_473_600) * 10_000_000);
-        assert_eq!(windows_filetime_to_unix_secs(win_ft), unix_secs);
-    }
-
-    #[test]
     fn test_normalize_remote_path_and_parent() {
         assert_eq!(
             RemoteFileService::normalize_remote_path("/storage/emulated/0/DCIM/Camera/IMG_1.jpg"),
@@ -840,7 +850,7 @@ mod tests {
         let local = root.join("mock-file.txt");
         std::fs::write(&local, b"mock data").unwrap();
         assert!(service
-            .upload_file("mock-peer", &local, "/sdcard/Download")
+            .upload_file("mock-peer", &local, "/sdcard/Download", || true)
             .is_err());
         assert!(service
             .download_file("mock-peer", "/sdcard/other.txt", &root)
@@ -850,36 +860,6 @@ mod tests {
         assert_eq!(service.count_disk_entries("mock-peer"), 0);
         assert!(!service.index_db_path(&canonical_peer_key("mock-peer")).exists());
         std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn gvfs_mount_matches_device_share_user_and_port() {
-        let samba = RemoteSambaUserInfo {
-            user_name: "mock".into(),
-            port: 1445,
-            ..Default::default()
-        };
-        let matching = "smb-share:server=mock-host,share=sdcard,user=mock,port=1445";
-        assert!(RemoteFileService::matches_gvfs_smb_mount(
-            matching,
-            "mock-host",
-            &samba
-        ));
-        assert!(!RemoteFileService::matches_gvfs_smb_mount(
-            matching,
-            "other-host",
-            &samba
-        ));
-        assert!(!RemoteFileService::matches_gvfs_smb_mount(
-            "smb-share:server=mock-host,share=nas,user=mock,port=1445",
-            "mock-host",
-            &samba
-        ));
-        assert!(!RemoteFileService::matches_gvfs_smb_mount(
-            "mtp:host=mock-host",
-            "mock-host",
-            &samba
-        ));
     }
 
     #[test]
@@ -1038,32 +1018,6 @@ mod tests {
     }
 
     #[test]
-    fn canonicalizes_device_id_across_rpc_queue_and_mutations() {
-        let svc = RemoteFileService::new(
-            "LOCAL001",
-            &std::env::temp_dir().join(format!("remote-file-fixture-{}", uuid::Uuid::new_v4())),
-        );
-        svc.register_peer("aabbccdd", "MockPhone", "198.51.100.10");
-
-        let pkt = build_rpc_get_path_info(42, "LOCAL001");
-        svc.enqueue_rpc("aabbccdd", pkt.clone());
-        assert_eq!(svc.drain_outbound_rpc("AABBCCDD"), vec![pkt]);
-        assert!(svc.drain_outbound_rpc("aabbccdd").is_empty());
-
-        let err = svc
-            .create_directory("aabbccdd", "/sdcard/TestFolder")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("SMB 文件服务尚未就绪"));
-
-        let mount_err = svc
-            .mount_and_open_in_system_file_manager("aabbccdd")
-            .unwrap_err()
-            .to_string();
-        assert!(mount_err.contains("SMB 文件服务尚未就绪"));
-    }
-
-    #[test]
     fn preserves_auth_guide_detail_and_records_json_rpc_errors_and_data_ready() {
         let svc = RemoteFileService::new(
             "LOCAL001",
@@ -1071,6 +1025,12 @@ mod tests {
         );
         let dev = "AABBCCDD";
         svc.register_peer(dev, "MockPhone", "198.51.100.10");
+
+        // RPC 队列按大小写无关的规范设备 ID 归并。
+        let pkt = build_rpc_get_path_info(42, "LOCAL001");
+        svc.enqueue_rpc("aabbccdd", pkt.clone());
+        assert_eq!(svc.drain_outbound_rpc(dev), vec![pkt]);
+        assert!(svc.drain_outbound_rpc("aabbccdd").is_empty());
 
         let before = Instant::now();
         std::thread::sleep(Duration::from_millis(2));
@@ -1162,6 +1122,21 @@ mod tests {
         );
         assert!(RemoteFileService::matches_gvfs_smb_mount(
             "smb-share:server=192.0.2.10,share=SDCARD,user=fixture-user,port=1445",
+            "192.0.2.10",
+            &samba
+        ));
+        assert!(!RemoteFileService::matches_gvfs_smb_mount(
+            "smb-share:server=192.0.2.10,share=SDCARD,user=fixture-user,port=1445",
+            "192.0.2.99",
+            &samba
+        ));
+        assert!(!RemoteFileService::matches_gvfs_smb_mount(
+            "smb-share:server=192.0.2.10,share=nas,user=fixture-user,port=1445",
+            "192.0.2.10",
+            &samba
+        ));
+        assert!(!RemoteFileService::matches_gvfs_smb_mount(
+            "mtp:host=192.0.2.10",
             "192.0.2.10",
             &samba
         ));

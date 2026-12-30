@@ -14,13 +14,22 @@ fn finds_macos_bundle_root_from_executable_path() {
 }
 
 #[test]
-fn deb_mode_generates_dpkg_command_hint() {
-    let mode = PlatformInstallMode::LinuxSystemDeb;
-    let hint = mode.install_command_hint(Path::new("/tmp/xiaomi-interconnect-0.2.0.deb"));
+fn linux_system_packages_offer_only_the_matching_quoted_command() {
+    let deb = PlatformInstallMode::LinuxSystemDeb;
+    let rpm = PlatformInstallMode::LinuxSystemRpm;
+    let deb_path = Path::new("/tmp/fixture.deb");
+    let rpm_path = Path::new("/tmp/fixture's $dir/update.rpm");
     assert_eq!(
-        hint.as_deref(),
-        Some("sudo dpkg -i \"/tmp/xiaomi-interconnect-0.2.0.deb\"")
+        deb.install_command_hint(deb_path).as_deref(),
+        Some("sudo dpkg -i '/tmp/fixture.deb'")
     );
+    assert_eq!(
+        rpm.install_command_hint(rpm_path).as_deref(),
+        Some(r"sudo dnf install '/tmp/fixture'\''s $dir/update.rpm'")
+    );
+    assert!(deb.install_command_hint(rpm_path).is_none());
+    assert!(rpm.install_command_hint(deb_path).is_none());
+    assert!(rpm.install_command_hint(Path::new("a\nb.rpm")).is_none());
 }
 
 fn asset(platform: &str, kind: &str) -> UpdateAssetSpec {
@@ -56,26 +65,44 @@ fn missing_arm64_appimage_never_offers_an_archive_or_another_architecture() {
 }
 
 #[test]
-fn linux_archives_and_debs_only_match_the_requested_platform_and_format() {
+fn linux_packages_only_match_the_requested_platform_and_format() {
     let user = PlatformInstallMode::LinuxUserTarball {
         install_dir: "fixture".into(),
     };
-    let system = PlatformInstallMode::LinuxSystemDeb;
+    let deb = PlatformInstallMode::LinuxSystemDeb;
+    let rpm = PlatformInstallMode::LinuxSystemRpm;
     for platform in [
         "linux-amd64",
         "linux-arm64",
         "linux-loong64",
         "linux-riscv64",
     ] {
-        let packages = [asset(platform, "deb"), asset(platform, "tar.gz")];
+        let packages = [
+            asset(platform, "deb"),
+            asset(platform, "tar.gz"),
+            asset(platform, "rpm"),
+        ];
         assert_eq!(user.select_best_asset(platform, &packages[..1]), None);
         assert_eq!(
             user.select_best_asset(platform, &packages),
             Some(&packages[1])
         );
         assert_eq!(
-            system.select_best_asset(platform, &packages),
+            deb.select_best_asset(platform, &packages),
             Some(&packages[0])
         );
+        assert_eq!(rpm.select_best_asset(platform, &packages[..2]), None);
+        assert_eq!(deb.select_best_asset(platform, &packages[2..]), None);
+        assert_eq!(
+            rpm.select_best_asset(platform, &packages),
+            Some(&packages[2])
+        );
+        assert!(rpm.accepts_asset(platform, &packages[2].name));
+        assert!(!rpm.accepts_asset(platform, &packages[0].name));
+        assert!(!deb.accepts_asset(platform, &packages[2].name));
     }
+    let mut wrong = asset("linux-arm64", "rpm");
+    assert_eq!(rpm.select_best_asset("linux-amd64", &[wrong.clone()]), None);
+    wrong.platform = "linux-amd64".into();
+    assert_eq!(rpm.select_best_asset("linux-amd64", &[wrong]), None);
 }

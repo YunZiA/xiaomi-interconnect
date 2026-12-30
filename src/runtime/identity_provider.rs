@@ -27,8 +27,8 @@ impl ApplicationIdentityProvider {
             .load_bound_identity(&account.user_id, mode.certificate_type())?;
         anyhow::ensure!(profile.device_id_short_hex() == snapshot.local_device.local_ble_short_id.to_string(),
             "设备档案与当前广播身份不一致");
-        if mode == DeviceMode::MacBook {
-            anyhow::ensure!(profile.did() == snapshot.local_device.device_id, "MacBook 身份档案已变化");
+        if mode.is_independent() {
+            anyhow::ensure!(profile.did() == snapshot.local_device.device_id, "独立身份档案已变化");
         }
         Ok(identity)
     }

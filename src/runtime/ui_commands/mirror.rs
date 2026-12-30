@@ -1,8 +1,15 @@
 //! 投屏窗口生命周期、控制消息与声音路由的进程内命令。
 use super::{CommandError, CommandResult, Runtime};
+use crate::host::device_profile::Business;
+use interconnect_core::sdk::InterconnectEngine;
 use std::sync::Arc;
 
 impl Runtime {
+    fn mirror_business_engine(&self) -> CommandResult<Arc<InterconnectEngine>> {
+        self.business_engine(Business::Mirror)
+            .ok_or_else(|| CommandError::new("device_offline", "投屏身份尚未就绪"))
+    }
+
     pub(crate) fn require_mirror_relay(&self) -> CommandResult<()> {
         self.require_cross_device_flow()?;
         if self.mirror_relay_enabled() {
@@ -22,6 +29,7 @@ impl Runtime {
         peer_ip: &str,
     ) -> CommandResult<(bool, bool)> {
         self.require_mirror_relay()?;
+        let engine = self.mirror_business_engine()?;
         let check_target = if !target_device_id.trim().is_empty() {
             target_device_id
         } else {
@@ -33,7 +41,7 @@ impl Runtime {
             "该设备不支持镜像投屏",
         )?;
         let peer_ip = peer_ip.trim().to_owned();
-        if !target_device_id.is_empty() && !peer_ip.is_empty() {
+        if Arc::ptr_eq(&engine, &self.engine) && !target_device_id.is_empty() && !peer_ip.is_empty() {
             self.plugin_host
                 .mirror_cast
                 .set_peer_ip(target_device_id, peer_ip.clone());
@@ -71,6 +79,11 @@ impl Runtime {
         down: bool,
         screen_id: u32,
     ) -> usize {
+        if self.business_engine(Business::Mirror).is_none() {
+            return 0;
+        }
+        let peer = self.resolve_business_peer(Business::Mirror, target_device).map(|id| id.to_string());
+        let target_device = peer.as_deref().unwrap_or(target_device);
         let msg = crate::services::mirror::protocol::MirrorCastMessage::Command(
             crate::services::mirror::protocol::ProtoCommand {
                 screen_id,
@@ -126,6 +139,9 @@ impl Runtime {
     }
 
     pub(crate) fn request_mirror_idr(&self, target_device: &str) -> CommandResult<()> {
+        self.mirror_business_engine()?;
+        let peer = self.resolve_business_peer(Business::Mirror, target_device).map(|id| id.to_string());
+        let target_device = peer.as_deref().unwrap_or(target_device);
         if let Some(sink) = self.plugin_host.cast.miplay_sink() {
             sink.request_idr_for(target_device);
             Ok(())
@@ -145,7 +161,18 @@ impl Runtime {
         requested: Option<bool>,
         toggle: bool,
     ) -> (bool, usize) {
-        let target_device = target_device.trim();
+        let Some(engine) = self.business_engine(Business::Mirror) else {
+            return (false, 0);
+        };
+        let peer = self.resolve_business_identity(Business::Mirror, target_device.trim());
+        let alias = peer.as_ref().map(|peer| peer.short_id.to_string());
+        let target_device = alias.as_deref().unwrap_or(target_device.trim());
+        let endpoint = peer.and_then(|peer| peer.endpoint).map(|addr| addr.ip().to_string());
+        let peer_ip = if Arc::ptr_eq(&engine, &self.engine) {
+            peer_ip
+        } else {
+            endpoint.as_deref().unwrap_or_default()
+        };
         let peer_ip = peer_ip.trim();
         let current = self
             .plugin_host
@@ -201,7 +228,8 @@ impl Runtime {
             "该设备不支持应用流转与投屏",
         )?;
 
-        let snapshot = self.engine.snapshot();
+        let engine = self.mirror_business_engine()?;
+        let snapshot = engine.snapshot();
         let peer = if peer_id.trim().is_empty() {
             let wlan_peers: Vec<_> = snapshot
                 .message_center_peers
@@ -218,7 +246,7 @@ impl Runtime {
                 ));
             }
         } else {
-            self.resolve_sdk_peer(peer_id).ok_or_else(|| {
+            self.resolve_business_peer(Business::Mirror, peer_id).ok_or_else(|| {
                 CommandError::new("device_offline", "设备未建立局域网连接，无法同步最近应用")
             })?
         };
@@ -226,7 +254,7 @@ impl Runtime {
             .message_center_peers
             .iter()
             .any(|entry| entry.peer.short_id == peer && entry.medium == MediumKind::Wlan);
-        let Some(routes) = self.engine.routing_handle() else {
+        let Some(routes) = engine.routing_handle() else {
             return Err(CommandError::new(
                 "device_offline",
                 "设备未建立局域网连接，无法同步最近应用",
@@ -246,12 +274,31 @@ impl Runtime {
                 .bind_recent_apps_alias(&peer_key, peer_id);
         }
         let observed = self.plugin_host.mirror_cast.recent_apps_revision();
-        let service_name = self
-            .plugin_host
-            .mirror_cast
-            .resolve_recent_apps_service(&peer_key, peer_id);
+        let service_name = if Arc::ptr_eq(&engine, &self.engine) {
+            self.plugin_host.mirror_cast.resolve_recent_apps_service(&peer_key, peer_id)
+        } else {
+            // 主端的最近应用服务名可能来自另一份发现别名，只读本次认证线路的能力声明。
+            use crate::services::mirror::protocol::{
+                MIRROR_RECENT_APPS_FULL_SERVICE_NAME, MIRROR_RECENT_APPS_SERVICE_ID,
+            };
+            snapshot.peer_metadata.iter()
+                .find(|entry| entry.medium == MediumKind::Wlan && entry.peer.short_id == peer)
+                .into_iter()
+                .flat_map(|entry| &entry.metadata.business_services)
+                .find(|svc| svc.service_name.rsplit(':').next() == Some(MIRROR_RECENT_APPS_SERVICE_ID))
+                .and_then(|svc| {
+                    if svc.service_name.contains(':') {
+                        Some(svc.service_name.clone())
+                    } else if !svc.package_name.trim().is_empty() {
+                        Some(format!("{}:{}", svc.package_name.trim(), svc.service_name))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| MIRROR_RECENT_APPS_FULL_SERVICE_NAME.to_owned())
+        };
         let payload = MirrorCastMessage::RecentApps(ProtoRecentApps::request()).encode();
-        let stop = self.engine.stop_token();
+        let stop = engine.stop_token();
         let is_cancelled = || self.is_closed() || stop.as_ref().is_some_and(|s| s.is_stopped());
 
         let deadline = Instant::now() + Duration::from_secs(12);
@@ -354,6 +401,283 @@ impl Runtime {
         ))
     }
 
+    /// 通过投屏信令显式请求手机执行跨端解锁。普通投屏不会调用此命令，
+    /// 认证结果由 `MirrorCastChannelService` 接收 `AuthEvent` 后回传给等待方。
+    pub(crate) fn unlock_phone(self: &Arc<Self>, target_device: &str) -> CommandResult<()> {
+        use crate::host::device_profile::DeviceMode;
+        use crate::services::mirror::protocol::{
+            MirrorCastMessage, ProtoTrust, UnlockWaitOutcome, MIRROR_CAST_FULL_SERVICE_NAME,
+            MIRROR_CAST_TRUST_LEVEL, UNLOCK_CODE_NOT_READY, UNLOCK_CODE_ROUTE_FAILED,
+            UNLOCK_CODE_UNSUPPORTED,
+        };
+        use interconnect_core::sdk::{DeliveryState, MediumKind};
+        use std::time::{Duration, Instant};
+
+        self.require_mirror_relay()?;
+        if !self
+            .business_mode(Business::Mirror)
+            .is_some_and(DeviceMode::supports_phone_unlock)
+        {
+            return Err(CommandError::new(
+                "unlock_unsupported",
+                "当前身份不支持跨端解锁手机",
+            ));
+        }
+        let visible = self.current_visible_discovered_devices();
+        let target = target_device.trim();
+        let selected = if target.is_empty() || target == "default" {
+            visible
+                .iter()
+                .find(|device| device.device_kind().is_xiaomi_mobile())
+        } else {
+            match crate::runtime::sync::resolve_visible_device(&visible, target) {
+                Ok(Some(device)) => Some(device),
+                Ok(None) => None,
+                Err(error) => {
+                    return Err(CommandError::new("ambiguous_device", error.to_string()))
+                }
+            }
+        };
+        if let Some(device) = selected {
+            if !device.device_kind().is_xiaomi_mobile() {
+                return Err(CommandError::new(
+                    "device_not_supported",
+                    "只有小米手机和平板支持电脑端解锁",
+                ));
+            }
+        }
+        if (target.is_empty() || target == "default") && selected.is_none() {
+            return Err(CommandError::new(
+                "device_not_supported",
+                "没有可用于电脑端解锁的小米手机或平板",
+            ));
+        }
+        if !target.is_empty() && target != "default" && selected.is_none() {
+            return Err(CommandError::new(
+                "device_not_found",
+                "目标设备不在当前已认证设备列表中",
+            ));
+        }
+
+        let engine = self.mirror_business_engine()?;
+        let snapshot = engine.snapshot();
+        let peer = if let Some(device) = selected {
+            self.resolve_business_peer(Business::Mirror, &device.device_id)
+                .or_else(|| {
+                    // 发现快照中的设备 ID 可能来自合并后的 BLE/mDNS 记录，副身份路由只登记短 ID。
+                    // 使用同一条实时地址再次解析，避免 UI 传入型号或名称时被误判为离线。
+                    device
+                        .ip_addresses
+                        .iter()
+                        .find_map(|ip| self.resolve_business_peer(Business::Mirror, ip))
+                })
+        } else if target.is_empty() || target == "default" {
+            snapshot
+                .message_center_peers
+                .iter()
+                .find(|entry| entry.medium == MediumKind::Wlan)
+                .map(|entry| entry.peer.short_id)
+        } else {
+            self.resolve_business_peer(Business::Mirror, target)
+        }
+        .ok_or_else(|| CommandError::new("device_offline", "设备未建立局域网连接，无法解锁手机"))?;
+        let ready_entry = snapshot
+            .message_center_peers
+            .iter()
+            .find(|entry| entry.peer.short_id == peer && entry.medium == MediumKind::Wlan)
+            .cloned()
+            .ok_or_else(|| CommandError::new("device_offline", "设备未建立局域网连接，无法解锁手机"))?;
+        let Some(routes) = engine.routing_handle() else {
+            return Err(CommandError::new("device_offline", "设备未建立局域网连接，无法解锁手机"));
+        };
+        let peer_key = peer.to_string();
+        if let Some(ip) = ready_entry
+            .peer
+            .endpoint
+            .map(|endpoint| endpoint.ip().to_string())
+        {
+            self.plugin_host.mirror_cast.set_peer_ip(&peer_key, ip);
+        }
+        let unlock_status = ProtoTrust::query_phone_unlock_status();
+        let has_live_lease = self
+            .plugin_host
+            .mirror_cast
+            .has_live_signaling_lease_for(&peer_key);
+        if !self
+            .plugin_host
+            .mirror_cast
+            .begin_unlock_request_with_status_sent(
+                &peer_key,
+                unlock_status.session_id,
+                has_live_lease,
+            )
+        {
+            return Err(CommandError::new("unlock_in_progress", "该设备已有解锁请求正在处理"));
+        }
+
+        let payload = MirrorCastMessage::Trust(unlock_status).encode();
+        let stop = engine.stop_token();
+        // 首次绑定需用户在手机输入锁屏密码 + Mac Touch ID 确认，预留 90 秒交互窗口。
+        let deadline = Instant::now() + Duration::from_secs(90);
+
+        let wait_receipt = |receipt: &interconnect_core::sdk::DeliveryReceipt,
+                            deadline: Instant|
+         -> CommandResult<DeliveryState> {
+            loop {
+                if self.is_closed() || stop.as_ref().is_some_and(|token| token.is_stopped()) {
+                    receipt.cancel_queued();
+                    return Err(CommandError::new("runtime_closed", "互联服务已停止"));
+                }
+                let snapshot = receipt.wait_terminal(Duration::from_millis(50));
+                if snapshot.state.is_terminal() {
+                    return Ok(snapshot.state);
+                }
+                if Instant::now() >= deadline {
+                    receipt.cancel_queued();
+                    return Err(CommandError::new("timeout", "发送解锁请求超时"));
+                }
+            }
+        };
+
+        let mut reused_signaling_lease = false;
+        let status_receipt = match self
+            .plugin_host
+            .mirror_cast
+            .send_on_active_signaling(&peer_key, payload.clone())
+        {
+            Some(Ok(receipt)) => {
+                reused_signaling_lease = true;
+                receipt
+            }
+            active_fallback => {
+                if let Some(Err(error)) = active_fallback {
+                    tracing::debug!(%error, "活动解锁信令租约投递失败，改用冷启动新路由");
+                }
+                // 冷启动必须先发送 ProtoHandshake 登记本机名称，再在同一租约内发 StatusAction。
+                self.plugin_host
+                    .mirror_cast
+                    .reset_unlock_status_sent(&peer_key);
+                let handshake_frame = self
+                    .plugin_host
+                    .mirror_cast
+                    .build_sink_handshake_frame();
+                let (sender, hs_receipt) = match routes.send_or_open_with_receipt(
+                    peer,
+                    MIRROR_CAST_FULL_SERVICE_NAME,
+                    handshake_frame,
+                    Some(MIRROR_CAST_TRUST_LEVEL),
+                ) {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        self.plugin_host.mirror_cast.clear_unlock_request(&peer_key);
+                        tracing::warn!(%error, "电脑端解锁冷启动握手入队失败");
+                        return Err(CommandError::new(
+                            "unlock_route_failed",
+                            format!("发送解锁请求失败：{error}"),
+                        ));
+                    }
+                };
+                match wait_receipt(&hs_receipt, deadline) {
+                    Ok(DeliveryState::Submitted) => {}
+                    Ok(_) => {
+                        self.plugin_host.mirror_cast.clear_unlock_request(&peer_key);
+                        return Err(CommandError::new(
+                            "unlock_route_failed",
+                            "解锁信令通道未建立",
+                        ));
+                    }
+                    Err(err) => {
+                        self.plugin_host.mirror_cast.clear_unlock_request(&peer_key);
+                        return Err(err);
+                    }
+                }
+                // 在提交 StatusAction 之前即置位 status_sent，防止局域网毫秒级回包被丢弃。
+                self.plugin_host
+                    .mirror_cast
+                    .mark_unlock_status_sent(&peer_key);
+                match sender.send_lease_bound(payload) {
+                    Ok(receipt) => receipt,
+                    Err(error) => {
+                        self.plugin_host.mirror_cast.clear_unlock_request(&peer_key);
+                        tracing::warn!(%error, "电脑端解锁状态查询入队失败");
+                        return Err(CommandError::new(
+                            "unlock_route_failed",
+                            format!("发送解锁请求失败：{error}"),
+                        ));
+                    }
+                }
+            }
+        };
+        tracing::debug!(reused_signaling_lease, "电脑端解锁状态查询已进入投屏信令租约");
+        match wait_receipt(&status_receipt, deadline) {
+            Ok(DeliveryState::Submitted) => {}
+            Ok(_) => {
+                self.plugin_host.mirror_cast.clear_unlock_request(&peer_key);
+                return Err(CommandError::new(
+                    "unlock_route_failed",
+                    "解锁信令通道未建立",
+                ));
+            }
+            Err(err) => {
+                self.plugin_host.mirror_cast.clear_unlock_request(&peer_key);
+                return Err(err);
+            }
+        }
+
+        let code = match self.plugin_host.mirror_cast.wait_unlock_request(
+            &peer_key,
+            deadline.saturating_duration_since(Instant::now()),
+            || self.is_closed() || stop.as_ref().is_some_and(|token| token.is_stopped()),
+        ) {
+            UnlockWaitOutcome::Completed(code) => code,
+            outcome => {
+                self.plugin_host.trust_service.cancel_peer_auth(&peer_key);
+                if let Some(cancel_trust) = self
+                    .plugin_host
+                    .mirror_cast
+                    .take_pending_unlock_cancel(&peer_key)
+                {
+                    let cancel_frame = MirrorCastMessage::Trust(cancel_trust).encode();
+                    let _ = self
+                        .plugin_host
+                        .mirror_cast
+                        .send_on_active_signaling(&peer_key, cancel_frame);
+                }
+                return Err(match outcome {
+                    UnlockWaitOutcome::Stopped => {
+                        CommandError::new("runtime_closed", "互联服务已停止或身份已切换")
+                    }
+                    UnlockWaitOutcome::TimedOut => {
+                        CommandError::new("timeout", "手机解锁认证超时")
+                    }
+                    UnlockWaitOutcome::Completed(_) => unreachable!(),
+                });
+            }
+        };
+        self.plugin_host.mirror_cast.clear_unlock_request(&peer_key);
+        match code {
+            0 => {
+                self.changes.notify(super::Domain::Mirror);
+                Ok(())
+            }
+            3 => Err(CommandError::new("unlock_cancelled", "手机取消了解锁认证")),
+            20 => Err(CommandError::new("unlock_timeout", "手机解锁认证超时")),
+            UNLOCK_CODE_UNSUPPORTED => Err(CommandError::new(
+                "unlock_unsupported",
+                "当前设备或身份不支持跨端解锁",
+            )),
+            UNLOCK_CODE_NOT_READY => Err(CommandError::new(
+                "unlock_not_ready",
+                "手机当前不满足跨端解锁条件",
+            )),
+            UNLOCK_CODE_ROUTE_FAILED => Err(CommandError::new(
+                "unlock_route_failed",
+                "解锁信令通道已断开",
+            )),
+            _ => Err(CommandError::new("unlock_failed", "手机解锁认证失败")),
+        }
+    }
+
     /// 通过 `com.xiaomi.mirror:cast` 发送 `ProtoRequestAppScreen`（`msg_type = 62`）在独立窗口打开手机最近应用。
     pub(crate) fn open_recent_app(
         self: &Arc<Self>,
@@ -378,7 +702,8 @@ impl Runtime {
             return Err(CommandError::new("invalid_package", "应用包名不能为空"));
         }
 
-        let snapshot = self.engine.snapshot();
+        let engine = self.mirror_business_engine()?;
+        let snapshot = engine.snapshot();
         let peer = if target_device.trim().is_empty() {
             let wlan_peers: Vec<_> = snapshot
                 .message_center_peers
@@ -388,7 +713,7 @@ impl Runtime {
                 .collect();
             (wlan_peers.len() == 1).then(|| wlan_peers[0])
         } else {
-            self.resolve_sdk_peer(target_device)
+            self.resolve_business_peer(Business::Mirror, target_device)
         };
         let ready_entry = peer.and_then(|id| {
             snapshot
@@ -400,8 +725,8 @@ impl Runtime {
 
         if let (Some(ready), Some(routes), Some(stop)) = (
             ready_entry,
-            self.engine.routing_handle(),
-            self.engine.stop_token(),
+            engine.routing_handle(),
+            engine.stop_token(),
         ) {
             let peer_id = ready.peer.short_id;
             let peer_key = peer_id.to_string();
@@ -533,7 +858,9 @@ impl Runtime {
         }
 
         // 无实时 WLAN MessageCenter 时，仅在已存在直连/P2P 投屏会话时回退至定向队列。
-        if self.plugin_host.mirror_cast.has_session_for(target_device) {
+        if Arc::ptr_eq(&engine, &self.engine)
+            && self.plugin_host.mirror_cast.has_session_for(target_device)
+        {
             self.plugin_host
                 .mirror_cast
                 .queue_open_recent_app_for(target_device, pkg, false);

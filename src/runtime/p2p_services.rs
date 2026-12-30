@@ -146,11 +146,19 @@ struct P2pAdapter {
     dispatch: Arc<GenerationDispatch>,
     worker: ChannelSocketWorker,
     p2p_policy: Arc<interconnect_core::sdk::P2pPolicy>,
+    /// 发送和接收复用同一注册项，在蓝牙交接阶段先按本代次的收件归属拦截入站建组。
+    receive_files: bool,
 }
 
 impl P2pServices for P2pAdapter {
     fn accepts(&self, service: &str) -> bool {
-        supported_logical_service(service).is_some() && self.dispatch.service_enabled(service)
+        match supported_logical_service(service) {
+            None => false,
+            Some(SupportedLogicalService::MiShare | SupportedLogicalService::CrossFileShare) => {
+                self.receive_files && self.dispatch.service_enabled(service)
+            }
+            Some(_) => self.dispatch.service_enabled(service),
+        }
     }
 
     fn serve_socket(&self, socket: P2pSocket) -> anyhow::Result<()> {
@@ -232,6 +240,8 @@ impl Runtime {
                 dispatch,
                 worker: socket_worker,
                 p2p_policy: self.p2p_policy.clone(),
+                receive_files: self.owns_business(crate::host::device_profile::Business::Receive)
+                    && self.device_mode() != crate::host::device_profile::DeviceMode::OtherPc,
             }),
             inline_business,
         )
@@ -262,14 +272,19 @@ mod clipboard_stream_tests {
         let host = PluginHost::new("fixture-host");
         let sessions = host.begin_session_generation();
         let p2p_policy = Arc::new(interconnect_core::sdk::P2pPolicy::default());
-        let adapter = P2pAdapter {
+        let mut adapter = P2pAdapter {
             dispatch: Arc::new(GenerationDispatch {
                 host: host.clone(),
                 sessions: sessions.clone(),
             }),
             worker: Arc::new(|_| panic!("不应打开数据通道")),
             p2p_policy: p2p_policy.clone(),
+            receive_files: true,
         };
+        assert!(adapter.accepts("pcmanager:miLyraShareTransfer"));
+        adapter.receive_files = false;
+        assert!(!adapter.accepts("pcmanager:miLyraShareTransfer"));
+        assert!(!adapter.accepts("fixture:CrossFileShare"));
         let endpoint = "192.0.2.1:12345".parse().unwrap();
         let peer =
             PeerIdentity::from_authenticated(Some("AABBCCDD"), "fixture-peer", None).unwrap();

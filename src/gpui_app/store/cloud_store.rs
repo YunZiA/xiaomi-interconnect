@@ -482,6 +482,13 @@ mod tests {
         assert!(notice.message.contains("手机"));
         assert!(!notice.message.contains("缓存"));
         assert!(!notice.toast.contains("缓存"));
+
+        crate::i18n::with_test_locale(Locale::EnUs, || {
+            let en = CloudSyncNotice::from_snapshot(&encrypted_snapshot()).unwrap();
+            assert!(en.message.contains("trusted phone"));
+            assert!(en.message.contains("Tasks, Notes, Deleted notes, Gallery"));
+            assert!(!en.can_retry && en.needs_authorization);
+        });
     }
 
     #[cfg(debug_assertions)]
@@ -489,17 +496,7 @@ mod tests {
     fn encryption_notice_wraps_and_can_be_dismissed_in_the_narrow_notes_list(
         cx: &mut TestAppContext,
     ) {
-        check_encryption_notice_layout(cx);
-    }
-
-    #[cfg(debug_assertions)]
-    #[gpui::test]
-    fn english_verification_fits_the_narrow_notes_list(cx: &mut TestAppContext) {
         crate::i18n::with_test_locale(Locale::EnUs, || {
-            let notice = CloudSyncNotice::from_snapshot(&encrypted_snapshot()).unwrap();
-            assert!(notice.message.contains("trusted phone"));
-            assert!(notice.message.contains("Tasks, Notes, Deleted notes, Gallery"));
-            assert!(!notice.can_retry && notice.needs_authorization);
             check_encryption_notice_layout(cx);
         });
     }

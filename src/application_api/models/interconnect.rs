@@ -66,77 +66,6 @@ impl HotspotDeviceView {
         }
     }
 
-    #[cfg(test)]
-    pub fn from_json(val: &Value) -> Self {
-        Self {
-            device_id: val
-                .get("device_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            phase: val
-                .get("phase")
-                .and_then(Value::as_str)
-                .unwrap_or("Idle")
-                .to_owned(),
-            ssid: val
-                .get("ssid")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            password: val
-                .get("password")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            battery: val
-                .get("battery")
-                .and_then(Value::as_u64)
-                .and_then(|v| u8::try_from(v).ok()),
-            frequency_band: val
-                .get("frequency_band")
-                .and_then(Value::as_u64)
-                .and_then(|v| u8::try_from(v).ok()),
-            error_status: val
-                .get("error_status")
-                .and_then(Value::as_u64)
-                .and_then(|v| u8::try_from(v).ok()),
-            linked_device_numbers: val
-                .get("linked_device_numbers")
-                .and_then(Value::as_u64)
-                .and_then(|v| u8::try_from(v).ok()),
-            error_message: val
-                .get("error_message")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            route_status: val
-                .get("route_status")
-                .and_then(Value::as_u64)
-                .and_then(|v| u32::try_from(v).ok()),
-            transport: val
-                .get("transport")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            wifi_state: val
-                .get("wifi_state")
-                .and_then(Value::as_str)
-                .unwrap_or("Idle")
-                .to_owned(),
-            wifi_error: val
-                .get("wifi_error")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-            status_event_id: val
-                .get("status_event_id")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            status_message: val
-                .get("status_message")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned),
-        }
-    }
-
     pub fn is_active(&self) -> bool {
         self.phase.eq_ignore_ascii_case("Active")
     }
@@ -223,42 +152,6 @@ impl RecentAppView {
             app_name: app.app_name.clone(),
             sub_screen_enabled: app.sub_screen_enabled,
             support_out_screen: app.support_out_screen,
-            app_icon_path,
-        }
-    }
-
-    #[cfg(test)]
-    pub fn from_json(val: &Value) -> Self {
-        let app_icon_path = val
-            .get("app_icon_path")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        Self {
-            device_id: val
-                .get("device_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            package_name: val
-                .get("package_name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            app_name: val
-                .get("app_name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned(),
-            sub_screen_enabled: val
-                .get("sub_screen_enabled")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            support_out_screen: val
-                .get("support_out_screen")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
             app_icon_path,
         }
     }

@@ -1,5 +1,7 @@
 //! 远端更新清单拉取（静态清单优先 + 404 回退 GitHub Releases API）与流式下载 `SHA-256` 校验。
 
+mod checksums;
+
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -156,18 +158,9 @@ async fn fetch_fallback_from_github_api(
 
     let gh: GhRelease = resp.json().await.context("解析 GitHub Release JSON 失败")?;
 
-    // 尽量拉取 SHA256SUMS.txt 或各包同名 .sha256 文件，补齐强制校验哈希。
-    let mut checksums: HashMap<String, String> = HashMap::new();
+    let mut checksums = HashMap::new();
     if let Some(sums) = gh.assets.iter().find(|a| a.name == "SHA256SUMS.txt") {
-        if let Ok(url) = validate_trusted_url(&sums.browser_download_url) {
-            if let Ok(r) = client.get(url).send().await {
-                if r.status().is_success() {
-                    if let Ok(text) = r.text().await {
-                        parse_sha256_lines(&text, &mut checksums);
-                    }
-                }
-            }
-        }
+        checksums::load(client, sums, &mut checksums).await;
     }
 
     let mut assets = Vec::new();
@@ -175,33 +168,9 @@ async fn fetch_fallback_from_github_api(
         let Some((platform, kind)) = classify_asset_name(&asset.name) else {
             continue;
         };
-        let mut sha256 = checksums.get(&asset.name).cloned().unwrap_or_default();
-        if sha256.is_empty() {
-            let sidecar_name = format!("{}.sha256", asset.name);
-            let linux_sidecar = asset
-                .name
-                .strip_suffix(".tar.gz")
-                .or_else(|| asset.name.strip_suffix(".deb"))
-                .or_else(|| asset.name.strip_suffix(".AppImage"))
-                .map(|stem| format!("{stem}.sha256"));
-            if let Some(sidecar) = gh.assets.iter().find(|a| {
-                a.name == sidecar_name
-                    || linux_sidecar.as_deref() == Some(a.name.as_str())
-            }) {
-                if let Ok(url) = validate_trusted_url(&sidecar.browser_download_url) {
-                    if let Ok(r) = client.get(url).send().await {
-                        if r.status().is_success() {
-                            if let Ok(text) = r.text().await {
-                                parse_sha256_lines(&text, &mut checksums);
-                                if let Some(found) = checksums.get(&asset.name) {
-                                    sha256 = found.clone();
-                                } else if let Some(first_hex) = extract_first_sha256(&text) {
-                                    sha256 = first_hex;
-                                }
-                            }
-                        }
-                    }
-                }
+        if !checksums.contains_key(&asset.name) {
+            if let Some(sidecar) = checksums::sidecar(&gh.assets, &asset.name) {
+                checksums::load(client, sidecar, &mut checksums).await;
             }
         }
         assets.push(UpdateAssetSpec {
@@ -209,7 +178,7 @@ async fn fetch_fallback_from_github_api(
             platform: platform.to_owned(),
             kind: kind.to_owned(),
             url: asset.browser_download_url.clone(),
-            sha256,
+            sha256: checksums.get(&asset.name).cloned().unwrap_or_default(),
             size: asset.size,
         });
     }
@@ -271,13 +240,17 @@ pub fn classify_asset_name(name: &str) -> Option<(&'static str, &'static str)> {
         ("-linux-amd64.AppImage", "linux-amd64", "appimage"),
         ("-linux-amd64.tar.gz", "linux-amd64", "tar.gz"),
         ("-linux-amd64.deb", "linux-amd64", "deb"),
+        ("-linux-amd64.rpm", "linux-amd64", "rpm"),
         ("-linux-arm64.AppImage", "linux-arm64", "appimage"),
         ("-linux-arm64.tar.gz", "linux-arm64", "tar.gz"),
         ("-linux-arm64.deb", "linux-arm64", "deb"),
+        ("-linux-arm64.rpm", "linux-arm64", "rpm"),
         ("-linux-loong64.tar.gz", "linux-loong64", "tar.gz"),
         ("-linux-loong64.deb", "linux-loong64", "deb"),
+        ("-linux-loong64.rpm", "linux-loong64", "rpm"),
         ("-linux-riscv64.tar.gz", "linux-riscv64", "tar.gz"),
         ("-linux-riscv64.deb", "linux-riscv64", "deb"),
+        ("-linux-riscv64.rpm", "linux-riscv64", "rpm"),
     ];
     MAP.iter()
         .find(|(suffix, _, _)| name.ends_with(suffix))
@@ -313,24 +286,6 @@ fn extract_commit_from_body(body: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn parse_sha256_lines(text: &str, out: &mut HashMap<String, String>) {
-    for line in text.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(hash) = parts.next() else { continue };
-        let Some(file) = parts.next() else { continue };
-        if hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
-            let name = file.trim_start_matches('*');
-            out.insert(name.to_owned(), hash.to_ascii_lowercase());
-        }
-    }
-}
-
-fn extract_first_sha256(text: &str) -> Option<String> {
-    text.split_whitespace()
-        .find(|tok| tok.len() == 64 && tok.chars().all(|c| c.is_ascii_hexdigit()))
-        .map(str::to_ascii_lowercase)
 }
 
 /// 流式下载安装包并强制执行 `SHA-256` 完整性校验。

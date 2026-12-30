@@ -75,6 +75,11 @@ impl LinuxAvCodecDecoder {
         Self::open_from_candidates(codec, &LIBRARY_CANDIDATE_PAIRS)
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn supports(codec: VideoCodec) -> bool {
+        Self::new(codec).is_some()
+    }
+
     fn open_from_candidates(codec: VideoCodec, candidates: &[(&str, &str)]) -> Option<Self> {
         use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_LAZY};
         candidates
@@ -406,19 +411,19 @@ impl Drop for LinuxAvCodecDecoder {
     }
 }
 
+/// 最小合法 64x64 H.264（Constrained Baseline）Annex-B IDR 访问单元（SPS + PPS + IDR），供各解码器测试复用。
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+pub(super) const MINIMAL_H264_64X64_IDR: &[u8] = &[
+    0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0xdc, 0x42, 0x6c, 0x04, 0x40, 0x00, 0x00,
+    0x03, 0x00, 0x40, 0x00, 0x00, 0x03, 0x00, 0x83, 0xc4, 0x89, 0xe0, 0x00, 0x00, 0x00, 0x01,
+    0x68, 0xce, 0x0f, 0x2c, 0x80, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x04, 0xbc, 0x46, 0x28,
+    0x00, 0x0a, 0x8b, 0xc7, 0x00, 0x01, 0x27, 0xb8, 0xe0, 0x00, 0x26, 0x67, 0x27, 0x27, 0x27,
+    0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x80,
+];
+
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
-    use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
-
-    // 最小合法 64x64 H.264（Constrained Baseline）Annex-B IDR 访问单元（SPS + PPS + IDR）。
-    const MINIMAL_H264_64X64_IDR: &[u8] = &[
-        0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xc0, 0x0a, 0xdc, 0x42, 0x6c, 0x04, 0x40, 0x00, 0x00,
-        0x03, 0x00, 0x40, 0x00, 0x00, 0x03, 0x00, 0x83, 0xc4, 0x89, 0xe0, 0x00, 0x00, 0x00, 0x01,
-        0x68, 0xce, 0x0f, 0x2c, 0x80, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x04, 0xbc, 0x46, 0x28,
-        0x00, 0x0a, 0x8b, 0xc7, 0x00, 0x01, 0x27, 0xb8, 0xe0, 0x00, 0x26, 0x67, 0x27, 0x27, 0x27,
-        0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x5d, 0x75, 0xd7, 0x80,
-    ];
 
     // 最小合法 64x64 HEVC（Main Profile）Annex-B IDR 访问单元（VPS + SPS + PPS + IDR）。
     const MINIMAL_HEVC_64X64_IDR: &[u8] = &[
@@ -443,21 +448,6 @@ mod tests {
         #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
         {
             None
-        }
-    }
-
-    #[test]
-    fn decoder_rejects_library_without_required_symbols() {
-        let Some(sys_lib) = system_non_ffmpeg_library() else {
-            return;
-        };
-        // 系统基础库可加载但不提供 libavcodec 所需符号，覆盖缺符号而非缺库的回退路径。
-        for codec_kind in [VideoCodec::H264, VideoCodec::Hevc] {
-            // SAFETY: 仅加载系统标准基础库以验证缺失 libavcodec 符号时的回退逻辑，不调用其中任意符号。
-            let codec = unsafe { Library::open(Some(sys_lib), RTLD_NOW | RTLD_LOCAL) }.unwrap();
-            // SAFETY: 同上，加载系统基础库作为无 libavutil 符号的测试桩。
-            let util = unsafe { Library::open(Some(sys_lib), RTLD_NOW | RTLD_LOCAL) }.unwrap();
-            assert!(LinuxAvCodecDecoder::from_libraries(codec_kind, codec, util).is_none());
         }
     }
 

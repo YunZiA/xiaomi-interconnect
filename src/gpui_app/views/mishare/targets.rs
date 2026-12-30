@@ -4,12 +4,12 @@ use super::device_card::{
     ui_device_card, ui_device_drop_card, ui_empty_device_card, CARD_HEIGHT_PX,
 };
 use super::{reveal::TargetGrid, MiShareView};
-use crate::application_api::{AppSnapshot, MiShareSendMode};
+use crate::application_api::{AppSnapshot, Business, DeviceMode, MiShareSendMode};
 use crate::gpui_app::components::{
     ui_button, ButtonSize, ButtonVariant, FONT_BODY_COMPACT, FONT_CAPTION,
 };
 use crate::gpui_app::theme::ThemePalette;
-use crate::gpui_app::views::page::PageEvent;
+use crate::gpui_app::views::page::{available_owner, PageEvent};
 use crate::gpui_app::workspace::ControlTab;
 use crate::i18n::{current_locale, tr, Locale};
 use gpui::{
@@ -25,6 +25,18 @@ impl MiShareView {
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> Div {
+        let profile = snapshot.device_profile;
+        let sender = available_owner(profile, Business::Send);
+        if snapshot.cross_device_flow_enabled && sender.is_none() {
+            return ui_empty_device_card(
+                tr("发送身份未就绪", "Sender Not Ready"),
+                tr(
+                    "请在设备互联设置中检查发送文件的身份和证书",
+                    "Check the sending identity and certificate in Interconnect settings.",
+                ),
+                palette,
+            ).debug_selector(|| "mishare-sender-unavailable".into());
+        }
         let visible = targets.visible();
         if visible.is_empty() {
             if !snapshot.cross_device_flow_enabled {
@@ -50,7 +62,12 @@ impl MiShareView {
                     })),
                 );
             }
-            let hint = if snapshot.devices.is_empty() {
+            let hint = if sender != Some(profile.mode) || profile.mode == DeviceMode::OtherPc {
+                tr(
+                    "请确认两台设备登录同一小米账号并连接同一局域网",
+                    "Use the same Xiaomi Account and local network on both devices.",
+                )
+            } else if snapshot.devices.is_empty() {
                 tr(
                     "请确认设备已开启 Wi-Fi 和蓝牙",
                     "Make sure Wi-Fi and Bluetooth are enabled on your devices",

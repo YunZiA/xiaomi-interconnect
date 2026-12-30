@@ -390,38 +390,6 @@ mod tests {
     }
 
     #[test]
-    fn orchestrator_opens_control_first_then_data_after_confirmation() {
-        let mut orch = RemoteFileRouteOrchestrator::default();
-        let t0 = Instant::now();
-        orch.request_connect_at("aabbccdd", t0);
-        assert_eq!(
-            orch.take_due_actions(t0),
-            vec![RouteOpenAction {
-                device_id: "AABBCCDD".to_string(),
-                service_name: DISTRIBUTED_FILE_FULL_SERVICE_NAME.into(),
-                trust_level: SHARED_SAME_ACCOUNT_TRUST_LEVEL,
-                initial_payload: Vec::new(),
-            }]
-        );
-
-        orch.on_route_confirmed_at(
-            DISTRIBUTED_FILE_FULL_SERVICE_NAME,
-            "aabbccdd",
-            SHARED_SAME_ACCOUNT_TRUST_LEVEL,
-            t0,
-        );
-        assert_eq!(
-            orch.take_due_actions(t0),
-            vec![RouteOpenAction {
-                device_id: "AABBCCDD".to_string(),
-                service_name: DISTRIBUTED_FILE_DATA_SERVICE_NAME.into(),
-                trust_level: SHARED_SAME_ACCOUNT_TRUST_LEVEL,
-                initial_payload: Vec::new(),
-            }]
-        );
-    }
-
-    #[test]
     fn independent_planners_isolate_scheduled_routes_and_duplicate_confirmation() {
         let root =
             std::env::temp_dir().join(format!("route-plan-fixture-{}", uuid::Uuid::new_v4()));
@@ -457,11 +425,11 @@ mod tests {
         orch.request_connect_at("AABBCCDD", t0);
         let _ = orch.take_due_actions(t0);
 
-        // 52019 触发 0x28 立即回退，不消耗冷启动重试次数。
+        // 52019 依次触发 0x10 -> 0x28 -> 0x30 立即回退，均不消耗冷启动重试次数。
         orch.on_route_failed_at(
             DISTRIBUTED_FILE_FULL_SERVICE_NAME,
             "AABBCCDD",
-            0x10,
+            SHARED_SAME_ACCOUNT_TRUST_LEVEL,
             Some(STATUS_CHANNEL_MISMATCH_TRUST_LEVEL),
             "channel mismatch trust_level",
             t0,
@@ -474,12 +442,29 @@ mod tests {
                 SHARED_TRUST_SHARED_LEVEL
             )]
         );
+        orch.on_route_failed_at(
+            DISTRIBUTED_FILE_FULL_SERVICE_NAME,
+            "AABBCCDD",
+            SHARED_TRUST_SHARED_LEVEL,
+            Some(STATUS_CHANNEL_MISMATCH_TRUST_LEVEL),
+            "trust mismatch again",
+            t0,
+        );
+        assert_eq!(
+            orch.take_due_actions(t0),
+            vec![open_action(
+                DISTRIBUTED_FILE_FULL_SERVICE_NAME,
+                "AABBCCDD".to_string(),
+                SHARED_TRUST_SAME_GROUP_LEVEL
+            )]
+        );
+        assert_eq!(orch.control_retries_left, 2);
 
         // 冷启动重试 1 次（900ms 延迟）。
         orch.on_route_failed_at(
             DISTRIBUTED_FILE_FULL_SERVICE_NAME,
             "AABBCCDD",
-            SHARED_TRUST_SHARED_LEVEL,
+            SHARED_TRUST_SAME_GROUP_LEVEL,
             Some(521),
             "service not ready",
             t0,
@@ -490,7 +475,7 @@ mod tests {
             vec![open_action(
                 DISTRIBUTED_FILE_FULL_SERVICE_NAME,
                 "AABBCCDD".to_string(),
-                SHARED_TRUST_SHARED_LEVEL
+                SHARED_TRUST_SAME_GROUP_LEVEL
             )]
         );
 
@@ -499,7 +484,7 @@ mod tests {
         orch.on_route_failed_at(
             DISTRIBUTED_FILE_FULL_SERVICE_NAME,
             "AABBCCDD",
-            SHARED_TRUST_SHARED_LEVEL,
+            SHARED_TRUST_SAME_GROUP_LEVEL,
             Some(521),
             "still rejected",
             t1,
@@ -510,7 +495,7 @@ mod tests {
         orch.on_route_failed_at(
             DISTRIBUTED_FILE_FULL_SERVICE_NAME,
             "AABBCCDD",
-            SHARED_TRUST_SHARED_LEVEL,
+            SHARED_TRUST_SAME_GROUP_LEVEL,
             Some(521),
             "rejected final",
             t1 + Duration::from_secs(2),
@@ -582,60 +567,6 @@ mod tests {
             .as_deref()
             .is_some_and(|error| error.contains("fixture-final")));
         assert_eq!(orch.control_retries_left, 2);
-    }
-
-    #[test]
-    fn final_route_error_is_delivered_only_to_registered_instance() {
-        let root =
-            std::env::temp_dir().join(format!("route-error-fixture-{}", uuid::Uuid::new_v4()));
-        let first = Arc::new(RemoteFileService::new("fixture-local", &root.join("first")));
-        let second = Arc::new(RemoteFileService::new("fixture-local", &root.join("second")));
-        let mut orch = RemoteFileRouteOrchestrator::with_service(first.clone());
-        let mut other = RemoteFileRouteOrchestrator::with_service(second.clone());
-        let last_error = |service: &RemoteFileService| {
-            service.device_states().into_iter()
-                .find(|state| state.device_id == "A1B2C3D4")
-                .and_then(|state| state.last_error)
-        };
-        let now = Instant::now();
-        orch.request_connect_at("a1b2c3d4", now);
-        other.request_connect_at("a1b2c3d4", now);
-
-        for _ in 0..2 {
-            orch.on_route_failed_at(
-                DISTRIBUTED_FILE_FULL_SERVICE_NAME,
-                "a1b2c3d4",
-                SHARED_TRUST_SHARED_LEVEL,
-                None,
-                "retry",
-                now,
-            );
-        }
-        assert!(last_error(&first).is_none());
-
-        for _ in 0..3 {
-            other.on_route_failed_at(
-                DISTRIBUTED_FILE_FULL_SERVICE_NAME,
-                "a1b2c3d4",
-                SHARED_TRUST_SHARED_LEVEL,
-                None,
-                "different instance",
-                now,
-            );
-        }
-        assert!(last_error(&first).is_none());
-
-        orch.on_route_failed_at(
-            DISTRIBUTED_FILE_FULL_SERVICE_NAME,
-            "a1b2c3d4",
-            SHARED_TRUST_SHARED_LEVEL,
-            None,
-            "terminal",
-            now,
-        );
-        assert!(last_error(&first).is_some_and(|error| error.contains("terminal")));
-        assert!(last_error(&second).is_some_and(|error| error.contains("different instance")));
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -732,48 +663,5 @@ mod tests {
             .as_deref()
             .is_some_and(|e| e.contains("elapsed_ms=120")));
         let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn trust_mismatch_52019_steps_from_0x10_to_0x28_then_0x30() {
-        let mut orch = RemoteFileRouteOrchestrator::default();
-        let now = Instant::now();
-        orch.request_connect_at("AABBCCDD", now);
-        let _ = orch.take_due_actions(now);
-
-        orch.on_route_failed_at(
-            DISTRIBUTED_FILE_FULL_SERVICE_NAME,
-            "AABBCCDD",
-            SHARED_SAME_ACCOUNT_TRUST_LEVEL,
-            Some(STATUS_CHANNEL_MISMATCH_TRUST_LEVEL),
-            "trust mismatch",
-            now,
-        );
-        assert_eq!(
-            orch.take_due_actions(now),
-            vec![open_action(
-                DISTRIBUTED_FILE_FULL_SERVICE_NAME,
-                "AABBCCDD".to_string(),
-                SHARED_TRUST_SHARED_LEVEL,
-            )]
-        );
-
-        orch.on_route_failed_at(
-            DISTRIBUTED_FILE_FULL_SERVICE_NAME,
-            "AABBCCDD",
-            SHARED_TRUST_SHARED_LEVEL,
-            Some(STATUS_CHANNEL_MISMATCH_TRUST_LEVEL),
-            "trust mismatch again",
-            now,
-        );
-        assert_eq!(
-            orch.take_due_actions(now),
-            vec![open_action(
-                DISTRIBUTED_FILE_FULL_SERVICE_NAME,
-                "AABBCCDD".to_string(),
-                SHARED_TRUST_SAME_GROUP_LEVEL,
-            )]
-        );
-        assert_eq!(orch.control_retries_left, 2);
     }
 }

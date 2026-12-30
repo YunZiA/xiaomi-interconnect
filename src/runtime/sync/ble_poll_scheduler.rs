@@ -15,21 +15,6 @@ pub(super) const PERIODIC_PULL_INTERVAL_DEGRADED: Duration = Duration::from_secs
 /// 6 s 间隔兼顾约 3–4 s 的同步延迟与约 25% 的连接占空比，并在连续失败时自动退避。
 pub(super) const PERIODIC_PULL_INTERVAL_BLE_ONLY: Duration = Duration::from_secs(6);
 
-/// 按链路状态、本机 BLE 扩展广播能力及连续失败次数计算周期拉取间隔。
-#[cfg(test)]
-pub(super) fn resolve_periodic_pull_interval(
-    has_wlan_session: bool,
-    extended_advertising: bool,
-    consecutive_failures: u8,
-) -> Duration {
-    resolve_periodic_pull_interval_with_idle(
-        has_wlan_session,
-        extended_advertising,
-        consecutive_failures,
-        0,
-    )
-}
-
 /// 按链路状态、扩展广播能力、连续失败次数与连续空轮询次数计算周期拉取间隔。
 ///
 /// 已有 WLAN 会话或本机支持 BLE 5.0 扩展广播时，剪贴板变更可由 WLAN/广播实时推送，
@@ -384,30 +369,6 @@ mod tests {
     }
 
     #[test]
-    fn periodic_pull_interval_adapts_to_extended_advertising_and_failure_backoff() {
-        assert_eq!(
-            resolve_periodic_pull_interval(true, false, 0),
-            PERIODIC_PULL_INTERVAL_HEALTHY
-        );
-        assert_eq!(
-            resolve_periodic_pull_interval(false, true, 0),
-            PERIODIC_PULL_INTERVAL_DEGRADED
-        );
-        assert_eq!(
-            resolve_periodic_pull_interval(false, false, 0),
-            PERIODIC_PULL_INTERVAL_BLE_ONLY
-        );
-        assert_eq!(
-            resolve_periodic_pull_interval(false, false, 1),
-            Duration::from_secs(15)
-        );
-        assert_eq!(
-            resolve_periodic_pull_interval(false, false, 2),
-            PERIODIC_PULL_INTERVAL_DEGRADED
-        );
-    }
-
-    #[test]
     fn forget_started_makes_forced_pull_immediately_due() {
         let start = Instant::now();
         let mut scheduler = LatestPullScheduler::default();
@@ -512,13 +473,21 @@ mod tests {
             Duration::from_secs(120)
         );
 
-        // 纯蓝牙且不支持扩展广播：空轮询不退避，始终保持 6s。
+        // 纯蓝牙且不支持扩展广播：空轮询不退避，始终保持 6s；连续失败时阶梯退避。
         for empty in [0, 1, 2, 10] {
             assert_eq!(
                 resolve_periodic_pull_interval_with_idle(false, false, 0, empty),
                 PERIODIC_PULL_INTERVAL_BLE_ONLY
             );
         }
+        assert_eq!(
+            resolve_periodic_pull_interval_with_idle(false, false, 1, 0),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            resolve_periodic_pull_interval_with_idle(false, false, 2, 0),
+            PERIODIC_PULL_INTERVAL_DEGRADED
+        );
 
         // IdlePollTracker 大小写不敏感且支持复位。
         let tracker = IdlePollTracker::default();

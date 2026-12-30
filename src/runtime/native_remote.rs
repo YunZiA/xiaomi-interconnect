@@ -1,12 +1,17 @@
 //! 将远程文件服务的顺序开通计划绑定到当前 SDK 运行代次。
 //! 不持有物理会话或直接读取线路帧；以实际租约状态推进双通道编排。
 
+use super::Runtime;
+use crate::host::device_profile::Business;
 use crate::services::remote_file::{
     orchestrator::{is_distributed_file_control_service, is_distributed_file_data_service, RemoteFileRouteOrchestrator},
     RemoteFileService,
 };
-use interconnect_core::sdk::{ChannelSender, ChannelSnapshot, ChannelState, EngineRoutes, StreamOpenHandle, protocol::peer::ShortDeviceId};
-use std::{collections::HashMap, sync::Arc, time::{Duration, Instant}};
+use interconnect_core::sdk::{
+    ChannelSender, ChannelSnapshot, ChannelState, EngineRoutes, EngineSnapshot, InterconnectEngine,
+    MediumKind, StreamOpenHandle, protocol::peer::ShortDeviceId,
+};
+use std::{collections::HashMap, sync::{Arc, Weak}, time::{Duration, Instant}};
 
 // 逻辑协商和数据 Socket 的总期限；它只用于取消，不作为就绪依据。
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(55);
@@ -43,18 +48,81 @@ struct PeerPlan {
     attempts: HashMap<String, Attempt>,
 }
 
+/// 业务线程早于副身份启动。待办可等待认证，已开通的租约只能属于原 SDK。
+#[derive(Default)]
 pub(super) struct NativeRemotePlans {
+    pending: HashMap<String, Instant>,
+    bound: Option<(Weak<InterconnectEngine>, BoundPlans)>,
+}
+
+impl NativeRemotePlans {
+    pub(super) fn enqueue(&mut self, runtime: &Runtime, target: String) {
+        if self.pending.len() >= 128 && !self.pending.contains_key(&target) {
+            runtime.plugin_host.remote_file.record_channel_error(&target, "远程文件连接计划已满");
+            return;
+        }
+        self.pending.entry(target).or_insert_with(|| Instant::now() + Duration::from_secs(45));
+    }
+
+    pub(super) fn tick(&mut self, runtime: &Runtime, primary: &EngineSnapshot) {
+        if self.pending.is_empty() && self.bound.is_none() {
+            return;
+        }
+        let engine = runtime.business_engine(Business::RemoteFile);
+        if let Some((previous, plans)) = &self.bound {
+            if !plans.routes.is_active()
+                || !engine.as_ref().is_some_and(|e| previous.ptr_eq(&Arc::downgrade(e)))
+            {
+                self.bound = None;
+            }
+        }
+        let service = &runtime.plugin_host.remote_file;
+        if !self.pending.is_empty() {
+            let secondary = engine.as_ref()
+                .filter(|engine| !Arc::ptr_eq(engine, &runtime.engine))
+                .map(|engine| engine.snapshot());
+            let snapshot = engine.as_ref().map(|_| secondary.as_ref().unwrap_or(primary));
+            self.pending.retain(|target, deadline| {
+                let ready = snapshot.and_then(|snapshot| {
+                    let peer = runtime.resolve_business_peer(Business::RemoteFile, target)?;
+                    snapshot.message_center_peers.iter().any(|entry| {
+                        entry.medium == MediumKind::Wlan && entry.peer.short_id == peer
+                    }).then_some(peer)
+                });
+                if let (Some(engine), Some(peer)) = (&engine, ready) {
+                    if let Some(routes) = engine.routing_handle() {
+                        let (_, plans) = self.bound.get_or_insert_with(|| {
+                            (Arc::downgrade(engine), BoundPlans::new(routes, service.clone()))
+                        });
+                        plans.start(&peer.to_string());
+                        return false;
+                    }
+                }
+                if Instant::now() >= *deadline {
+                    service.record_channel_error(target, "设备未在期限内完成 WLAN 认证");
+                    return false;
+                }
+                true
+            });
+        }
+        if let Some((_, plans)) = &mut self.bound {
+            plans.tick();
+        }
+    }
+}
+
+struct BoundPlans {
     routes: EngineRoutes,
     service: Arc<RemoteFileService>,
     peers: HashMap<ShortDeviceId, PeerPlan>,
 }
 
-impl NativeRemotePlans {
-    pub(super) fn new(routes: EngineRoutes, service: Arc<RemoteFileService>) -> Self {
+impl BoundPlans {
+    fn new(routes: EngineRoutes, service: Arc<RemoteFileService>) -> Self {
         Self { routes, service, peers: HashMap::new() }
     }
 
-    pub(super) fn start(&mut self, peer: &str) {
+    fn start(&mut self, peer: &str) {
         self.tick();
         let Some(identity) = self.routes.resolve_peer(peer) else {
             self.service.record_channel_error(peer, "远程文件对端尚未完成 WLAN 认证");
@@ -97,7 +165,7 @@ impl NativeRemotePlans {
         self.tick();
     }
 
-    pub(super) fn tick(&mut self) {
+    fn tick(&mut self) {
         let now = Instant::now();
         if !self.routes.is_active() {
             self.peers.clear();
@@ -174,7 +242,7 @@ impl NativeRemotePlans {
     }
 }
 
-impl Drop for NativeRemotePlans {
+impl Drop for BoundPlans {
     fn drop(&mut self) {
         for plan in self.peers.values() {
             for attempt in plan.attempts.values() { attempt.lease.close(); }

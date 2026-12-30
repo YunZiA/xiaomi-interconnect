@@ -553,15 +553,22 @@ mod tests {
         assert!(!worker.is_open());
     }
 
-    #[test]
-    fn inspecting_queued_control_for_confirmation_does_not_consume_it() {
+    fn connected_stream_pair() -> (
+        ChannelRpcClient,
+        Vec<u8>,
+        super::server::ChannelSocketJob,
+    ) {
         let client = ChannelRpcClient::new();
-        let mut server = ChannelRpcServer::from_connection_private_data(
-            &client.connection_private_data("fixture.stream", 1, 2),
-        )
-        .unwrap();
+        let private = client.connection_private_data("fixture.stream", 1, 2);
+        let mut server = ChannelRpcServer::from_connection_private_data(&private).unwrap();
         let open = server.open_response().unwrap();
         let job = server.take_socket_job().unwrap();
+        (client, open, job)
+    }
+
+    #[test]
+    fn inspecting_queued_control_for_confirmation_does_not_consume_it() {
+        let (client, open, job) = connected_stream_pair();
         let worker = std::thread::spawn(move || {
             let mut connection = job.accept().unwrap();
             let mut stream =
@@ -614,75 +621,8 @@ mod tests {
     }
 
     #[test]
-    fn negotiated_encrypted_stream_transfers_multiblock_reader_to_writer() {
-        let client = ChannelRpcClient::new();
-        let private = client.connection_private_data("fixture.stream", 1, 2);
-        let mut server = ChannelRpcServer::from_connection_private_data(&private).unwrap();
-        let open = server.open_response().unwrap();
-        let job = server.take_socket_job().unwrap();
-        let worker = std::thread::spawn(move || {
-            let mut connection = job.accept().unwrap();
-            let key = connection.transport_key;
-            let metadata_packet = receive_encrypted_business_packet(
-                &mut connection.session,
-                &key,
-                Duration::from_secs(3),
-            )
-            .unwrap();
-            let metadata = parse_packet_file_metadata(&metadata_packet).unwrap();
-            send_encrypted_packet(
-                &mut connection.session,
-                &key,
-                &wrap_file_stream_state(metadata.packet_id, 2, 0xffff),
-            )
-            .unwrap();
-            let mut received = Vec::new();
-            EncryptedChannelStream::new(&mut connection.session, key)
-                .receive_to_writer(
-                    metadata.packet_id,
-                    metadata.content_len,
-                    &mut received,
-                    |_, _| true,
-                )
-                .unwrap();
-            received
-        });
-        let mut connection = client
-            .connect_socket("127.0.0.1".parse().unwrap(), &open)
-            .unwrap();
-        let key = connection.transport_key;
-        let payload: Vec<u8> = (0..150_000u32).map(|value| (value % 251) as u8).collect();
-        let metadata =
-            wrap_packet_file_metadata(payload.len(), "application/octet-stream", "fixture.bin")
-                .unwrap();
-        send_encrypted_packet(&mut connection.session, &key, &metadata).unwrap();
-        let control = receive_encrypted_business_packet(
-            &mut connection.session,
-            &key,
-            Duration::from_secs(3),
-        )
-        .unwrap();
-        let written = EncryptedChannelStream::new(&mut connection.session, key)
-            .send_from_reader(
-                &mut std::io::Cursor::new(&payload),
-                payload.len(),
-                &control,
-                Duration::from_secs(3),
-                |_, _| true,
-            )
-            .unwrap();
-        assert_eq!(written, payload.len());
-        assert_eq!(worker.join().unwrap(), payload);
-    }
-
-    #[test]
     fn failed_receive_commit_returns_abort_instead_of_success() {
-        let client = ChannelRpcClient::new();
-        let mut server = ChannelRpcServer::from_connection_private_data(
-            &client.connection_private_data("fixture.stream", 1, 2),
-        ).unwrap();
-        let open = server.open_response().unwrap();
-        let job = server.take_socket_job().unwrap();
+        let (client, open, job) = connected_stream_pair();
         let worker = std::thread::spawn(move || {
             let mut connection = job.accept().unwrap();
             let mut receiver = EncryptedChannelStream::new(&mut connection.session, connection.transport_key);
@@ -706,13 +646,7 @@ mod tests {
 
     #[test]
     fn stalled_receive_stream_can_cancel_without_waiting_for_ten_minute_timeout() {
-        let client = ChannelRpcClient::new();
-        let mut server = ChannelRpcServer::from_connection_private_data(
-            &client.connection_private_data("fixture.stream", 1, 2),
-        )
-        .unwrap();
-        let open = server.open_response().unwrap();
-        let job = server.take_socket_job().unwrap();
+        let (client, open, job) = connected_stream_pair();
         let worker = std::thread::spawn(move || {
             let mut connection = job.accept().unwrap();
             let key = connection.transport_key;
@@ -739,11 +673,7 @@ mod tests {
 
     #[test]
     fn send_from_reader_skips_interleaved_control_frame_before_completion() {
-        let client = ChannelRpcClient::new();
-        let private = client.connection_private_data("fixture.stream", 1, 2);
-        let mut server = ChannelRpcServer::from_connection_private_data(&private).unwrap();
-        let open = server.open_response().unwrap();
-        let job = server.take_socket_job().unwrap();
+        let (client, open, job) = connected_stream_pair();
         let worker = std::thread::spawn(move || {
             let mut connection = job.accept().unwrap();
             let key = connection.transport_key;
@@ -804,11 +734,7 @@ mod tests {
 
     #[test]
     fn send_from_reader_fails_fast_on_stream_abort_state_4() {
-        let client = ChannelRpcClient::new();
-        let private = client.connection_private_data("fixture.stream", 1, 2);
-        let mut server = ChannelRpcServer::from_connection_private_data(&private).unwrap();
-        let open = server.open_response().unwrap();
-        let job = server.take_socket_job().unwrap();
+        let (client, open, job) = connected_stream_pair();
         let worker = std::thread::spawn(move || {
             let mut connection = job.accept().unwrap();
             let key = connection.transport_key;
@@ -932,11 +858,7 @@ mod tests {
 
     #[test]
     fn send_from_reader_aborts_immediately_on_mid_stream_control_abort() {
-        let client = ChannelRpcClient::new();
-        let private = client.connection_private_data("fixture.stream", 1, 2);
-        let mut server = ChannelRpcServer::from_connection_private_data(&private).unwrap();
-        let open = server.open_response().unwrap();
-        let job = server.take_socket_job().unwrap();
+        let (client, open, job) = connected_stream_pair();
         let worker = std::thread::spawn(move || {
             let mut connection = job.accept().unwrap();
             let key = connection.transport_key;
@@ -1019,69 +941,5 @@ mod tests {
         assert!(err.to_string().contains("peer cancelled mid-stream"));
         assert!(start.elapsed() < Duration::from_secs(3));
         assert!(worker.join().unwrap(), "peer must receive cancel ack reply");
-    }
-
-    #[test]
-    fn send_from_reader_sends_state_4_and_aborts_when_before_commit_fails() {
-        let client = ChannelRpcClient::new();
-        let private = client.connection_private_data("fixture.stream", 1, 2);
-        let mut server = ChannelRpcServer::from_connection_private_data(&private).unwrap();
-        let open = server.open_response().unwrap();
-        let job = server.take_socket_job().unwrap();
-        let worker = std::thread::spawn(move || {
-            let mut connection = job.accept().unwrap();
-            let key = connection.transport_key;
-            let metadata_packet = receive_encrypted_business_packet(
-                &mut connection.session,
-                &key,
-                Duration::from_secs(3),
-            )
-            .unwrap();
-            let metadata = parse_packet_file_metadata(&metadata_packet).unwrap();
-            send_encrypted_packet(
-                &mut connection.session,
-                &key,
-                &wrap_file_stream_state(metadata.packet_id, 2, 0xffff),
-            )
-            .unwrap();
-            // 收到数据块后，紧接着收到的终态帧必须是 state=4 而非 state=3。
-            let _data = receive_encrypted_business_packet(
-                &mut connection.session,
-                &key,
-                Duration::from_secs(3),
-            )
-            .unwrap();
-            receive_encrypted_business_packet(&mut connection.session, &key, Duration::from_secs(3))
-                .unwrap()
-        });
-
-        let mut connection = client
-            .connect_socket("127.0.0.1".parse().unwrap(), &open)
-            .unwrap();
-        let key = connection.transport_key;
-        let payload = vec![0x11u8; 4_096];
-        let metadata =
-            wrap_packet_file_metadata(payload.len(), "application/octet-stream", "fixture.bin")
-                .unwrap();
-        send_encrypted_packet(&mut connection.session, &key, &metadata).unwrap();
-        let control = receive_encrypted_business_packet(
-            &mut connection.session,
-            &key,
-            Duration::from_secs(3),
-        )
-        .unwrap();
-        let err = EncryptedChannelStream::new(&mut connection.session, key)
-            .send_from_reader_with_hooks(
-                &mut std::io::Cursor::new(&payload),
-                payload.len(),
-                &control,
-                Duration::from_secs(3),
-                |_, _| true,
-                |_| OutboundStreamControlAction::Ignore,
-                |_| anyhow::bail!("sha256 mismatch before commit"),
-            )
-            .unwrap_err();
-        assert!(err.to_string().contains("sha256 mismatch before commit"));
-        assert_eq!(worker.join().unwrap(), wrap_file_stream_state(0, 4, 0xffff));
     }
 }

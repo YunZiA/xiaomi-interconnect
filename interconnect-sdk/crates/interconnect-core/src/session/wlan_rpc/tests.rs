@@ -7,12 +7,11 @@ use crate::{
     channel_rpc::ChannelRpcServer,
     service_contract::registry::WlanChannelProfile,
     session::shared_routes::send_subroute_accept_response_with_upgrade,
-    transport::p2p::P2P_MEDIUM_TYPE,
     wire::{
         logical_channel::{encode_connected_payload_v2, encode_protocol_miconnect_frame},
         netbus_frame::{
-            request_inner_frame, response_ack_inner_frame, upgrade_inner_frame,
-            LogiConnResponseAckFrame, LogiConnServerQueryFrame, LogiConnUpgradeFrame,
+            request_inner_frame, response_ack_inner_frame, LogiConnResponseAckFrame,
+            LogiConnUpgradeFrame,
         },
     },
 };
@@ -51,7 +50,7 @@ use std::thread;
 
 const SERVICE: &str = "fixture.pkg:fixture-rpc";
 
-fn local_info(identity: &DeviceIdentity) -> TrustedDeviceInfoFrame {
+pub(super) fn local_info(identity: &DeviceIdentity) -> TrustedDeviceInfoFrame {
     TrustedDeviceInfoFrame {
         trusted_group: Some(TrustedGroupInfoFrame {
             trusted_types: SAME_ACCOUNT_TRUSTED_TYPE,
@@ -62,17 +61,17 @@ fn local_info(identity: &DeviceIdentity) -> TrustedDeviceInfoFrame {
     }
 }
 
-struct FixtureHandler;
+pub(super) struct FixtureHandler;
 impl RpcChannelHandler for FixtureHandler {
     fn on_message(&self, _: &ChannelContext, _: &[u8]) -> Result<Vec<Vec<u8>>> {
         unreachable!("逻辑协商不得直接调用业务处理器");
     }
 }
 
-fn registry(medium: MediumPolicy) -> ServiceRegistry {
+pub(super) fn test_registry_for(service: &str, medium: MediumPolicy) -> ServiceRegistry {
     let registry = ServiceRegistry::default();
     registry.register_rpc(ServiceSpec {
-        canonical_name: SERVICE.into(),
+        canonical_name: service.into(),
         aliases: vec![],
         capability_mask: 0,
         profile: ChannelProfile {
@@ -83,6 +82,10 @@ fn registry(medium: MediumPolicy) -> ServiceRegistry {
         mdns_extensions: vec![],
     }, Arc::new(FixtureHandler)).unwrap();
     registry
+}
+
+fn registry(medium: MediumPolicy) -> ServiceRegistry {
+    test_registry_for(SERVICE, medium)
 }
 
 #[test]
@@ -333,15 +336,16 @@ fn validate_sync_rejects_zero_selector_wrong_account_and_tampered_cred() {
 
 #[test]
 fn hyperos_reciprocal_sync_with_alternate_key_selector_and_trust_level_succeeds() {
-    reciprocal_sync_roundtrip(false);
+    reciprocal_sync_roundtrip(false, 0x10, None);
+    reciprocal_sync_roundtrip(false, 0, Some(0));
 }
 
 #[test]
 fn typed_wlan_route_preserves_certificate_kind_and_separate_application_fields() {
-    reciprocal_sync_roundtrip(true);
+    reciprocal_sync_roundtrip(true, 0x10, None);
 }
 
-fn reciprocal_sync_roundtrip(typed: bool) {
+fn reciprocal_sync_roundtrip(typed: bool, reciprocal_trust_level: u32, reciprocal_timeout: Option<u32>) {
     let authority = TestAuthority::new();
     let (server_profile, server_identity) = authority.identity_with_device_type("fixture-account", if typed { 1 } else { 4 });
     let (client_profile, client_identity) = authority.identity_with_device_type("fixture-account", if typed { 14 } else { 4 });
@@ -405,7 +409,7 @@ fn reciprocal_sync_roundtrip(typed: bool) {
                             }
                             let rpc_server = ChannelRpcServer::from_connection_private_data(&req.private_data).unwrap();
                             let [server_local_id] = test_subroute_local_ids(&auth);
-                            // 模拟真实 HyperOS：remote_id=0、device_key=对端索引、trust_level=0x10、非证书凭据
+                            // 模拟真实 HyperOS：remote_id=0、device_key=对端索引、非默认 trust_level（含 0）与非证书凭据
                             let reciprocal = encode_quick_reciprocal_sync_info(
                                 server_local_id,
                                 0,
@@ -415,8 +419,8 @@ fn reciprocal_sync_roundtrip(typed: bool) {
                                 client_selector,
                                 &psk_cred,
                                 auth.keys(),
-                                sync.timeout,
-                                0x10,
+                                reciprocal_timeout.unwrap_or(sync.timeout),
+                                reciprocal_trust_level,
                             ).unwrap();
                             send_packet(&mut auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &reciprocal).unwrap();
                             let keys = auth.keys().clone();
@@ -1514,8 +1518,8 @@ fn inbound_wlan_subroute_ignores_benign_p2p_server_query_only_when_opted_in() {
         let query_upgrade = LogiConnUpgradeFrame {
             frame_type: 2,
             server_query: Some(LogiConnServerQueryFrame {
-                can_be_client: true,
-                can_be_server: Some(true),
+                can_be_server: true,
+                can_be_client: Some(true),
                 ..Default::default()
             }),
             ..Default::default()
@@ -1674,8 +1678,8 @@ fn inbound_wlan_subroute_ignores_benign_p2p_server_query_only_when_opted_in() {
     inner.upgrade = Some(LogiConnUpgradeFrame {
         frame_type: 2,
         server_query: Some(LogiConnServerQueryFrame {
-            can_be_client: true,
-            can_be_server: Some(true),
+            can_be_server: true,
+            can_be_client: Some(true),
             ..Default::default()
         }),
         ..Default::default()
@@ -1739,8 +1743,8 @@ fn inbound_wlan_subroute_ignores_benign_p2p_server_query_only_when_opted_in() {
     let stray_query = upgrade_inner_frame(LogiConnUpgradeFrame {
         frame_type: 2,
         server_query: Some(LogiConnServerQueryFrame {
-            can_be_client: true,
-            can_be_server: Some(true),
+            can_be_server: true,
+            can_be_client: Some(true),
             ..Default::default()
         }),
         ..Default::default()
@@ -1787,6 +1791,30 @@ fn inbound_wlan_subroute_ignores_benign_p2p_server_query_only_when_opted_in() {
 }
 
 #[test]
+fn wlan_request_cannot_substitute_an_unlisted_alias_after_sync() {
+    let profile = crate::sdk::WlanChannelProfile {
+        allowed_wire_services: vec!["fixture.mobile:transfer".into(), "fixture.pc:transfer".into()],
+        ..Default::default()
+    };
+    for (wire, accepted) in [
+        ("fixture.mobile:transfer", true),
+        ("fixture.pc:transfer", true),
+        ("transfer", false),
+        ("fixture.other:transfer", false),
+    ] {
+        let request = LogiConnRequestFrame {
+            service_name: wire.into(),
+            request_conn_type: WIFI_LAN_MEDIUM_GROUP,
+            field7_enabled: true,
+            ..Default::default()
+        };
+        for direct in [true, false] {
+            assert_eq!(is_accepted_route_request_params(&request, &None, &profile, direct), accepted);
+        }
+    }
+}
+
+#[test]
 fn route_request_params_allow_zero_conn_type_on_authenticated_wlan_and_reject_ble_only() {
     let mut profile = crate::sdk::WlanChannelProfile::default();
     let request = LogiConnRequestFrame {
@@ -1814,153 +1842,6 @@ fn route_request_params_allow_zero_conn_type_on_authenticated_wlan_and_reject_bl
     assert!(!is_accepted_route_request_params(&ble_request, &None, &profile, false));
     profile.accept_p2p_upgrade_fallback = false;
     assert!(!is_accepted_route_request_params(&ble_request, &None, &profile, false));
-}
-
-#[test]
-fn outbound_subroute_accepts_zero_trust_level_in_reciprocal_sync_info() {
-    let authority = TestAuthority::new();
-    let (server_profile, server_identity) = authority.identity("fixture-account");
-    let (client_profile, client_identity) = authority.identity("fixture-account");
-    let root = std::env::temp_dir().join(format!("sdk-rpc-zero-trust-{}", uuid::Uuid::new_v4()));
-    let server_root = root.clone();
-    let listener = XiaomiKcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let endpoint = listener.local_addr().unwrap();
-    let server_stop = StopToken::default();
-    let client_stop = StopToken::default();
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-
-    let server = thread::spawn(move || {
-        let mut stores = IdentityStores::load_for_generation(
-            BootstrapPaths::for_data_dir(&server_root.join("server")),
-            &server_identity,
-            server_stop.clone(),
-        )
-        .unwrap();
-        let socket = listener.accept(Duration::from_secs(5)).unwrap();
-        let mut auth = accept_authenticated(
-            socket,
-            &server_identity,
-            &server_profile,
-            "测试服务端",
-            &mut stores,
-            &P2pPolicy::default(),
-            &server_stop,
-            Duration::from_secs(5),
-        )
-        .unwrap();
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            for msg in auth.poll_messages().unwrap() {
-                let pkt = decode_trans_packet(&msg).unwrap();
-                if pkt.data_type != TRANS_DATA_TYPE_LOGICAL_PROTOCOL {
-                    continue;
-                }
-                for logical in decode_miconnect_frame(pkt.payload)
-                    .unwrap()
-                    .frame_v0
-                    .unwrap()
-                    .logi_conn_frames
-                {
-                    let inner = decode_protocol_logical_frame(&logical, Some(auth.keys())).unwrap();
-                    if let Some(Frame::SyncInfo(sync)) = inner.frame {
-                        if sync.service_name == SERVICE {
-                            let peer_id = logical.local_id as u8;
-                            let [server_local_id] = test_subroute_local_ids(&auth);
-                            let info = local_info(&server_identity);
-                            let cred = info.trusted_group.unwrap().encode_to_vec();
-                            let reciprocal = encode_quick_reciprocal_sync_info(
-                                server_local_id,
-                                peer_id,
-                                logical.logi_conn_id,
-                                &server_identity.uid,
-                                SERVICE,
-                                auth.key_indices().0,
-                                &cred,
-                                auth.keys(),
-                                0,
-                                0,
-                            )
-                            .unwrap();
-                            send_packet(&mut auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &reciprocal)
-                                .unwrap();
-                            let peer_keys = auth.keys().clone();
-                            send_subroute_accept_response_with_upgrade(
-                                auth.transport(),
-                                server_local_id,
-                                peer_id,
-                                logical.logi_conn_id,
-                                &peer_keys,
-                                None,
-                            )
-                            .unwrap();
-                            let _ = done_rx.recv_timeout(Duration::from_secs(5));
-                            return;
-                        }
-                    }
-                }
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-        panic!("未收到测试子路由 SyncInfo");
-    });
-
-    let mut stores = IdentityStores::load_for_generation(
-        BootstrapPaths::for_data_dir(&root.join("client")),
-        &client_identity,
-        client_stop.clone(),
-    )
-    .unwrap();
-    let mut auth = connect_authenticated(
-        endpoint,
-        &client_identity,
-        &client_profile,
-        "测试客户端",
-        &mut stores,
-        &P2pPolicy::default(),
-        &client_stop,
-        Duration::from_secs(5),
-    )
-    .unwrap();
-    let peer = auth.peer_identity().unwrap();
-    let routes = PluginRoutes::new(Arc::new(RoutePolicy::default()));
-    let sender = routes.register(&peer.short_id.to_string(), SERVICE);
-    let mut session = WlanRpcSession::new(&auth);
-    let reg = roundtrip_registry(0x10, false, true);
-    let info = local_info(&client_identity);
-    session
-        .poll(
-            &mut auth,
-            &client_identity.uid,
-            &info,
-            &reg,
-            vec![PendingPluginChannel {
-                service_name: SERVICE.into(),
-                sender,
-                wire_trust: Some(0x10),
-            }],
-            &client_stop,
-        )
-        .unwrap();
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut confirmed = false;
-    while Instant::now() < deadline && !confirmed {
-        session
-            .poll(&mut auth, &client_identity.uid, &info, &reg, Vec::new(), &client_stop)
-            .unwrap();
-        for event in session.take_route_events() {
-            if let EngineEvent::LogicalChannelConfirmed { service_name, .. } = event {
-                assert_eq!(service_name, SERVICE);
-                confirmed = true;
-            }
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    assert!(confirmed, "trust_level=0 的互惠 SyncInfo 应推进到已确认应答");
-    let _ = done_tx.send(());
-    server.join().unwrap();
-    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]
@@ -2290,8 +2171,8 @@ fn two_step_inbound_subroute_accepts_empty_field8_and_p2p_fallback_request() {
         req_inner.upgrade = Some(LogiConnUpgradeFrame {
             frame_type: 2,
             server_query: Some(crate::wire::netbus_frame::LogiConnServerQueryFrame {
-                can_be_client: true,
-                can_be_server: Some(true),
+                can_be_server: true,
+                can_be_client: Some(true),
                 ..Default::default()
             }),
             ..Default::default()

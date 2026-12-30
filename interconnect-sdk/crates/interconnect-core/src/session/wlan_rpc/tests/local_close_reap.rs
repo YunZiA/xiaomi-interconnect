@@ -1,72 +1,27 @@
 use super::super::*;
+use super::{local_info as test_local_info, test_registry_for};
 use crate::wire::logical_channel::{encode_connected_payload_v2, encode_protocol_miconnect_frame};
 use crate::{
     channel_rpc::{
         receive_encrypted_business_packet_with_fallback, send_encrypted_packet, unwrap_packet_bytes,
         wrap_packet_bytes,
     },
-    identity::{
-        bootstrap::BootstrapPaths,
-        cert_enrol::{local_test_identity::TestAuthority, DeviceIdentity},
-    },
+    identity::{bootstrap::BootstrapPaths, cert_enrol::local_test_identity::TestAuthority},
     netbus::session_registry::{PluginRoutes, RoutePolicy},
-    sdk::{
-        ChannelContext, ChannelProfile, MediumPolicy, RpcChannelHandler, ServiceSpec, TrustPolicy,
-    },
+    sdk::{ChannelProfile, MediumPolicy, ServiceSpec, TrustPolicy},
     session::{
         identity::IdentityStores,
         wlan_auth::{accept_authenticated, connect_authenticated},
     },
     transport::p2p::P2pPolicy,
-    wire::{
-        kcp::XiaomiKcpListener,
-        sync_frame::{
-            build_same_account_certificate_credential, TrustedGroupInfoFrame,
-            SAME_ACCOUNT_TRUSTED_TYPE,
-        },
-    },
+    wire::kcp::XiaomiKcpListener,
 };
 use std::{sync::mpsc, thread};
 
 const REAP_SERVICE: &str = "fixture.pkg:fixture-reap-rpc";
 
-struct NoopHandler;
-impl RpcChannelHandler for NoopHandler {
-    fn on_message(&self, _: &ChannelContext, _: &[u8]) -> Result<Vec<Vec<u8>>> {
-        unreachable!("逻辑协商不得直接调用业务处理器");
-    }
-}
-
-fn test_local_info(identity: &DeviceIdentity) -> TrustedDeviceInfoFrame {
-    TrustedDeviceInfoFrame {
-        trusted_group: Some(TrustedGroupInfoFrame {
-            trusted_types: SAME_ACCOUNT_TRUSTED_TYPE,
-            same_account_credential: build_same_account_certificate_credential(identity).unwrap(),
-            ..Default::default()
-        }),
-        ..Default::default()
-    }
-}
-
 fn test_registry() -> ServiceRegistry {
-    let registry = ServiceRegistry::default();
-    registry
-        .register_rpc(
-            ServiceSpec {
-                canonical_name: REAP_SERVICE.into(),
-                aliases: vec![],
-                capability_mask: 0,
-                profile: ChannelProfile {
-                    trust_policy: TrustPolicy::SameAccount,
-                    medium_policy: MediumPolicy::WlanOnly,
-                    idle_timeout: Duration::from_secs(30),
-                },
-                mdns_extensions: vec![],
-            },
-            Arc::new(NoopHandler),
-        )
-        .unwrap();
-    registry
+    test_registry_for(REAP_SERVICE, MediumPolicy::WlanOnly)
 }
 
 #[test]

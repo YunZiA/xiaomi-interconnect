@@ -133,8 +133,8 @@ fn should_restore_previous_connection(
     true
 }
 
-impl Drop for TemporaryConnection {
-    fn drop(&mut self) {
+impl TemporaryConnection {
+    fn cleanup(&mut self) {
         let current_name = self
             .runner
             .run(
@@ -233,6 +233,14 @@ impl Drop for TemporaryConnection {
     }
 }
 
+impl Drop for TemporaryConnection {
+    fn drop(&mut self) {
+        self.cleanup();
+        // 清理临时连接并尝试恢复原 Wi-Fi 后统一失效 SSID 缓存，避免后续读到切网前快照。
+        crate::network::invalidate_ssid_cache();
+    }
+}
+
 fn active_wifi(text: &str) -> Option<(String, String)> {
     text.lines().find_map(|line| {
         let mut fields = line.split(':');
@@ -253,14 +261,6 @@ fn active_wifi_on_iface(text: &str, target_iface: &str) -> Option<String> {
         (!uuid.is_empty() && kind == "802-11-wireless" && iface == target_iface)
             .then(|| uuid.to_owned())
     })
-}
-
-#[allow(dead_code)]
-pub(super) fn connect(
-    cfg: &P2pJoinConfig,
-    stop: &StopToken,
-) -> Result<(Ipv4Addr, String, P2pNmConnectionGuard)> {
-    connect_staged(cfg, stop, &|| true, &|| true)
 }
 
 pub(super) fn connect_staged(
@@ -320,41 +320,6 @@ pub(super) fn connect_staged(
     ))
 }
 
-#[allow(dead_code)]
-fn activate(
-    cfg: &P2pJoinConfig,
-    iface: String,
-    previous_uuid: Option<String>,
-    runner: Arc<dyn Nmcli>,
-    stop: &StopToken,
-) -> Result<(Ipv4Addr, TemporaryConnection)> {
-    activate_staged(cfg, iface, previous_uuid, runner, stop, &|| true)
-}
-
-fn parse_nmcli_ipv4(text: &str) -> Option<Ipv4Addr> {
-    text.lines().find_map(|line| {
-        let addr = line.trim().split('/').next()?.trim();
-        addr.parse::<Ipv4Addr>().ok()
-    })
-}
-
-fn read_interface_ipv4(
-    runner: &dyn Nmcli,
-    iface: &str,
-    stop: &StopToken,
-) -> Result<Ipv4Addr> {
-    let out = runner.run_cancellable(
-        &["-g", "IP4.ADDRESS", "device", "show", iface],
-        COMMAND_TIMEOUT,
-        stop,
-    )?;
-    if !out.status.success() {
-        bail!("读取接口 {iface} 的 DHCP IPv4 地址失败");
-    }
-    parse_nmcli_ipv4(&String::from_utf8_lossy(&out.stdout))
-        .with_context(|| format!("接口 {iface} 未获取到有效的 IPv4 地址"))
-}
-
 fn activate_staged(
     cfg: &P2pJoinConfig,
     iface: String,
@@ -364,24 +329,15 @@ fn activate_staged(
     will_associate: &dyn Fn() -> bool,
 ) -> Result<(Ipv4Addr, TemporaryConnection)> {
     stop.check()?;
-    let explicit_ip = if cfg.local_ip.trim().is_empty() {
-        None
+    let local_ip = if cfg.local_ip.trim().is_empty() {
+        DEFAULT_P2P_CLIENT_IP
     } else {
-        Some(
-            cfg.local_ip
-                .trim()
-                .parse::<Ipv4Addr>()
-                .context("无效的 P2P IPv4 地址")?,
-        )
+        cfg.local_ip
+            .trim()
+            .parse::<Ipv4Addr>()
+            .context("无效的 P2P IPv4 地址")?
     };
-    // 手机 SoftAP（role_pair_type=4）使用非 192.168.49.0/24 网段且通常不下发本机 IP，改走 DHCP 获取地址。
-    let is_go_subnet = cfg
-        .peer_ipv4
-        .map(|ip| ip.octets()[..3] == [192, 168, 49])
-        .unwrap_or(true);
-    let use_dhcp = explicit_ip.is_none() && !is_go_subnet;
-    let static_ip = explicit_ip.unwrap_or(DEFAULT_P2P_CLIENT_IP);
-    let address = format!("{static_ip}/24");
+    let address = format!("{local_ip}/24");
     let mut connection = TemporaryConnection {
         runner,
         profile: format!("xiaomi-p2p-gc-{}", uuid::Uuid::new_v4()),
@@ -418,6 +374,10 @@ fn activate_staged(
         "wpa-psk",
         "wifi-sec.psk",
         cfg.pwd.trim(),
+        "ipv4.method",
+        "manual",
+        "ipv4.addresses",
+        &address,
         "ipv4.never-default",
         "yes",
         "ipv4.ignore-auto-dns",
@@ -427,11 +387,6 @@ fn activate_staged(
         "ipv6.method",
         "ignore",
     ];
-    if use_dhcp {
-        add.extend(["ipv4.method", "auto"]);
-    } else {
-        add.extend(["ipv4.method", "manual", "ipv4.addresses", &address]);
-    }
     if valid_bssid(cfg.mac_addr.trim()) {
         add.extend(["wifi.bssid", cfg.mac_addr.trim()]);
     }
@@ -509,11 +464,6 @@ fn activate_staged(
         "Associated with phone's Wi-Fi Direct P2P Group Owner"
     );
     stop.check()?;
-    let local_ip = if use_dhcp {
-        read_interface_ipv4(connection.runner.as_ref(), &connection.iface, stop)?
-    } else {
-        static_ip
-    };
     Ok((local_ip, connection))
 }
 
@@ -616,12 +566,13 @@ mod tests {
             already_restored: false,
             stop_on_activate: Some(stop.clone()),
         });
-        assert!(activate(
+        assert!(activate_staged(
             &cfg(),
             "wlan-test".into(),
             Some("previous-wifi".into()),
             runner.clone(),
             &stop,
+            &|| true,
         )
         .is_err());
         let calls = runner.calls.lock().unwrap();
@@ -645,19 +596,20 @@ mod tests {
         let stop = StopToken::default();
         stop.request_stop();
         let runner = fake(true, true, false);
-        assert!(activate(&cfg(), "wlan-test".into(), None, runner.clone(), &stop).is_err());
+        assert!(activate_staged(&cfg(), "wlan-test".into(), None, runner.clone(), &stop, &|| true).is_err());
         assert!(runner.calls.lock().unwrap().is_empty());
     }
 
     #[test]
     fn failed_activation_is_not_retried_and_is_cancelled_before_wifi_restore() {
         let runner = fake(false, true, false);
-        assert!(activate(
+        assert!(activate_staged(
             &cfg(),
             "wlan-test".into(),
             Some("previous-wifi".into()),
             runner.clone(),
             &StopToken::default(),
+            &|| true,
         )
         .is_err());
         let calls = runner.calls.lock().unwrap();
@@ -686,12 +638,13 @@ mod tests {
     #[test]
     fn successful_join_keeps_network_until_guard_is_dropped_and_preserves_auto_restore() {
         let runner = fake(true, true, true);
-        let (_, connection) = activate(
+        let (_, connection) = activate_staged(
             &cfg(),
             "wlan-test".into(),
             Some("previous-wifi".into()),
             runner.clone(),
             &StopToken::default(),
+            &|| true,
         )
         .unwrap();
         assert!(!runner
@@ -709,12 +662,13 @@ mod tests {
     #[test]
     fn profile_failure_does_not_disconnect_or_reactivate_users_wifi() {
         let runner = fake(false, false, false);
-        assert!(activate(
+        assert!(activate_staged(
             &cfg(),
             "wlan-test".into(),
             Some("previous-wifi".into()),
             runner.clone(),
             &StopToken::default(),
+            &|| true,
         )
         .is_err());
         let calls = runner.calls.lock().unwrap();
@@ -728,9 +682,9 @@ mod tests {
     fn concurrent_profiles_do_not_delete_each_others_connection() {
         let runner = fake(true, true, true);
         let stop = StopToken::default();
-        let (_, first) = activate(&cfg(), "wlan-test".into(), None, runner.clone(), &stop).unwrap();
+        let (_, first) = activate_staged(&cfg(), "wlan-test".into(), None, runner.clone(), &stop, &|| true).unwrap();
         let (_, second) =
-            activate(&cfg(), "wlan-test".into(), None, runner.clone(), &stop).unwrap();
+            activate_staged(&cfg(), "wlan-test".into(), None, runner.clone(), &stop, &|| true).unwrap();
         assert_ne!(first.profile, second.profile);
         let first_profile = first.profile.clone();
         drop(first);
@@ -848,12 +802,13 @@ mod tests {
             calls: Mutex::new(Vec::new()),
             user_connected: AtomicBool::new(false),
         });
-        assert!(activate(
+        assert!(activate_staged(
             &cfg(),
             "wlan-test".into(),
             None,
             runner.clone(),
             &StopToken::default(),
+            &|| true,
         )
         .is_err());
         let calls = runner.calls.lock().unwrap();
@@ -868,39 +823,18 @@ mod tests {
     }
 
     #[test]
-    fn will_associate_is_checked_after_profile_add_and_before_connection_up() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        struct FlipOnAddNmcli {
-            calls: Mutex<Vec<Vec<String>>>,
-            profile_added: Arc<AtomicBool>,
-        }
-
-        impl Nmcli for FlipOnAddNmcli {
-            fn run(&self, args: &[&str], _timeout: Duration) -> Result<Output> {
-                self.calls
-                    .lock()
-                    .unwrap()
-                    .push(args.iter().map(|s| (*s).to_owned()).collect());
-                if args.contains(&"add") {
-                    self.profile_added.store(true, Ordering::Release);
-                }
-                Ok(Output {
-                    status: std::process::ExitStatus::from_raw(0),
-                    stdout: Vec::new(),
-                    stderr: Vec::new(),
-                })
-            }
-        }
-
-        let profile_added = Arc::new(AtomicBool::new(false));
-        let checked_after_add = Arc::new(AtomicBool::new(false));
-        let runner = Arc::new(FlipOnAddNmcli {
-            calls: Mutex::new(Vec::new()),
-            profile_added: Arc::clone(&profile_added),
-        });
+    fn revoked_permission_after_profile_add_aborts_before_connection_up() {
+        // 保持活动网络不变，否则切网保护会在复核直连许可前中止。
+        let runner = fake(true, true, false);
+        let checked_after_add = std::cell::Cell::new(false);
         let will_associate = || {
-            checked_after_add.store(profile_added.load(Ordering::Acquire), Ordering::Release);
+            let added = runner
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|args| args.iter().any(|v| v == "add"));
+            checked_after_add.set(added);
             false
         };
         assert!(activate_staged(
@@ -913,7 +847,7 @@ mod tests {
         )
         .is_err());
         assert!(
-            checked_after_add.load(Ordering::Acquire),
+            checked_after_add.get(),
             "will_associate() 必须在 connection add 之后、connection up 之前执行"
         );
         let calls = runner.calls.lock().unwrap();

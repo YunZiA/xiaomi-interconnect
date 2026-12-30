@@ -386,7 +386,6 @@ mod tests {
     use super::{
         configure_process_allocator, release_free_memory_to_os, IdleMemoryCoordinator,
     };
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -406,42 +405,42 @@ mod tests {
 
     #[test]
     fn heavy_work_guards_coalesce_burst_into_single_relief() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&calls);
+        let (tx, rx) = std::sync::mpsc::channel();
         let coordinator = IdleMemoryCoordinator::with_config(
-            Duration::from_millis(60),
-            Duration::from_millis(200),
-            Duration::from_millis(50),
-            Arc::new(move |_| {
-                counter.fetch_add(1, Ordering::AcqRel);
+            Duration::from_millis(25),
+            Duration::from_millis(80),
+            Duration::from_millis(20),
+            Arc::new(move |reason| {
+                let _ = tx.send(reason);
             }),
         );
 
         // 短时间连续完成 4 次重任务，必须合并为单次回收。
         for _ in 0..4 {
             let guard = coordinator.enter_heavy_work("burst");
-            std::thread::sleep(Duration::from_millis(10));
+            std::thread::sleep(Duration::from_millis(4));
             drop(guard);
         }
 
-        std::thread::sleep(Duration::from_millis(140));
-        assert_eq!(
-            calls.load(Ordering::Acquire),
-            1,
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "短时间连续多次重任务完成应触发回收"
+        );
+        assert!(
+            rx.recv_timeout(Duration::from_millis(40)).is_err(),
             "短时间连续多次重任务完成应合并触发 1 次回收"
         );
     }
 
     #[test]
     fn heavy_work_and_interactive_client_defer_background_relief() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&calls);
+        let (tx, rx) = std::sync::mpsc::channel();
         let coordinator = IdleMemoryCoordinator::with_config(
-            Duration::from_millis(40),
-            Duration::from_millis(200),
-            Duration::from_millis(30),
-            Arc::new(move |_| {
-                counter.fetch_add(1, Ordering::AcqRel);
+            Duration::from_millis(15),
+            Duration::from_millis(80),
+            Duration::from_millis(15),
+            Arc::new(move |reason| {
+                let _ = tx.send(reason);
             }),
         );
 
@@ -451,52 +450,44 @@ mod tests {
             let short_guard = coordinator.enter_heavy_work("short_op");
             drop(short_guard);
         }
-        std::thread::sleep(Duration::from_millis(90));
-        assert_eq!(calls.load(Ordering::Acquire), 0);
+        assert!(rx.recv_timeout(Duration::from_millis(35)).is_err());
 
         // 2. 存在活跃交互客户端时，即使重任务全部结束也不抢跑后台回收。
         let ui_guard = coordinator.enter_interactive_client();
         drop(long_guard);
-        std::thread::sleep(Duration::from_millis(90));
-        assert_eq!(calls.load(Ordering::Acquire), 0);
+        assert!(rx.recv_timeout(Duration::from_millis(35)).is_err());
 
         // 3. 最后一个交互客户端断开后立即触发回收 + 尾部补回收。
         drop(ui_guard);
-        assert_eq!(calls.load(Ordering::Acquire), 1);
-        std::thread::sleep(Duration::from_millis(80));
-        assert_eq!(calls.load(Ordering::Acquire), 2);
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
     }
 
     #[test]
     fn cooldown_suppresses_repeated_background_relief() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let counter = Arc::clone(&calls);
+        let (tx, rx) = std::sync::mpsc::channel();
         let coordinator = IdleMemoryCoordinator::with_config(
-            Duration::from_millis(25),
-            Duration::from_millis(250),
-            Duration::from_millis(50),
-            Arc::new(move |_| {
-                counter.fetch_add(1, Ordering::AcqRel);
+            Duration::from_millis(15),
+            Duration::from_millis(80),
+            Duration::from_millis(20),
+            Arc::new(move |reason| {
+                let _ = tx.send(reason);
             }),
         );
 
         // 首次触发成功执行。
         drop(coordinator.enter_heavy_work("first"));
-        std::thread::sleep(Duration::from_millis(70));
-        assert_eq!(calls.load(Ordering::Acquire), 1);
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
 
-        // 冷却期（250ms）内再次完成重任务：冷却未满前不得触发第二次。
+        // 冷却期（80ms）内再次完成重任务：冷却未满前不得触发第二次。
         drop(coordinator.enter_heavy_work("second"));
-        std::thread::sleep(Duration::from_millis(70));
-        assert_eq!(
-            calls.load(Ordering::Acquire),
-            1,
+        assert!(
+            rx.recv_timeout(Duration::from_millis(35)).is_err(),
             "冷却期内不得重复触发第二次后台回收"
         );
 
         // 冷却期满后顺延的尾随任务执行。
-        std::thread::sleep(Duration::from_millis(220));
-        assert_eq!(calls.load(Ordering::Acquire), 2);
+        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
     }
 
     #[test]

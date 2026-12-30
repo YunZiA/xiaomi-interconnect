@@ -5,7 +5,7 @@ use super::{
     COMMAND_TIMEOUT, RESTORE_GRACE_BUDGET,
 };
 use crate::corewlan::{CwInterface, with_default_interface};
-use crate::network::preferred_lan_ssid;
+use crate::network::{invalidate_ssid_cache, preferred_lan_ssid_live};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -103,11 +103,12 @@ impl P2pMacosGuard {
                     .any(|ip| is_p2p_client_ipv4(ip, self.peer_ipv4));
             if should_disconnect(
                 self.previous_ssid.as_deref(),
-                preferred_lan_ssid().as_deref(),
+                preferred_lan_ssid_live().as_deref(),
                 &self.joined_ssid,
                 new_lease,
             ) {
                 interface.disassociate();
+                invalidate_ssid_cache();
             }
         }) || !self.was_connected
         {
@@ -124,7 +125,7 @@ impl P2pMacosGuard {
             should_reconnect_previous(
                 self.was_connected,
                 Some(previous),
-                preferred_lan_ssid().as_deref(),
+                preferred_lan_ssid_live().as_deref(),
                 &self.joined_ssid,
                 has_non_p2p_ipv4(iface, self.peer_ipv4),
                 service_active,
@@ -142,6 +143,7 @@ impl P2pMacosGuard {
             let mut reconnect = Command::new("/usr/sbin/networksetup");
             reconnect.args(["-setairportnetwork", iface, previous]);
             let _ = run_command_bounded(reconnect, COMMAND_TIMEOUT, &|| true);
+            invalidate_ssid_cache();
         }
     }
 }

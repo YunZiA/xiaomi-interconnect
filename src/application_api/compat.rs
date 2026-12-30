@@ -214,43 +214,6 @@ async fn read_command(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Optio
 mod tests {
     use super::*;
 
-    /// 仅在主动执行时查询已启动的桌面实例，输出统计值，不读取剪贴板、通知和账号凭据。
-    #[test]
-    #[ignore = "需要本机已启动的桌面实例"]
-    fn live_desktop_device_snapshot() {
-        use std::io::{BufRead, BufReader, Write};
-        let path =
-            std::env::var_os("INTERCONNECT_TEST_UI_SOCKET").expect("请指定待测实例的 ui.sock 路径");
-        let mut socket = std::os::unix::net::UnixStream::connect(path).unwrap();
-        socket
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
-        writeln!(
-            socket,
-            "{}",
-            serde_json::json!({"version":1,"method":"service.snapshot","params":{}})
-        )
-        .unwrap();
-        let mut line = String::new();
-        BufReader::new(socket).read_line(&mut line).unwrap();
-        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(response["version"], 1);
-        assert_eq!(response["ok"], true);
-        let result = &response["result"];
-        let devices = result["devices"].as_array().unwrap();
-        let projected: Vec<_> = devices
-            .iter()
-            .map(crate::application_api::DeviceInfo::from_json)
-            .collect();
-        assert!(projected.iter().all(|device| !device.id.is_empty()));
-        println!(
-            "服务运行中 {}，可见设备数 {}，已连接数 {}",
-            result["service_running"].as_bool().unwrap(),
-            projected.len(),
-            projected.iter().filter(|device| device.connected()).count()
-        );
-    }
-
     #[tokio::test]
     async fn same_user_socket_rejects_write_commands_and_allows_readonly_diagnostics_and_activate()
     {

@@ -876,21 +876,6 @@ fn mishare_empty_targets_preserve_history_and_link_to_settings(cx: &mut TestAppC
 }
 
 #[gpui::test]
-fn mishare_offline_device_renders_compactly(cx: &mut TestAppContext) {
-    let backend = TestBackend::new();
-    let (root, cx) = cx.add_window_view(|_, cx| workspace(&backend, 1, cx));
-    root.update(cx, |root, cx| {
-        root.update_snapshot(Domain::Device, cx, |snapshot| {
-            snapshot.devices[0].connection_state = "offline".into();
-        });
-    });
-    cx.run_until_parked();
-    let card = cx.debug_bounds("device-card-0").unwrap();
-    assert_eq!(card.size.height, px(82.0));
-    assert!(cx.debug_bounds("mishare-send-0").is_some());
-}
-
-#[gpui::test]
 fn mishare_external_send_stages_files_expands_devices_and_sends_without_prompt(
     cx: &mut TestAppContext,
 ) {

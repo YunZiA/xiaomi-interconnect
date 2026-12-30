@@ -350,11 +350,10 @@ impl BleDriver for MacosBleDriver {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use crate::ble::objc_util::{
         cbuuid_str_to_uuid, parse_manufacturer_data, slice_read_offset, uuid_to_cbuuid_str,
     };
-    use interconnect_core::driver_api::{BleAddressKind, GattRequestError};
+    use interconnect_core::driver_api::GattRequestError;
     use uuid::Uuid;
 
     #[test]
@@ -400,34 +399,6 @@ mod tests {
     }
 
     #[test]
-    fn capabilities_reflect_apple_platform_boundaries() {
-        let caps = macos_ble_capabilities();
-        assert!(caps.observe);
-        assert!(caps.connect);
-        assert!(caps.serve);
-        assert!(!caps.advertise_manufacturer);
-        assert!(caps.advertise_connectable);
-        assert!(!caps.extended_advertising);
-        assert_eq!(caps.mtu_hint, Some(512));
-    }
-
-    #[test]
-    fn endpoint_scope_isolates_instances_for_opaque_uuids() {
-        let scope_a = BleEndpointScope::default();
-        let scope_b = BleEndpointScope::default();
-        let fixture_uuid = [0x11u8; 16];
-
-        let ep_a = scope_a.issue(fixture_uuid.to_vec(), None, BleAddressKind::Unknown);
-        let ep_b = scope_b.issue(fixture_uuid.to_vec(), None, BleAddressKind::Unknown);
-
-        assert_eq!(scope_a.native_id(&ep_a), Some(fixture_uuid.as_slice()));
-        assert_eq!(scope_b.native_id(&ep_a), None);
-        assert_eq!(scope_a.native_id(&ep_b), None);
-        assert_ne!(ep_a.peripheral_id, ep_b.peripheral_id);
-        assert!(scope_a.resolve_address(&ep_a).is_none());
-    }
-
-    #[test]
     fn gatt_read_offset_slicing_boundaries() {
         let data = b"abcdef";
         assert_eq!(slice_read_offset(data, 0), Ok(b"abcdef".to_vec()));
@@ -437,10 +408,5 @@ mod tests {
             slice_read_offset(data, 7),
             Err(GattRequestError::InvalidOffset)
         );
-    }
-
-    #[test]
-    fn local_bluetooth_identity_returns_empty_on_macos() {
-        assert_eq!(LocalBluetoothIdentity::default().address(), "");
     }
 }

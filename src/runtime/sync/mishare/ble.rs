@@ -1,6 +1,6 @@
 //! 通过已准入的 GATT 端点协商互传。直连优先和 WLAN 不可用后的蓝牙回退共享同一次会话入口。
 
-use super::{permits_medium_fallback, DeviceMode, OutboundFile, Runtime, StopToken};
+use super::{permits_medium_fallback, Business, DeviceMode, OutboundFile, Runtime, StopToken};
 use crate::host::logging::{FallbackRoute, Reason, Stage, Timer};
 use crate::runtime::sync::ble_credentials::BleBusinessCredentials;
 use crate::services::file_transfer::{
@@ -37,6 +37,12 @@ impl Runtime {
     ) -> Result<DirectSend, &'static str> {
         if mode != self.device_mode() {
             return Err("设备身份已变更，请重新选择直连设备");
+        }
+        if !self.owns_business(Business::Send) {
+            return Err("副身份发送仅支持同账号局域网互传");
+        }
+        if mode == DeviceMode::OtherPc {
+            return Err("其他电脑身份仅支持同账号局域网互传");
         }
         if self.wifi_direct_mode() == crate::host::device_profile::WifiDirectMode::LanOnly {
             return Err("当前仅使用局域网，请在网络与直连设置中选择智能连接");
@@ -96,7 +102,8 @@ impl OutboundFile<'_> {
     /// 用户要求本批只走直连。已认证的 WLAN 仅用于核对身份，不发起 WLAN 或蓝牙文件请求。
     pub(super) fn send_direct(&self, request: &DirectSend) -> Result<&'static str> {
         let policy = &request.policy;
-        ensure!(!self.cancelled() && policy.service_upgrade_allowed(self.mode.mishare().target, false),
+        ensure!(self.runtime.owns_business(Business::Send) && !self.cancelled()
+            && policy.service_upgrade_allowed(self.mode.mishare().target, false),
             "互传直连许可已撤销");
         ensure!(!policy.has_active_p2p_association() && !policy.is_p2p_handshaking(), "其他直连任务正在使用无线网卡");
         let identity = self.runtime.resolve_sdk_identity(self.target_id);
@@ -140,6 +147,8 @@ impl OutboundFile<'_> {
         &self, policy: &P2pPolicy, peer_did: Option<&str>, fallback: Option<(FallbackRoute, Reason)>,
     ) -> Result<Option<&'static str>> {
         let runtime = self.runtime;
+        ensure!(runtime.owns_business(Business::Send) && self.mode != DeviceMode::OtherPc,
+            "当前发送身份不支持蓝牙协商");
         let Some(endpoint) = runtime.admitted_ble_route_endpoint(self.target_id) else { return Ok(None) };
         let Some(adapter) = runtime.ble_central() else { return Ok(None) };
         let cancel = || self.cancelled() || (policy.requires_p2p_data()

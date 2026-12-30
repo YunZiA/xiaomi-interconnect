@@ -813,21 +813,17 @@ mod undo_tests {
         assert_eq!(text, "A电脑B");
         assert_eq!(selection, 1..7);
         assert!(!reversed);
-    }
 
-    #[test]
-    fn undo_removes_inserted_text() {
-        let entry = UndoEntry {
+        let inserted = UndoEntry {
             rich: None,
             replaced_range: 1..4,
             previous_text: String::new(),
             previous_selection: 1..1,
             selection_reversed: false,
         };
-
-        let (text, selection, _) = entry.restore("AabcB");
-        assert_eq!(text, "AB");
-        assert_eq!(selection, 1..1);
+        let (removed_text, removed_selection, _) = inserted.restore("AabcB");
+        assert_eq!(removed_text, "AB");
+        assert_eq!(removed_selection, 1..1);
     }
 }
 

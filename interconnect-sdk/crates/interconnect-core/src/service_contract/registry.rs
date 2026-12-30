@@ -41,6 +41,9 @@ pub struct WlanChannelProfile {
     pub app_id: Option<String>,
     pub platform_type: u32,
     pub proxy_conn_type: u32,
+    /// 只允许这些完整的 WLAN 线路服务名。空列表沿用注册表的别名匹配。
+    /// 规范名称仍用于内部路由和租约，不能替代对端报文中的完整名称。
+    pub allowed_wire_services: Vec<String>,
     pub allowed_wire_trust_levels: Vec<u32>,
     pub default_wire_trust: u32,
     /// 线路 SyncInfo/Request 的回传超时值（毫秒），不改变本地协商资源上限。
@@ -73,6 +76,7 @@ impl Default for WlanChannelProfile {
             app_id: None,
             platform_type: 1,
             proxy_conn_type: 2,
+            allowed_wire_services: Vec::new(),
             allowed_wire_trust_levels: vec![0x10],
             default_wire_trust: 0x10,
             wire_timeout_ms: 10_000,
@@ -90,6 +94,10 @@ impl Default for WlanChannelProfile {
 }
 
 impl WlanChannelProfile {
+    pub(crate) fn permits_wire_service(&self, service: &str) -> bool {
+        self.allowed_wire_services.is_empty() || self.allowed_wire_services.iter().any(|name| name == service)
+    }
+
     pub(crate) fn wire_trust(&self, requested: Option<u32>) -> Result<u32> {
         let trust = requested.unwrap_or(self.default_wire_trust);
         ensure!(self.allowed_wire_trust_levels.contains(&trust), "未登记的 WLAN 线路信任值");
@@ -151,6 +159,7 @@ pub trait StreamChannelHandler: Send + Sync + 'static {
     fn on_stream(&self, ctx: StreamContext, stream: EncryptedChannelStream<'_>) -> Result<()>;
 }
 
+#[derive(Clone)]
 enum RegisteredHandler {
     Rpc(Arc<dyn RpcChannelHandler>),
     Stream(Arc<dyn StreamChannelHandler>),
@@ -199,6 +208,16 @@ impl Default for ServiceRegistry {
 }
 
 impl ServiceRegistry {
+    /// 复用业务处理器，目标引擎独立持有启停状态、线路策略与发送租约。
+    /// 调用者需显式选择服务并决定是否开启，避免继承另一身份的准入状态。
+    pub fn register_shared_handler(&self, source: &Self, name: &str, enabled: bool) -> Result<()> {
+        let entry = source.lookup(name).ok_or_else(|| anyhow::anyhow!("未注册的业务服务 {name}"))?;
+        let profile = entry.wlan_profile.read()?.clone();
+        self.register(entry.spec.clone(), entry.handler.clone())?;
+        self.set_wlan_profile(name, profile)?;
+        self.set_enabled(name, enabled)
+    }
+
     /// 注册一条 RPC 逻辑服务；违反命名、超时、扩展长度或裸名称冲突规则时返回错误。
     pub fn register_rpc(&self, spec: ServiceSpec, handler: Arc<dyn RpcChannelHandler>) -> Result<()> {
         self.register(spec, RegisteredHandler::Rpc(handler))
@@ -261,6 +280,13 @@ impl ServiceRegistry {
     /// 注册服务的 WLAN 线路差异；只接受明确支持的信任值，不改变实际认证等级。
     pub fn set_wlan_profile(&self, service: &str, profile: WlanChannelProfile) -> Result<()> {
         let entry = self.lookup(service).ok_or_else(|| anyhow::anyhow!("服务未注册: {service}"))?;
+        let registered_wire_name = |wire: &str| {
+            wire.split_once(':').is_some_and(|(package, name)| {
+                !package.trim().is_empty() && !name.trim().is_empty() && !name.contains(':')
+            }) && self.lookup(wire).is_some_and(|target| Arc::ptr_eq(&target, &entry))
+        };
+        ensure!(profile.allowed_wire_services.iter().all(|wire| registered_wire_name(wire)),
+            "WLAN 线路名必须是当前服务已注册的完整名称");
         ensure!(profile.allowed_wire_trust_levels.iter().all(|trust| matches!(trust, 0x10 | 0x28 | 0x30)),
             "不支持的 WLAN 线路信任值");
         profile.wire_trust(None)?;
@@ -274,9 +300,7 @@ impl ServiceRegistry {
         );
         if let Some(probe) = &profile.lan_fallback_probe_wire_service {
             ensure!(
-                probe.split_once(':').is_some_and(|(package, name)| {
-                    !package.trim().is_empty() && !name.trim().is_empty() && !name.contains(':')
-                }) && self.lookup(probe).is_some_and(|target| Arc::ptr_eq(&target, &entry)),
+                registered_wire_name(probe) && profile.permits_wire_service(probe),
                 "WLAN 同网回退试探必须指定当前服务的完整线路名"
             );
         }
@@ -291,6 +315,11 @@ impl ServiceRegistry {
     pub fn wlan_profile(&self, service: &str) -> Option<WlanChannelProfile> {
         self.lookup(service)
             .and_then(|entry| entry.wlan_profile.read().ok().map(|profile| profile.clone()))
+    }
+
+    /// 收发线路上的服务名在归一化前校验，避免同一裸名称的其他包借用业务注册。
+    pub(crate) fn wlan_wire_profile(&self, service: &str) -> Option<WlanChannelProfile> {
+        self.wlan_profile(service).filter(|profile| profile.permits_wire_service(service))
     }
 
     /// 返回已注册服务的通道类型（`Rpc` 或 `Stream`）；未注册时返回 `None`。

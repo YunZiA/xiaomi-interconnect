@@ -92,26 +92,37 @@ impl RpcChannelHandler for NativeMirrorChannel {
                 started = Some(now);
                 if outbound && !bootstrapped {
                     bootstrapped = true;
-                    // `open_native_mirror_cast` 已在邮箱首条写入 OpenMirrorScreen；
-                    // 紧随其后补齐信任查询、接收端握手（含设备名）与屏幕参数，同一租约仅发一次。
-                    for frame in service.build_sink_bootstrap_frames() {
-                        let _ = sender.send(frame);
+                    // 显式解锁冷启动已由 `unlock_phone` 按序先发 `Handshake` 再发 `StatusAction(event_mode=1)`，
+                    // 此处只补发屏幕参数，避免重复下发握手与被动 `StatusAction(event_mode=0)` 引发手机端状态冲突。
+                    if service.unlock_request_pending(&peer) {
+                        let _ = sender.send(service.build_sink_sync_screen_frame());
+                    } else {
+                        // `open_native_mirror_cast` 已在邮箱首条写入 OpenMirrorScreen；
+                        // 紧随其后先发送接收端握手（含设备名），再补齐信任查询与屏幕参数，
+                        // 同一租约仅发一次。
+                        for frame in service.build_sink_bootstrap_frames() {
+                            let _ = sender.send(frame);
+                        }
                     }
                 }
                 return Ok(Vec::new());
             };
             let lease = sender.lease_id().key();
             let pending = service.poll_relay(&peer, lease);
-            let in_use = pending || cast.lease_active(&peer, lease);
-            let stop_requested = cast.is_stop_requested_for(&peer)
-                || owner
-                    .operation
-                    .as_ref()
-                    .is_some_and(|operation| operation.is_stopped())
-                || !in_use
-                    && peer_ip
-                        .as_deref()
-                        .is_some_and(|ip| cast.is_stop_requested_for(ip));
+            // 显式解锁可能紧接着投屏停止到达。请求存活期间仍须让原信令租约
+            // 排空 Trust/Auth 帧，不能因旧投屏操作已撤销而提前关闭通道。
+            let unlock_pending = service.unlock_request_pending(&peer);
+            let in_use = pending || unlock_pending || cast.lease_active(&peer, lease);
+            let stop_requested = !unlock_pending
+                && (cast.is_stop_requested_for(&peer)
+                    || owner
+                        .operation
+                        .as_ref()
+                        .is_some_and(|operation| operation.is_stopped())
+                    || !in_use
+                        && peer_ip
+                            .as_deref()
+                            .is_some_and(|ip| cast.is_stop_requested_for(ip)));
             if closing && (!in_use || stop_requested) {
                 sender.close();
                 return Ok(Vec::new());
@@ -258,7 +269,7 @@ pub(crate) fn configure_wlan_profile(
                 );
             }
         }
-        DeviceMode::MacBook => {}
+        DeviceMode::MacBook | DeviceMode::OtherPc => {}
         // 平板沿用电脑证书；协议契约保留直连能力，实际入组由宿主策略动态判定。
         DeviceMode::XiaomiPad => {
             profile.accept_p2p_upgrade_fallback = true;
@@ -787,14 +798,13 @@ mod tests {
         };
         let mut poll = handler.worker_poll(&ctx).unwrap();
 
-        // 首轮 `worker_poll` 在 OpenMirrorScreen 之后依次入队 Trust、Handshake（含设备名）与 SYNC_SCREEN_INFO。
+        // 首轮 `worker_poll` 在 OpenMirrorScreen 之后先登记 Handshake（含设备名），
+        // 再入队 Trust 查询与 SYNC_SCREEN_INFO。
         assert!(poll().unwrap().is_empty());
         let pending = route.take_pending();
         assert_eq!(pending.len(), 4);
         assert_eq!(pending[0], b"fixture-open-screen");
-        let trust_frames = MirrorCastMessage::decode_all(&pending[1]).unwrap();
-        assert!(matches!(trust_frames.as_slice(), [MirrorCastMessage::Trust(_)]));
-        let handshake_frames = MirrorCastMessage::decode_all(&pending[2]).unwrap();
+        let handshake_frames = MirrorCastMessage::decode_all(&pending[1]).unwrap();
         match handshake_frames.as_slice() {
             [MirrorCastMessage::Handshake(hs)] => {
                 assert_eq!(hs.device_id, "FIXTUREPC");
@@ -803,6 +813,8 @@ mod tests {
             }
             other => panic!("期望 Handshake 帧，实际收到: {other:?}"),
         }
+        let trust_frames = MirrorCastMessage::decode_all(&pending[2]).unwrap();
+        assert!(matches!(trust_frames.as_slice(), [MirrorCastMessage::Trust(_)]));
         let sync_frames = MirrorCastMessage::decode_all(&pending[3]).unwrap();
         assert!(matches!(
             sync_frames.as_slice(),
@@ -986,5 +998,59 @@ mod tests {
         assert!(!service.has_session_for(&id));
         assert!(!service.has_live_signaling_lease_for(&id));
         assert!(service.screen_config(&id, 0).is_none());
+    }
+
+    #[test]
+    fn unlock_payload_reuses_active_signaling_lease_without_opening_route() {
+        let service = Arc::new(MirrorCastChannelService::new("FIXTURE_PC", "测试电脑"));
+        let routes = PluginRoutes::default();
+        let peer =
+            PeerIdentity::from_authenticated(Some("F5F6F7F8"), "fixture-unlock-route", None).unwrap();
+        let id = peer.short_id.to_string();
+        let (route, ctx) = fixture_context(&routes, &peer);
+
+        assert!(service
+            .send_on_active_signaling(&id, vec![1, 2, 3])
+            .is_none());
+        assert!(service.bind_signaling_lease(&id, &ctx.sender));
+
+        let receipt = service
+            .send_on_active_signaling(&id, vec![4, 5, 6])
+            .expect("存活信令租约应可复用")
+            .expect("载荷应进入当前租约邮箱");
+        assert_eq!(route.take_pending(), vec![vec![4, 5, 6]]);
+        assert!(receipt.snapshot().state.is_terminal());
+        assert!(ctx.sender.is_open());
+
+        ctx.sender.close();
+        assert!(service
+            .send_on_active_signaling(&id, vec![7])
+            .is_none());
+    }
+
+    #[test]
+    fn stopped_cast_keeps_signaling_worker_alive_for_pending_unlock() {
+        let cast = Arc::new(CastSession::new());
+        let service = Arc::new(MirrorCastChannelService::new("FIXTURE_PC", "测试电脑"));
+        let handler = NativeMirrorChannel {
+            cast: cast.clone(),
+            service: service.clone(),
+        };
+        let routes = PluginRoutes::default();
+        let peer =
+            PeerIdentity::from_authenticated(Some("F9FAFBFC"), "fixture-unlock-stop", None).unwrap();
+        let id = peer.short_id.to_string();
+        let (_route, ctx) = fixture_context(&routes, &peer);
+        assert!(service.begin_unlock_request(&id, 42));
+
+        let operation = cast.begin_operation(&[&id], &interconnect_core::driver_api::StopToken::default());
+        cast.stop_device(&id);
+        assert!(operation.is_stopped());
+        assert!(ctx.sender.is_open());
+
+        let mut poll = handler.worker_poll(&ctx).expect("应创建信令工作者");
+        assert!(poll().unwrap().is_empty());
+        assert!(poll().unwrap().is_empty());
+        assert!(ctx.sender.is_open());
     }
 }

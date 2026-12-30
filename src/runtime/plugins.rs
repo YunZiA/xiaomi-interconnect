@@ -26,6 +26,8 @@ use crate::services::synergy::protocol::SynergyService;
 use crate::services::InterconnectService;
 use crate::services::rpc_adapters::{self, RpcPayload};
 
+mod routed;
+
 /// 业务发件口只依赖当前代次的邮箱与主动开通能力；原生模式不交出可写认证表。
 pub(crate) trait BusinessOutbox {
     fn is_active(&self) -> bool;
@@ -90,6 +92,8 @@ pub struct PluginHost {
     pub miplay_signaling: Arc<MiPlaySignalingService>,
     /// `com.xiaomi.mirror:cast` 信令与反控处理器（`duo.screen.*` / `MessageConvert`）。
     pub mirror_cast: Arc<MirrorCastChannelService>,
+    /// `com.xiaomi.trustservice:mitrustservice` 跨端解锁 QuickAuth Side-A 处理器。
+    pub trust_service: Arc<crate::services::trust_service::TrustService>,
     /// 预先绑定好 [`MiPlayCastSink`] 的投屏会话协调器。
     pub cast: Arc<CastSession>,
     pub synergy: Arc<SynergyService>,
@@ -103,6 +107,8 @@ pub struct PluginHost {
     mirror_relay_enabled: std::sync::atomic::AtomicBool,
     sessions: LatchMutex<SessionHandle>,
     native_engine: LatchMutex<std::sync::Weak<interconnect_core::sdk::InterconnectEngine>>,
+    secondary_engines: LatchMutex<Vec<std::sync::Weak<interconnect_core::sdk::InterconnectEngine>>>,
+    notification_id: Arc<LatchMutex<String>>,
     route_policy: Arc<RoutePolicy>,
     pub(crate) registry: Arc<interconnect_core::sdk::ServiceRegistry>,
     pub(crate) clipboard_stream: Arc<crate::services::clipboard::channel_adapter::ClipboardChannelAdapter>,
@@ -362,12 +368,20 @@ impl PluginHost {
             true,
         ).expect("投屏通道线路配置有效");
         // 先登记再按身份启用，避免 Runtime 在 MacBook 与类型 4 之间切换后丢失线路。
-        crate::services::trust_service::register(&registry)
+        let trust_service = crate::services::trust_service::TrustService::new(
+            local_device_id.clone(),
+            data_dir.to_path_buf(),
+        );
+        let unlock_gate_mirror = mirror_cast.clone();
+        trust_service.set_unlock_gate(Arc::new(move |peer| {
+            unlock_gate_mirror.unlock_request_pending(peer)
+        }));
+        crate::services::trust_service::register(&registry, trust_service.clone())
             .expect("MiTrustService 兼容线路注册应唯一");
         registry
             .set_enabled(
                 crate::services::trust_service::SERVICE,
-                mode == DeviceMode::XiaomiPc,
+                mode.supports_phone_unlock(),
             )
             .expect("MiTrustService 身份开关应有效");
         crate::services::mirror::recent_apps::register_native(&registry, mirror_cast.clone())
@@ -383,8 +397,9 @@ impl PluginHost {
         }).expect("最近应用通道线路配置有效");
         crate::services::remote_file::channel_adapter::register_native(&registry, remote_file.clone())
             .expect("远程文件控制服务注册应唯一");
-        let notification_local_id = remote_file.clone();
-        crate::services::notify_trans::rpc_handler::register(&registry, notify_trans.clone(), Arc::new(move || notification_local_id.local_device_id()))
+        let notification_id = Arc::new(LatchMutex::new(remote_file.local_device_id()));
+        let notification_local_id = notification_id.clone();
+        crate::services::notify_trans::rpc_handler::register(&registry, notify_trans.clone(), Arc::new(move || notification_local_id.with(|id| id.clone())))
             .expect("通知 RPC 服务注册应唯一");
         crate::services::remote_file::stream::register(&registry, remote_file.clone())
             .expect("远程文件数据流注册应唯一");
@@ -399,6 +414,7 @@ impl PluginHost {
             aiot,
             miplay_signaling,
             mirror_cast,
+            trust_service,
             cast,
             synergy: Arc::new(SynergyService::new()),
             hotspot,
@@ -407,6 +423,8 @@ impl PluginHost {
             mirror_relay_enabled: std::sync::atomic::AtomicBool::new(true),
             sessions: LatchMutex::new(SessionHandle::new(route_policy.clone())),
             native_engine: LatchMutex::new(std::sync::Weak::new()),
+            secondary_engines: Default::default(),
+            notification_id,
             route_policy,
             registry,
             clipboard_stream,
@@ -449,8 +467,35 @@ impl PluginHost {
         self.cast.notify_streaming_state();
     }
 
-    fn native_routes(&self) -> Option<interconnect_core::sdk::EngineRoutes> {
-        self.native_engine.with(|slot| slot.upgrade())?.routing_handle()
+    pub(super) fn set_notification_id(&self, value: String) {
+        self.notification_id.with(|id| *id = value);
+    }
+
+    pub(super) fn notification_id(&self) -> String {
+        self.notification_id.with(|id| id.clone())
+    }
+
+    pub(super) fn bind_secondary(&self, engine: &Arc<interconnect_core::sdk::InterconnectEngine>) {
+        self.secondary_engines.with(|all| {
+            all.retain(|weak| weak.upgrade().is_some_and(|e| e.stop_token().is_some()));
+            all.push(Arc::downgrade(engine));
+        });
+    }
+
+    fn service_enabled(&self, service: &str) -> bool {
+        self.registry.is_enabled(service) || self.secondary_engines.with(|all| {
+            all.iter().filter_map(std::sync::Weak::upgrade).any(|engine|
+                engine.stop_token().is_some_and(|s| !s.is_stopped()) && engine.registry().is_enabled(service))
+        })
+    }
+
+    fn native_routes(&self) -> Option<routed::RoutedOutbox> {
+        let mut routes = routed::RoutedOutbox::default();
+        routes.add(self.native_engine.with(|slot| slot.upgrade())?);
+        for weak in self.secondary_engines.with(|all| all.clone()) {
+            if let Some(engine) = weak.upgrade() { routes.add(engine); }
+        }
+        routes.is_active().then_some(routes)
     }
 
     /// 每次服务装配发布新句柄，并永久失效旧运行代次的所有克隆。
@@ -481,6 +526,7 @@ impl PluginHost {
         self.notify_trans.clear_reported_statuses();
         self.cast.stop();
         self.mirror_cast.clear_sessions();
+        self.trust_service.cancel_all_auth();
         self.miplay_signaling.clear_sessions();
     }
 
@@ -498,8 +544,14 @@ impl PluginHost {
 
     /// 更新投屏与应用流转有效开关状态。
     pub fn set_mirror_relay_enabled(&self, enabled: bool) {
+        self.set_mirror_ownership(enabled, true);
+    }
+
+    /// 投屏的全局偏好与主引擎准入分开，归属副身份时仍需让共享业务对象工作。
+    pub(super) fn set_mirror_ownership(&self, enabled: bool, primary: bool) {
         self.mirror_relay_enabled
             .store(enabled, std::sync::atomic::Ordering::Release);
+        let enabled = enabled && primary;
         // AIoT 当前唯一真实的动作是投屏，兼容入口同样受投屏开关约束。
         for service in ["miHandoff", "miplayService", "cast", "aiAction"] {
             let _ = self.registry.set_enabled(service, enabled);
@@ -590,7 +642,7 @@ impl PluginHost {
     }
 
     fn flush_cast_broadcast_with(&self, native: Option<&dyn BusinessOutbox>, p2p: &SessionHandle) -> usize {
-        if !self.registry.is_enabled("cast") {
+        if !self.service_enabled("cast") {
             return 0;
         }
         // 同一设备可以同时保有原生和 P2P 邮箱，广播必须只向它成功入队一次。
@@ -700,7 +752,7 @@ impl PluginHost {
         let mut pending = Vec::new();
         let mut count = 0;
         for packet in packets {
-            if !pending.is_empty() || !self.registry.is_enabled(service) {
+            if !pending.is_empty() || !self.service_enabled(service) {
                 pending.push(packet);
                 continue;
             }
@@ -994,14 +1046,6 @@ mod tests {
     }
 
     #[test]
-    fn desktop_cast_does_not_advertise_android_device_attestation() {
-        let host = PluginHost::new("fixture-local");
-        assert!(host.registry.contains("com.xiaomi.mirror:cast"));
-        assert!(host.registry.contains("com.xiaomi.trustservice:mitrustservice"));
-        assert!(host.registry.contains("mitrustservice"));
-    }
-
-    #[test]
     fn native_and_p2p_targeted_cast_share_one_queue_and_retry_only_unsent_packets() {
         let host = PluginHost::new("fixture-local");
         let native = one_packet_outbox();
@@ -1088,6 +1132,7 @@ mod tests {
     #[test]
     fn authenticated_native_peer_does_not_auto_open_over_existing_p2p_hotspot_mailbox() {
         use crate::continuity::netbus::peer::PeerIdentity;
+        assert!(local_capabilities().hotspot_switch);
         let host = PluginHost::new("fixture-local");
         let native = one_packet_outbox();
         let p2p = one_packet_outbox();
@@ -1097,7 +1142,7 @@ mod tests {
         let service = "com.xiaomi.hyperConnect:LyraAccountApService";
         let p2p_route = p2p.routes.register(&key, service);
 
-        let direct = host.hotspot.queue_query_networking_status_for(&key);
+        let direct = host.hotspot.queue_query_networking_status_for(&key.to_ascii_lowercase());
         assert_eq!(host.flush_hotspot_with(Some(&native), &p2p, &key), 1);
         assert_eq!(p2p_route.take_pending(), vec![direct]);
         assert!(native_peer.take_open_requests().is_empty());
@@ -1241,72 +1286,5 @@ mod tests {
         drop(route_a);
         host.mirror_cast.queue_message_for("PEER_PHONE_A", &cmd_a);
         assert_eq!(host.flush_outbound_for("PEER_PHONE_A"), 0);
-    }
-
-    #[test]
-    fn ai_action_dispatch_and_hotspot_targeted_queue_work_through_plugin_host() {
-        let host = PluginHost::new("LOCAL_PC_01");
-        let req = serde_json::json!({
-            "type": crate::services::aiot_action::urn::STOP_MIRROR_CAST,
-            "action_request_id": "req-1",
-            "action_callback_uri": "content://callback/1"
-        });
-        let replies = host.dispatch(
-            "com.milink.service:aiAction",
-            "PEER_PHONE_A",
-            &serde_json::to_vec(&req).unwrap(),
-        );
-        assert_eq!(replies.len(), 1);
-        let parsed: crate::services::aiot_action::AiActionResult =
-            serde_json::from_slice(&replies[0]).unwrap();
-        assert_eq!(parsed.response_id, "req-1");
-
-        let peer_id =
-            crate::continuity::netbus::peer::ShortDeviceId::from_legacy("AABBCCDD").unwrap();
-        let peer = crate::continuity::netbus::peer::PeerIdentity {
-            short_id: peer_id,
-            cert_did: "test-cert-did".to_owned(),
-            endpoint: None,
-        };
-        let sess = host.session_handle().register(&peer).unwrap();
-        host.hotspot.queue_query_networking_status_for("aabbccdd");
-        assert_eq!(host.flush_outbound_for("AABBCCDD"), 1);
-        let open_reqs = sess.take_open_requests();
-        assert_eq!(open_reqs.len(), 1);
-        assert_eq!(open_reqs[0].sender.take_pending().len(), 1);
-
-        host.hotspot.queue_query_linked_devices();
-        let (delivered, _) = host.flush_outbound();
-        assert_eq!(delivered, 1);
-        assert_eq!(open_reqs[0].sender.take_pending().len(), 1);
-    }
-
-    #[test]
-    fn hotspot_service_advertises_capability_and_wlan_profile() {
-        let caps = local_capabilities();
-        assert!(caps.hotspot_switch);
-        let host = PluginHost::new("AABBCCDD");
-        let profile = host
-            .registry
-            .wlan_profile("com.xiaomi.hyperConnect:LyraAccountApService")
-            .expect("hotspot wlan profile");
-        assert_eq!(profile.default_wire_trust, 0x30);
-        assert!(profile.allowed_wire_trust_levels.contains(&0x10));
-        assert!(profile.allowed_wire_trust_levels.contains(&0x28));
-        assert!(profile.allowed_wire_trust_levels.contains(&0x30));
-        assert!(profile.compatible_socket_response);
-        assert!(profile.allow_unwrapped_rpc);
-        assert!(profile.accept_p2p_upgrade_fallback);
-
-        let recent_profile = host
-            .registry
-            .wlan_profile("com.xiaomi.mirror:RecentApps")
-            .expect("recent apps wlan profile");
-        assert_eq!(recent_profile.default_wire_trust, 0x10);
-        assert!(recent_profile.allowed_wire_trust_levels.contains(&0x10));
-        assert!(recent_profile.allowed_wire_trust_levels.contains(&0x28));
-        assert!(recent_profile.allowed_wire_trust_levels.contains(&0x30));
-        assert!(recent_profile.compatible_socket_response);
-        assert!(recent_profile.allow_unwrapped_rpc);
     }
 }

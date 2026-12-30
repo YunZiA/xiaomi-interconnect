@@ -145,7 +145,7 @@ impl Upgrade {
             }
             if let Some(query) = &upgrade.server_query {
                 if policy.allow_host_autonomous_go(&pending.request.service_name, false)
-                    && query.can_be_client
+                    && query.can_be_client_enabled()
                 {
                     return Ok(None);
                 }

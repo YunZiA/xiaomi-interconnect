@@ -33,6 +33,8 @@ JSON v1 控制面（`src/runtime/control_plane/mod.rs` 中的 `dispatch_daemon_r
 | `plugin.capabilities` | 2s | `{}` | 网卡、地址、属性、支持的业务服务及当前 BLE 角色状态（`ble`） |
 | `ui.full_snapshot` | ~2s | `{}` | `service.snapshot` + 剪贴板历史、互传进度、通知历史与流转状态、设备档案、响铃/投屏/热点状态与偏好设置 |
 
+单独使用[其他电脑主身份](modules/15_other_pc_identity.md)时，`service.capabilities` 仅列出该身份支持的功能。`plugin.capabilities.services` 列出当前已启用的完整线路名，互传的两个服务名分别列出。关闭剪贴板同步后，剪贴板服务从该列表移除。使用[自定义分配](modules/16_identity_routing.md)时，服务列表和能力位合并主身份与当前在线的副身份，重复的线路名仅列一次。
+
 `ui.full_snapshot.history` 会按 `source_device_id` 精确匹配设备列表及本地已知设备信息，补全缺失或 BLE 占位来源名。已有的非占位名称保持不变；找不到对应设备时保留原值，读取不会改写历史数据库。
 
 完整快照的 `transfers` 中每条记录是一个 `TransferProgress`：
@@ -149,10 +151,12 @@ Windows 上 `discoverable` / `pairable` 恒为 `false`（WinRT 无对应可读�
 | `preference` | `MISHARE_P2P` 的值：`auto`（默认；确认对端在同一局域网时保持 WLAN、不声明 P2P）/ `always`（后端可用时强制声明并升级）/ `never`（不声明或接受 P2P；手机仍可能按缓存询问） |
 | `lan_peer` | 最近 2 分钟内是否确认过有小米设备与本机在同一局域网（mDNS / 同网段 KCP 端点 / 已认证路由） |
 | `lan_wifi` | 本机是否已关联某个 Wi-Fi 热点（仅诊断展示，不参与 `auto` 判定） |
-| `wifi_mac` / `wifi_frequency` | 本机无线网卡地址与当前确认频率（MHz）；`0` 表示 Windows BSS 表无法确认，也用于 `ConnectMediumClientConfig` |
-| `winrt_p2p` | `Windows.Devices.WiFiDirect` 是否可枚举；后台探测，未完成时为 `false` |
+| `wifi_mac` / `wifi_frequency` | 本机无线网卡地址与当前确认频率（MHz）；Windows 优先通过免位置权限的 `wlan_intf_opcode_realtime_connection_quality`（回退 `wlan_intf_opcode_channel_number`）查询，`0` 表示无法确认，也用于 `ConnectMediumClientConfig` |
+| `winrt_p2p` | 反映 Windows `host_autonomous_go` 能力（`WiFiDirectAdvertisementPublisher`），不再启动后台 `FindAllAsyncAqsFilter` 枚举 |
 | `joins` / `failures` | 进程内 P2P 加入尝试次数与失败次数 |
 | `last_join` | 最近一次加入记录：`ssid`、`result`（`ok`/`scan_miss`/`auth_failed`/`connect_timeout`/`no_dhcp_lease`/`aborted`）、`elapsed_ms`、`error`、`at_ms`；从未尝试为 `null` |
+
+Windows 在后台刷新与主动路径（直连协商、热点入网、无线网卡自检）均零位置权限 API 调用：统一使用 `GetConnectedSsid()`、`WlanRegisterNotification(ACM)` 以及 `wlan_intf_opcode_realtime_connection_quality`（回退 `wlan_intf_opcode_channel_number`），不调用 `WlanScan`、`WlanGetAvailableNetworkList`、`WlanGetNetworkBssList` 或 `wlan_intf_opcode_current_connection`。
 
 `state != ready` 时相关业务继续走 WLAN，客户端不应把它当错误。
 `state=ready` 仅说明 Windows `wlanapi` 或 Linux `nmcli` 接入后端可调用；手机 GO 组关联、DHCP 与 P2P KCP 重连需另外用真机验证。Windows 的成功路径当前仍待验证。

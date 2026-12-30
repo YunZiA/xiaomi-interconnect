@@ -34,7 +34,7 @@ mod tests {
 
     #[test]
     fn macbook_advertises_only_native_share_and_preserves_shared_switches() {
-        let pc = super::super::linux_pc_business_services_for(false, true, false);
+        let pc = super::super::linux_pc_business_services_for(false, true, true);
         let native = services(pc.clone(), true);
         let app = DeviceMode::MacBook.mishare().app_id;
         for name in ["miLyraShare", "miLyraShareTransfer", "miShareBasic"] {
@@ -43,7 +43,7 @@ mod tests {
         assert!(!native.iter().any(|s| s.package_name == "pcmanager" || s.service_name == "NotificationTrans"));
         assert_eq!(native.iter().find(|s| s.service_name == "miLyraShare").unwrap().service_data, [0,0,0,0,0,0,0,1]);
         assert!(native.iter().any(|s| s.service_name == "universalClipboard" && s.package_name == "com.milink.service"));
-        for name in ["cast", "miplayService", "LyraAccountApService", "shared_channel"] {
+        for name in ["cast", "miplayService", "LyraAccountApService", "shared_channel", "mitrustservice"] {
             assert!(native.iter().any(|s| s.service_name == name));
         }
         assert!(!services(pc, false).iter().any(|s| s.service_name.eq_ignore_ascii_case("universalClipboard")));

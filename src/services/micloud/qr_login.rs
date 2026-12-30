@@ -1269,11 +1269,8 @@ mod tests {
                 interval: Duration::from_secs(30)
             }
         );
-    }
 
-    #[test]
-    fn timeout_and_time_interval_sl_fallback_and_priority() {
-        // timeout 与 timeInterval 缺省时回退到 slTimeout / slTimeInterval
+        // timeout 与 timeInterval 缺省或为 0 时回退到 slTimeout / slTimeInterval；非零值优先。
         let absent_fallback = parse_qr_create_response(
             PRIMARY_SID,
             200,
@@ -1288,7 +1285,6 @@ mod tests {
             }
         );
 
-        // timeout 与 timeInterval 为 0 时同样回退到 slTimeout / slTimeInterval
         let zero_fallback = parse_qr_create_response(
             PRIMARY_SID,
             200,
@@ -1303,7 +1299,6 @@ mod tests {
             }
         );
 
-        // 非零 timeout / timeInterval 优先于 slTimeout / slTimeInterval
         let primary_wins = parse_qr_create_response(
             PRIMARY_SID,
             200,
@@ -1390,6 +1385,52 @@ mod tests {
         assert!(matches!(
             classify_poll_http_response(504, &HeaderMap::new(), ""),
             PollHttpClassification::Pending
+        ));
+        assert!(matches!(
+            classify_poll_http_response(
+                200,
+                &HeaderMap::new(),
+                r#"&&&START&&&{"code":0,"userId":"fixture-user"}"#,
+            ),
+            PollHttpClassification::Pending
+        ));
+        assert!(matches!(
+            classify_poll_http_response(200, &HeaderMap::new(), r#"&&&START&&&{"code":70001}"#),
+            PollHttpClassification::Pending
+        ));
+        assert!(matches!(
+            classify_poll_http_response(200, &HeaderMap::new(), r#"&&&START&&&{"code":10002}"#),
+            PollHttpClassification::Pending
+        ));
+        assert!(matches!(
+            classify_poll_http_response(200, &HeaderMap::new(), r#"&&&START&&&{"code":70024}"#),
+            PollHttpClassification::Expired
+        ));
+        assert!(matches!(
+            classify_poll_http_response(200, &HeaderMap::new(), r#"&&&START&&&{"code":403}"#),
+            PollHttpClassification::Cancelled
+        ));
+        let mut expired_headers = HeaderMap::new();
+        expired_headers.insert(
+            LOCATION,
+            "https://account.xiaomi.com/fe/service/lpLogin/result?code=70024"
+                .parse()
+                .expect("valid header"),
+        );
+        assert!(matches!(
+            classify_poll_http_response(302, &expired_headers, ""),
+            PollHttpClassification::Expired
+        ));
+        let mut other_302_headers = HeaderMap::new();
+        other_302_headers.insert(
+            LOCATION,
+            "https://account.xiaomi.com/fe/service/lpLogin/result?code=99999"
+                .parse()
+                .expect("valid header"),
+        );
+        assert!(matches!(
+            classify_poll_http_response(302, &other_302_headers, ""),
+            PollHttpClassification::ServiceError
         ));
 
         // Long 模式下早期 200 pending、408、504 与单次 500 均会继续轮询直至认证成功
@@ -1494,6 +1535,34 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(net_err, PassportLoginError::NetworkUnavailable);
+
+        // HTTP 200 未知非 0 错误码连续 4 次后触发 ServiceUnavailable
+        let (_tx4, rx4) = watch::channel(false);
+        let code_calls = Arc::new(AtomicUsize::new(0));
+        let code_calls_ref = code_calls.clone();
+        let code_err = poll_qr_loop(
+            &session,
+            rx4,
+            PollTiming {
+                long_backoff: Duration::from_millis(1),
+                error_backoff: Duration::from_millis(1),
+            },
+            move |_| {
+                code_calls_ref.fetch_add(1, Ordering::SeqCst);
+                async {
+                    PollFetchOutcome::Response {
+                        status: 200,
+                        headers: HeaderMap::new(),
+                        body: r#"&&&START&&&{"code":70016}"#.to_owned(),
+                    }
+                }
+            },
+            |_| async { unreachable!() },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(code_err, PassportLoginError::ServiceUnavailable);
+        assert_eq!(code_calls.load(Ordering::SeqCst), 4);
     }
 
     #[test]
@@ -1591,98 +1660,6 @@ mod tests {
         assert_eq!(normalize_device_id("pc_pc_fixture"), "pc_fixture");
     }
 
-    #[test]
-    fn qr_user_agent_matches_minative_format() {
-        let ua = qr_user_agent();
-        assert!(ua.starts_with("miNative PC/"));
-        assert!(ua.contains("SDKV/1.0.0"));
-    }
-
-    #[tokio::test]
-    async fn poll_http_200_and_302_code_classification() {
-        // HTTP 200 code=0 但缺少 passToken 视为 Pending
-        assert!(matches!(
-            classify_poll_http_response(
-                200,
-                &HeaderMap::new(),
-                r#"&&&START&&&{"code":0,"userId":"fixture-user"}"#,
-            ),
-            PollHttpClassification::Pending
-        ));
-        // HTTP 200 显式等待/超时码 70001 与 10002 视为 Pending
-        assert!(matches!(
-            classify_poll_http_response(200, &HeaderMap::new(), r#"&&&START&&&{"code":70001}"#),
-            PollHttpClassification::Pending
-        ));
-        assert!(matches!(
-            classify_poll_http_response(200, &HeaderMap::new(), r#"&&&START&&&{"code":10002}"#),
-            PollHttpClassification::Pending
-        ));
-        // HTTP 200 code=70024 视为 Expired，code=403 视为 Cancelled
-        assert!(matches!(
-            classify_poll_http_response(200, &HeaderMap::new(), r#"&&&START&&&{"code":70024}"#),
-            PollHttpClassification::Expired
-        ));
-        assert!(matches!(
-            classify_poll_http_response(200, &HeaderMap::new(), r#"&&&START&&&{"code":403}"#),
-            PollHttpClassification::Cancelled
-        ));
-
-        // HTTP 302 Location 携带 code=70024 视为 Expired，其他视为 ServiceError
-        let mut expired_headers = HeaderMap::new();
-        expired_headers.insert(
-            LOCATION,
-            "https://account.xiaomi.com/fe/service/lpLogin/result?code=70024"
-                .parse()
-                .expect("valid header"),
-        );
-        assert!(matches!(
-            classify_poll_http_response(302, &expired_headers, ""),
-            PollHttpClassification::Expired
-        ));
-
-        let mut other_302_headers = HeaderMap::new();
-        other_302_headers.insert(
-            LOCATION,
-            "https://account.xiaomi.com/fe/service/lpLogin/result?code=99999"
-                .parse()
-                .expect("valid header"),
-        );
-        assert!(matches!(
-            classify_poll_http_response(302, &other_302_headers, ""),
-            PollHttpClassification::ServiceError
-        ));
-
-        // HTTP 200 未知非 0 错误码连续 4 次后触发 ServiceUnavailable
-        let session = make_test_session(QrPollMode::Long, Duration::from_secs(10));
-        let (_tx, rx) = watch::channel(false);
-        let calls = Arc::new(AtomicUsize::new(0));
-        let calls_ref = calls.clone();
-        let err = poll_qr_loop(
-            &session,
-            rx,
-            PollTiming {
-                long_backoff: Duration::from_millis(1),
-                error_backoff: Duration::from_millis(1),
-            },
-            move |_| {
-                calls_ref.fetch_add(1, Ordering::SeqCst);
-                async {
-                    PollFetchOutcome::Response {
-                        status: 200,
-                        headers: HeaderMap::new(),
-                        body: r#"&&&START&&&{"code":70016}"#.to_owned(),
-                    }
-                }
-            },
-            |_| async { unreachable!() },
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(err, PassportLoginError::ServiceUnavailable);
-        assert_eq!(calls.load(Ordering::SeqCst), 4);
-    }
-
     fn make_scanned_payload() -> ScannedAuthPayload {
         let mut cookies = BTreeMap::new();
         cookies.insert("passToken".to_owned(), "fixture-pass-token".to_owned());
@@ -1768,11 +1745,9 @@ mod tests {
         .expect("untrusted fast location falls back");
         assert_eq!(bad_loc_fast_calls.load(Ordering::SeqCst), 0);
         assert_eq!(cred_bad_loc.service_token, "fixture-bad-loc-fallback-st");
-    }
 
-    #[tokio::test]
-    async fn fast_sts_failure_preserves_two_phase_qr_verification_required() {
-        let err = complete_qr_sts_with_fallback(
+        // 快速路径失败后，两阶段返回的 QrVerificationRequired 必须原样透传
+        let qr_err = complete_qr_sts_with_fallback(
             PRIMARY_SID,
             make_scanned_payload(),
             |_url, _ssec, _nonce, _cookies| async { Err(PassportLoginError::StsFailed) },
@@ -1780,26 +1755,22 @@ mod tests {
         )
         .await
         .unwrap_err();
+        assert_eq!(qr_err, PassportLoginError::QrVerificationRequired);
 
-        assert_eq!(err, PassportLoginError::QrVerificationRequired);
-    }
-
-    #[tokio::test]
-    async fn miclaw_sid_skips_fast_sts_path() {
-        let fast_calls = Arc::new(AtomicUsize::new(0));
-        let two_phase_calls = Arc::new(AtomicUsize::new(0));
-        let fast_ref = fast_calls.clone();
-        let two_phase_ref = two_phase_calls.clone();
-
-        let cred = complete_qr_sts_with_fallback(
+        // FALLBACK_SID (miclaw) 直接走两阶段换票，跳过快速 STS 路径
+        let miclaw_fast = Arc::new(AtomicUsize::new(0));
+        let miclaw_two = Arc::new(AtomicUsize::new(0));
+        let mf_ref = miclaw_fast.clone();
+        let mt_ref = miclaw_two.clone();
+        let miclaw_cred = complete_qr_sts_with_fallback(
             FALLBACK_SID,
             make_scanned_payload(),
             move |_url, _ssec, _nonce, _cookies| {
-                fast_ref.fetch_add(1, Ordering::SeqCst);
+                mf_ref.fetch_add(1, Ordering::SeqCst);
                 async { unreachable!("miclaw 不应走快速 STS 路径") }
             },
             move |scanned, _cookies| {
-                two_phase_ref.fetch_add(1, Ordering::SeqCst);
+                mt_ref.fetch_add(1, Ordering::SeqCst);
                 async move {
                     Ok(XiaomiLoginCredential {
                         user_id: scanned.user_id,
@@ -1813,9 +1784,8 @@ mod tests {
         )
         .await
         .expect("miclaw two-phase succeeds");
-
-        assert_eq!(fast_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(two_phase_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(cred.service_token, "fixture-miclaw-st");
+        assert_eq!(miclaw_fast.load(Ordering::SeqCst), 0);
+        assert_eq!(miclaw_two.load(Ordering::SeqCst), 1);
+        assert_eq!(miclaw_cred.service_token, "fixture-miclaw-st");
     }
 }

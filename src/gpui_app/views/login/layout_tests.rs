@@ -251,6 +251,8 @@ fn qr_image_bleeds_past_clip_to_avoid_atlas_edge_artifacts(cx: &mut TestAppConte
     let card = cx.debug_bounds("login-qr-card").expect("二维码卡片");
     let clip = cx.debug_bounds("login-qr-clip").expect("二维码裁剪容器");
     let image = cx.debug_bounds("login-qr-image").expect("二维码图片容器");
+    let refresh = cx.debug_bounds("qr-refresh-btn").expect("可刷新二维码");
+    assert!(card.bottom() < refresh.top());
     assert!(clip.left() >= card.left() && clip.right() <= card.right());
     assert!(clip.top() >= card.top() && clip.bottom() <= card.bottom());
     assert_eq!(image.left(), clip.left() - px(1.0));

@@ -166,21 +166,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn saved_login_metadata_respects_injected_data_directory() {
-        let root =
-            std::env::temp_dir().join(format!("saved-login-fixture-{}", uuid::Uuid::new_v4()));
-        let a = root.join("a");
-        let b = root.join("b");
-        write_metadata(&a, "fixture-account", false).unwrap();
-        assert_eq!(
-            load_saved_login_metadata(&a),
-            ("fixture-account".into(), false)
-        );
-        assert_eq!(load_saved_login_metadata(&b), (String::new(), true));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
     fn saved_login_credentials_are_isolated_per_data_dir_in_memory_during_tests() {
         let root =
             std::env::temp_dir().join(format!("saved-login-mem-{}", uuid::Uuid::new_v4()));

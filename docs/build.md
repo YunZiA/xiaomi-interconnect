@@ -1,10 +1,12 @@
-# 源码构建与打包
+# Build and Packaging
 
-本文档说明各平台的开发依赖、常用命令、发布包产物和回归验证步骤。贡献流程和 Pull Request 自查项见根目录的 [`CONTRIBUTING.md`](../CONTRIBUTING.md)，架构说明见[项目架构](architecture.md)。
+> **English** | [简体中文](build.zh-CN.md)
 
-## 1. 系统依赖（首次准备）
+This document covers per-platform build dependencies, common development commands, release artifacts, and regression verification steps. For the contribution workflow and Pull Request checklist, see [`CONTRIBUTING.md`](../CONTRIBUTING.md); for system architecture, see [Project Architecture](architecture.md).
 
-Linux（Debian / Ubuntu，x86_64 和 ARM64 原生构建）：
+## 1. System Dependencies (First-Time Setup)
+
+Linux (Debian / Ubuntu, native x86_64 and ARM64 builds):
 
 ```bash
 sudo apt install -y build-essential binutils dpkg-dev ca-certificates curl \
@@ -14,60 +16,85 @@ sudo apt install -y build-essential binutils dpkg-dev ca-certificates curl \
   libgtk-3-dev libavahi-client-dev file
 ```
 
-Windows：
+Windows:
 
 ```powershell
 rustup default stable-x86_64-pc-windows-msvc
-# 安装 Visual Studio 生成工具，包含 MSVC 编译器和 Windows SDK
+# Install Visual Studio Build Tools with the MSVC compiler and Windows SDK
 ```
 
-macOS（macOS 13.0+）：
+macOS (macOS 13.0+):
 
 ```bash
-# 安装命令行开发工具，打包时使用 swiftc 编译 Finder Sync 访达扩展
+# Install Command Line Tools (swiftc is required during packaging to compile the Finder Sync extension)
 xcode-select --install
 rustup default stable
 ```
 
-## 2. 常用开发、验证与打包命令
+## 2. Common Development, Verification, and Packaging Commands
 
-以下命令均在仓库根目录执行。
+Run all commands below from the repository root.
 
-| 命令 | 描述 |
+| Command | Description |
 | :--- | :--- |
-| `cargo build --release` | 编译桌面主程序 `xiaomi_interconnect`，包含守护进程、托盘、主界面、确认窗和投屏窗的启动入口 |
-| `cargo run` | 编译并启动客户端（Debug，默认日志等级为 INFO） |
-| `cargo run -- --daemon` | 以静默后台守护模式运行（兼容 `--hidden`；零 GPU 占用常驻托盘，不自动弹出主窗口） |
-| `cargo test --bin xiaomi_interconnect` | 运行桌面主仓全部内联测试与架构回归测试 |
-| `bash scripts/verify.sh` | 运行架构检查、公共依赖版本检查、应用测试和 SDK 独立验证 |
-| `./scripts/check_arch.sh` | 执行全仓架构防回退静态门禁检查 |
-| `bash interconnect-sdk/scripts/verify.sh` | 验证互联 SDK 的 Core 编译、可选 feature、依赖图与平台驱动 |
-| `cargo clean` | 清理编译产物 |
-| `./scripts/package_release.sh` | Linux x86_64 / ARM64 原生打包，自动选择宿主架构，并启用 `linux-p2p-helper` 一同构建直连入组辅助程序 `xiaomi-p2p-client` |
-| `bash scripts/packaging/test_linux_target.sh` | 检查 Linux 原生与交叉打包的架构、工具选择及 ELF 校验 |
-| `scripts/package_release.ps1` | Windows 原生发布流水线 → `dist/*.zip` |
-| `./scripts/package_release_win.sh` | Unix 宿主机交叉编译 Windows 发布流水线 → `dist/*.zip`（含 PE 图标校验） |
-| `./scripts/package_release_macos.sh` | 在 `dist/` 生成 macOS 应用包、磁盘映像和 ZIP 归档，可指定 `--arch arm64` 或 `--arch x86_64` |
-| `./scripts/dev_ui.sh` / `./scripts/dev_install_macos.sh` | macOS 开发快捷调试 UI（免打包挂载已有后台）与原地更新 `/Applications` 应用包 |
+| `cargo build --release` | Build the desktop binary `xiaomi_interconnect`, containing entry points for the daemon, tray, main UI, confirm dialog, and mirror window |
+| `cargo run` | Build and launch the client (Debug build, default log level `INFO`) |
+| `cargo run -- --daemon` | Run silently in background daemon mode (also accepts `--hidden`; stays in the tray with zero GPU usage and does not open the main window) |
+| `cargo test --bin xiaomi_interconnect` | Run all inline unit and architecture regression tests in the main desktop crate |
+| `bash scripts/verify.sh` | Run architecture gates, shared dependency version checks, desktop app tests, and standalone SDK verification |
+| `./scripts/check_arch.sh` | Run repository-wide static architecture anti-regression gates |
+| `bash interconnect-sdk/scripts/verify.sh` | Verify SDK core builds, optional features, dependency graph, and platform drivers |
+| `cargo clean` | Clean build artifacts |
+| `./scripts/package_release.sh` | Native Linux x86_64 / ARM64 packaging; automatically selects host architecture and enables `linux-p2p-helper` to build the `xiaomi-p2p-client` Wi-Fi Direct join helper |
+| `bash scripts/packaging/test_linux_target.sh` | Check Linux native and cross-packaging architecture mapping, tool selection, and ELF validation |
+| `scripts/package_release.ps1` | Native Windows release pipeline → `dist/*.zip` |
+| `./scripts/package_release_win.sh` | Cross-compile Windows release pipeline from a Unix host → `dist/*.zip` (includes PE icon verification) |
+| `./scripts/package_release_macos.sh` | Build macOS `.app` bundle, `.dmg`, and `.zip` in `dist/`; accepts `--arch arm64` or `--arch x86_64` |
+| `./scripts/dev_ui.sh` / `./scripts/dev_install_macos.sh` | Fast macOS UI debugging (attaches to a running daemon without repackaging) and in-place `/Applications` bundle update |
 
-## 3. 本地发布包产物 (`dist/`)
+## 3. Local Release Artifacts (`dist/`)
 
-执行对应平台的打包脚本后，会在 `dist/` 目录生成安装包与 `.sha256` 校验文件：
+Running a platform packaging script produces installers and `.sha256` checksum files in `dist/`:
 
-- **macOS**：`dist/xiaomi-interconnect-<版本>-macos-<arm64|x86_64>.dmg` 与 `.zip`（内置 Finder Sync 访达扩展）。
-- **Windows**：`dist/xiaomi-interconnect-<版本>-windows-x64.zip`（单文件 `xiaomi_interconnect.exe`，图片资源与 PE 图标均已内嵌）。
-- **Linux**：
-  - `dist/xiaomi-interconnect-*.AppImage` 为可选单文件便携版，`chmod +x` 后运行。打包脚本优先使用 `PATH` 中的 `appimagetool`，否则按宿主架构下载并缓存。工具或目标运行时不可用时仍可获得下列两种包。
-  - `dist/xiaomi-interconnect-*.deb` 用于系统级安装。在 `dist/` 中选择与本机架构匹配的文件，用 `sudo apt install ./文件名.deb` 安装。
-  - `dist/xiaomi-interconnect-*.tar.gz`：解压后执行 `./install.sh`（单用户安装至 `~/.local/opt/xiaomi-interconnect`），卸载执行 `~/.local/opt/xiaomi-interconnect/uninstall.sh`。
+- **macOS**: `dist/xiaomi-interconnect-<version>-macos-<arm64|x86_64>.dmg` and `.zip` (with the embedded Finder Sync extension).
+- **Windows**: `dist/xiaomi-interconnect-<version>-windows-x64.zip` (single-file `xiaomi_interconnect.exe` with embedded image assets and PE icon).
+- **Linux**:
+  - `dist/xiaomi-interconnect-*.AppImage`: Optional single-file portable binary (`chmod +x` to run). The script uses `appimagetool` from `PATH` when present, otherwise downloads and caches it for the host architecture. Even when the tool or runtime is unavailable, the two formats below are still produced.
+  - `dist/xiaomi-interconnect-*.deb`: System-wide package. Pick the file matching your host architecture in `dist/` and install with `sudo apt install ./<filename>.deb`.
+  - `dist/xiaomi-interconnect-*.tar.gz`: Extract and run `./install.sh` (single-user installation into `~/.local/opt/xiaomi-interconnect`); uninstall with `~/.local/opt/xiaomi-interconnect/uninstall.sh`.
 
-### Linux ARM64 交叉打包
+### On-Demand Packaging Without Creating a Release
 
-在 x86_64 Linux 上，先按 [Release 工作流的 Linux 交叉构建步骤](../.github/workflows/release.yml) 准备 `gcc-aarch64-linux-gnu`、对应的 binutils 和包含 ARM64 开发库的 Debian 目标根目录。交叉工具链和目标库都要配置，单独添加 Rust 目标不足以链接桌面依赖。
+In GitHub Actions, open **Package → Run workflow**, choose a branch, and select one or more platforms. Only Linux is selected by default. If all platforms are unchecked, the workflow stops and asks you to pick at least one.
+
+| Platform | Architectures | Packages |
+| :--- | :--- | :--- |
+| Linux | amd64, ARM64, LoongArch64, RISC-V 64 | DEB, RPM, tar.gz, plus optional amd64 and ARM64 AppImage |
+| Windows | x64 | ZIP |
+| macOS | Apple Silicon, Intel | DMG, ZIP |
+
+Download the packages and checksums from the run's **Artifacts** (retained for 3 days). Selected platforms share the version string `<version>-test.<run_id>.<run_attempt>` and never create or overwrite Git tags or Releases. Stable and Nightly releases invoke the same workflow via **Release**, building all platforms with their respective version numbers and build IDs.
+
+### Linux RPM Packaging
+
+The self-hosted Linux runner builds the `amd64` DEB, `tar.gz`, and optional AppImage without requiring Docker. A GitHub-hosted runner builds `linux-rpm` (including `.rpm.sha256`) from `linux-deb`. ARM64, LoongArch64, and RISC-V 64 are cross-built separately and uploaded as `linux-cross-arm64`, `linux-cross-loong64`, and `linux-cross-riscv64`, each with RPM checksums in its `.sha256` file. Release aggregates all package checksums into `SHA256SUMS.txt`.
+
+RPM and DEB packages share the same binaries and installation directory; only RPM includes the `data/installed-by-rpm` marker file inside the install directory. The in-app updater checks this marker to download the matching RPM architecture, verifies it, and hands it to the system (or lets you copy a `dnf` install command). If a matching RPM is missing, it does not fall back to DEB.
+
+After a local Linux build on Debian / Ubuntu, you can generate an RPM in the same directory as the `.deb`:
+
+```bash
+sudo apt install rpm rpm2cpio cpio binutils
+bash scripts/packaging/package_rpm.sh dist/xiaomi-interconnect-*-linux-amd64.deb
+```
+
+### Linux ARM64 Cross-Packaging
+
+On x86_64 Linux, first prepare `gcc-aarch64-linux-gnu`, the matching binutils, and a Debian target sysroot containing ARM64 development libraries by following the [Linux cross-build steps in the Package workflow](../.github/workflows/package.yml). Both the cross-toolchain and target libraries are required; adding the Rust target alone is not enough to link desktop dependencies.
 
 ```bash
 rustup target add aarch64-unknown-linux-gnu
-# 按实际位置设置，目录内应包含 usr/include 和 usr/lib/aarch64-linux-gnu
+# Set to your actual path containing usr/include and usr/lib/aarch64-linux-gnu
 sysroot=/opt/sysroots/arm64
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
 export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-Clink-arg=--sysroot=$sysroot"
@@ -80,29 +107,29 @@ export PKG_CONFIG_LIBDIR_aarch64_unknown_linux_gnu="$sysroot/usr/lib/aarch64-lin
 ./scripts/package_release.sh --target aarch64-unknown-linux-gnu
 ```
 
-两种构建方式产物同名。需要并排验证时，分别指定不同的 `DIST_DIR`。在对应输出目录运行 `sha256sum -c *-linux-arm64.sha256`，并用 `dpkg-deb -f *-linux-arm64.deb Architecture` 确认结果为 `arm64`。
+Native and cross-packaged builds emit identical filenames. To compare them side by side, pass separate `DIST_DIR` paths. In each output directory, run `sha256sum -c *-linux-arm64.sha256` and confirm `dpkg-deb -f *-linux-arm64.deb Architecture` outputs `arm64`.
 
-## 调试、门禁与手工回归验证
+## Debugging, Gates, and Manual Regression Verification
 
-在客户端「设置 → 诊断 → 运行日志」可查看近期事件，点击「追踪」可按同一次操作筛选多个进程的记录。复现问题前可将「写入」调为 `DEBUG`，完成后切回「自动」。在诊断页点击「导出诊断包」并选择目录，即可获得脱敏的 `.json.gz` 文件。日志保留、脱敏范围与限制见[日志与诊断](modules/14_logging_and_diagnostics.md)。
+Open **Settings → Diagnostics → Runtime Logs** in the client to view recent events, and click **Trace** to filter records across processes for the same operation. Before reproducing an issue, set **Write** to `DEBUG`, then switch back to `Auto` afterward. Click **Export Diagnostic Bundle** on the Diagnostics page and choose a directory to save a redacted `.json.gz` file. See [Logging and Diagnostics (Chinese)](modules/14_logging_and_diagnostics.md) for log retention, redaction scope, and limitations.
 
 ```bash
-# 编译发布二进制
+# Build the release binary
 cargo build --release --bin xiaomi_interconnect
 
-# 写入等级为「自动」时，进程启动后按 RUST_LOG 过滤文件日志
+# When Write level is set to "Auto", file logs respect RUST_LOG at startup
 RUST_LOG=info cargo run --bin xiaomi_interconnect
 
-# 同时验证应用与 SDK
+# Verify both the desktop app and the SDK
 bash scripts/verify.sh
 ```
 
-> 自动化测试覆盖协议不变量、Mock 硬件与双 Engine 回环。跨设备兼容性见[真机联调记录](modules/10_sdk_migration.md)。
+> Automated tests cover protocol invariants, mock hardware, and dual-engine loopback. See the [Hardware Verification Record (Chinese)](modules/10_sdk_migration.md) for cross-device compatibility details.
 
-### 手工验证步骤
+### Manual Verification Steps
 
-1. 登录小米账号并完成二次验证，确认设备证书注册成功（「设置 → 关于」可查看 `build_id`）。
-2. 在「设备互联」视图确认手机以 `Wi-Fi + 蓝牙` 或 `蓝牙` 出现，屏幕亮灭状态随手机操作变化。
-3. 复制文本/图片，确认「剪贴板」历史即时新增；在手机上复制，确认桌面端同步。
-4. 拖放文件到「小米互传」设备卡片，确认传输记录从 `transferring` 转为完成。
-5. 在设备详情页点击「响铃查找」，确认手机发声；点击「停止响铃」结束。
+1. Sign in to your Xiaomi Account and complete two-factor verification; confirm device certificate enrollment succeeds (`build_id` is visible under **Settings → About**).
+2. In the **Interconnect** view, confirm your phone appears as `Wi-Fi + Bluetooth` or `Bluetooth`, and that its screen on/off state updates in real time.
+3. Copy text/images on desktop and confirm they appear immediately in **Clipboard** history; copy on the phone and confirm sync to desktop.
+4. Drag and drop a file onto a device card in **MiShare** and confirm the transfer moves from `transferring` to completed.
+5. On the device detail page, click **Ring** to confirm the phone rings, then click **Stop Ring** to stop it.

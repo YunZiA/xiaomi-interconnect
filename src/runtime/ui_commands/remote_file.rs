@@ -1,5 +1,7 @@
 //! 远程文件业务的 Runtime 门面，保持发现资格、身份解析和业务授权职责在后端。
 use super::{CommandError, CommandResult, Runtime};
+use crate::continuity::sdk::host_adapter::HostAdapter;
+use crate::host::device_profile::Business;
 use crate::services::remote_file::{
     RemoteDeviceFileState, RemoteFileCategory, RemoteFileChannelBlock, RemoteFileEntry,
     RemoteFileService,
@@ -10,6 +12,18 @@ use std::{
 };
 
 impl Runtime {
+    /// 挂载和 SMB 操作不再出现在 SDK 命令队列中，进入业务对象前也要校验归属。
+    fn remote_file_peer(&self, target: &str) -> CommandResult<String> {
+        if let Some(peer) = self.resolve_business_peer(Business::RemoteFile, target) {
+            return Ok(peer.to_string());
+        }
+        // 保留单身份既有的离线索引与独立挂载能力，副身份禁止借用主端会话。
+        if self.owns_business(Business::RemoteFile) {
+            return Ok(target.to_owned());
+        }
+        Err(CommandError::new("device_offline", "远程文件身份尚未与设备建立局域网连接"))
+    }
+
     pub(crate) fn remote_file_status(self: &Arc<Self>) -> Vec<RemoteDeviceFileState> {
         self.collect_remote_file_states(true)
     }
@@ -23,6 +37,10 @@ impl Runtime {
         self: &Arc<Self>,
         auto_connect: bool,
     ) -> Vec<RemoteDeviceFileState> {
+        if self.business_engine(Business::RemoteFile).is_none() {
+            return Vec::new();
+        }
+        let primary = self.owns_business(Business::RemoteFile);
         let mut eligible: Vec<_> = self
             .current_visible_discovered_devices()
             .into_iter()
@@ -30,8 +48,14 @@ impl Runtime {
             .collect();
         // 远程文件控制与数据通道均使用 SDK 认证身份分桶，而不是发现别名。
         for device in &mut eligible {
-            if let Some(id) = self.resolve_sdk_peer(&device.device_id) {
-                device.device_id = id.to_string();
+            if let Some(peer) = self.resolve_business_identity(Business::RemoteFile, &device.device_id) {
+                device.device_id = peer.short_id.to_string();
+                if let Some(endpoint) = peer.endpoint {
+                    device.ip_addresses = vec![endpoint.ip().to_string()];
+                }
+            } else if !primary {
+                // 合并发现列表用于展示，主端发现的 IP 不能作为副身份的建连凭据。
+                device.ip_addresses.clear();
             }
         }
         let mut unique = std::collections::HashSet::new();
@@ -71,7 +95,9 @@ impl Runtime {
                 .then(|| crate::runtime::sync::default_automatic_device(&eligible))
                 .flatten()
         });
-        if let Some(target) = selected {
+        if let Some(target) = selected.filter(|target| {
+            primary || self.has_remote_file_wlan_route(&target.device_id)
+        }) {
             self.plugin_host
                 .remote_file
                 .auto_connect_if_needed(&target.device_id);
@@ -110,18 +136,14 @@ impl Runtime {
         let Some(target) = target else {
             return Err(CommandError::new("no_eligible_device", no_target_message));
         };
-        let device_id = self
-            .resolve_sdk_peer(&target.device_id)
-            .map(|id| id.to_string())
-            .unwrap_or_else(|| target.device_id.clone());
+        let device_id = self.remote_file_peer(&target.device_id)?;
+        let endpoint = self.resolve_business_identity(Business::RemoteFile, &device_id)
+            .and_then(|peer| peer.endpoint)
+            .map(|endpoint| endpoint.ip().to_string());
         self.plugin_host.remote_file.register_peer(
             &device_id,
             &target.device_name,
-            target
-                .ip_addresses
-                .first()
-                .map(String::as_str)
-                .unwrap_or(""),
+            endpoint.as_ref().or_else(|| target.ip_addresses.first()).map_or("", String::as_str),
         );
         Ok((device_id, target.supports_automatic_session()))
     }
@@ -219,21 +241,21 @@ impl Runtime {
         device_id: &str,
         category: RemoteFileCategory,
     ) -> Vec<RemoteFileEntry> {
-        let peer = self.resolve_sdk_peer(device_id).map(|id| id.to_string());
+        let Ok(peer) = self.remote_file_peer(device_id) else { return Vec::new() };
         self.plugin_host
             .remote_file
-            .list_by_category(peer.as_deref().unwrap_or(device_id), category)
+            .list_by_category(&peer, category)
     }
 
     pub(crate) fn remote_file_search(&self, device_id: &str, query: &str) -> Vec<RemoteFileEntry> {
-        let peer = self.resolve_sdk_peer(device_id).map(|id| id.to_string());
-        self.plugin_host.remote_file.search_files(peer.as_deref().unwrap_or(device_id), query)
+        let Ok(peer) = self.remote_file_peer(device_id) else { return Vec::new() };
+        self.plugin_host.remote_file.search_files(&peer, query)
     }
 
     pub(crate) fn remote_file_mkdir(&self, device_id: &str, path: &str) -> CommandResult<()> {
         self.plugin_host
             .remote_file
-            .create_directory(device_id, path)
+            .create_directory(&self.remote_file_peer(device_id)?, path)
             .map_err(|error| CommandError::new("remote_file_mkdir_failed", error.to_string()))
     }
 
@@ -245,7 +267,7 @@ impl Runtime {
     ) -> CommandResult<()> {
         self.plugin_host
             .remote_file
-            .delete_entry(device_id, path, is_dir)
+            .delete_entry(&self.remote_file_peer(device_id)?, path, is_dir)
             .map_err(|error| CommandError::new("remote_file_delete_failed", error.to_string()))
     }
 
@@ -255,10 +277,10 @@ impl Runtime {
         source: &str,
         destination: &str,
     ) -> CommandResult<()> {
-        let peer = self.resolve_sdk_peer(device_id).map(|id| id.to_string());
+        let peer = self.remote_file_peer(device_id)?;
         self.plugin_host
             .remote_file
-            .rename_or_move_entry(peer.as_deref().unwrap_or(device_id), source, destination)
+            .rename_or_move_entry(&peer, source, destination)
             .map_err(|error| {
                 let code = match error.downcast_ref::<std::io::Error>().map(|e| e.kind()) {
                     Some(std::io::ErrorKind::AlreadyExists) => "remote_file_already_exists",
@@ -279,7 +301,7 @@ impl Runtime {
             .unwrap_or_else(|| self.file_transfer.download_dir());
         self.plugin_host
             .remote_file
-            .download_file(device_id, remote_path, &dest_dir)
+            .download_file(&self.remote_file_peer(device_id)?, remote_path, &dest_dir)
             .map_err(|error| CommandError::new("remote_file_download_failed", error.to_string()))
     }
 
@@ -288,16 +310,34 @@ impl Runtime {
         device_id: &str,
         local_path: &Path,
         remote_dir: &str,
+        identity_revision: u64,
     ) -> CommandResult<String> {
-        self.plugin_host
-            .remote_file
-            .upload_file(device_id, local_path, remote_dir)
-            .map_err(|error| CommandError::new("remote_file_upload_failed", error.to_string()))
+        let cancelled = || CommandError::new("cancelled", "远程文件身份已变化，上传已取消");
+        let current = || {
+            !self.is_closed() && identity_revision != 0 && identity_revision != u64::MAX
+                && self.sdk_host.snapshot().identity_revision == identity_revision
+        };
+        // 只在解析目标和提交索引时与账号、身份切换串行。慢速 SMB 传输不能阻塞退出登录。
+        let peer = {
+            let _account = self.account.credential_update.lock().map_err(|_| cancelled())?;
+            if !current() { return Err(cancelled()); }
+            self.remote_file_peer(device_id)?
+        };
+        let service = &self.plugin_host.remote_file;
+        let uploaded = service.upload_file(&peer, local_path, remote_dir, current);
+        let _account = self.account.credential_update.lock().map_err(|_| cancelled())?;
+        if !current() { return Err(cancelled()); }
+        let entry = uploaded
+            .map_err(|error| CommandError::new("remote_file_upload_failed", error.to_string()))?;
+        Ok(service.record_uploaded_file(&peer, entry))
     }
 
-    /// 判断远程文件目标当前是否具备可用的局域网连接线索（已登记有效 IP 或已有常规 WLAN 认证会话）。
+    /// 主身份可利用设备发现提供的 IP 发起连接，副身份只认自身的 WLAN 认证会话。
     fn has_remote_file_wlan_route(&self, resolved_id: &str) -> bool {
-        let has_peer_ip = self
+        let Some(engine) = self.business_engine(Business::RemoteFile) else {
+            return false;
+        };
+        let has_peer_ip = Arc::ptr_eq(&engine, &self.engine) && self
             .plugin_host
             .remote_file
             .device_states()
@@ -311,8 +351,8 @@ impl Runtime {
         if has_peer_ip {
             return true;
         }
-        let resolved_peer = self.resolve_sdk_peer(resolved_id);
-        self.engine
+        let resolved_peer = self.resolve_business_peer(Business::RemoteFile, resolved_id);
+        engine
             .snapshot()
             .message_center_peers
             .into_iter()
@@ -360,6 +400,9 @@ impl Runtime {
         remote_url: &str,
         local_path: &Path,
     ) -> CommandResult<()> {
+        if self.business_engine(Business::RemoteFile).is_none() {
+            return Err(CommandError::new("device_offline", "远程文件身份尚未就绪"));
+        }
         std::fs::read(local_path)
             .and_then(|bytes| {
                 self.plugin_host

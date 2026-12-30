@@ -1,10 +1,44 @@
-//! Linux 原地更新先检查待安装文件的 ELF 架构，再替换当前可执行文件。
+//! Linux 按安装来源选择更新格式。原地更新先检查 ELF 架构，再替换当前可执行文件。
 
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
+
+use super::{is_dir_writable, PlatformInstallMode};
+
+/// 先识别可原地更新的便携包。系统包共用二进制和安装位置，不能根据发行版或已安装的包管理器推断格式。
+pub(super) fn detect_install_mode(
+    exe: Option<&Path>,
+    appimage: Option<PathBuf>,
+) -> PlatformInstallMode {
+    if let Some(appimage_path) = appimage {
+        if appimage_path.is_file() && appimage_path.parent().is_some_and(is_dir_writable) {
+            return PlatformInstallMode::LinuxAppImage { appimage_path };
+        }
+    }
+    let Some(dir) = exe.and_then(Path::parent) else {
+        return PlatformInstallMode::LinuxSystemDeb;
+    };
+    let is_system_dir = ["/opt", "/usr", "/bin", "/sbin"]
+        .iter()
+        .any(|prefix| dir.starts_with(prefix));
+    if !is_system_dir
+        && (dir.join("uninstall.sh").is_file() || dir.to_string_lossy().contains("/.local/opt/"))
+        && is_dir_writable(dir)
+        && dir.parent().is_some_and(is_dir_writable)
+    {
+        return PlatformInstallMode::LinuxUserTarball {
+            install_dir: dir.to_path_buf(),
+        };
+    }
+    if dir.join("data/installed-by-rpm").is_file() {
+        PlatformInstallMode::LinuxSystemRpm
+    } else {
+        PlatformInstallMode::LinuxSystemDeb
+    }
+}
 
 /// 发布目标均使用小端 ELF64。按 ELF gABI 4.3 第 2 章和附录 A 读取
 /// `e_machine`，避免同一构建的其他架构包通过文件名和摘要检查后被安装。
@@ -54,6 +88,33 @@ pub(super) fn replace_appimage(source: &Path, destination: &Path, platform: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rpm_marker_distinguishes_system_packages_without_overriding_portable_installs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("fixture");
+        let exe = dir.join("xiaomi_interconnect");
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let detect = || detect_install_mode(Some(&exe), None);
+        assert_eq!(detect(), PlatformInstallMode::LinuxSystemDeb);
+        std::fs::write(dir.join("data/installed-by-rpm"), b"").unwrap();
+        assert_eq!(detect(), PlatformInstallMode::LinuxSystemRpm);
+        assert_eq!(
+            detect().capability(),
+            crate::host::updater::InstallCapability::OpenDownloadedPackage
+        );
+        std::fs::write(dir.join("uninstall.sh"), b"").unwrap();
+        assert!(matches!(
+            detect(),
+            PlatformInstallMode::LinuxUserTarball { .. }
+        ));
+        let image = dir.join("fixture.AppImage");
+        std::fs::write(&image, b"").unwrap();
+        assert!(matches!(
+            detect_install_mode(Some(&exe), Some(image)),
+            PlatformInstallMode::LinuxAppImage { .. }
+        ));
+    }
 
     fn header(machine: u16) -> [u8; 64] {
         let mut bytes = [0; 64];

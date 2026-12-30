@@ -1,132 +1,135 @@
-# 项目架构
+# Project Architecture
 
-本文档说明桌面应用、后台守护进程、互联业务服务和独立 SDK Workspace 的边界。贡献流程见根目录的 [`CONTRIBUTING.md`](../CONTRIBUTING.md)，构建和验证命令见[源码构建与打包指南](build.md)。
+> **English** | [简体中文](architecture.zh-CN.md)
 
-## 架构概览（桌面应用 + 独立互联 SDK Workspace）
+This document describes the architectural boundaries between the desktop application, background daemon, interconnect business services, and the standalone SDK workspace. For the contribution workflow, see [`CONTRIBUTING.md`](../CONTRIBUTING.md); for build and verification commands, see the [Build and Packaging Guide](build.md).
 
-桌面应用和[互联 SDK](../interconnect-sdk/README.md) 由同一 Git 仓库管理。应用位于 `src/`，通过 Cargo 路径依赖接入 `interconnect-sdk/` 下的独立 Workspace。[`scripts/check_arch.sh`](../scripts/check_arch.sh) 和 SDK 依赖检查负责验证单向依赖。
+## Architecture Overview (Desktop App + Standalone Interconnect SDK Workspace)
 
-1. **多角色单二进制、守护进程与前端层 (`src/main.rs`、`src/daemon/`、`src/ipc/`、`src/gpui_app/`)**：
-   - `ProcessRole` 在 `main()` 最早阶段分流 6 种启动角色：`LaunchOrActivate`（默认入口：唤醒已有后台或成为后台并拉起 `--ui`）、`DaemonOnly`（`--daemon` / `--hidden` 静默常驻后台与原生托盘，零 GPUI/GPU 依赖）、`Ui`（`--ui` 独立主界面子进程）、`MishareConfirm`（`--mishare-confirm` 入站接收确认弹窗）、`MirrorWindow`（`--mirror-window` 独立投屏渲染窗口）与 `ConfigureFirewall`（`--configure-firewall` 一次性配置 Windows 防火墙入站规则）。
-   - UI 子进程通过本地 IPC 与 [Application API](modules/12_application_api.md) 的 `AppClient` 按业务域订阅 `Store`；关闭主窗口后 `--ui` 进程直接退出释放图形资源，常驻后台继续维持连接与托盘。
-2. **运行时装配与控制面 (`src/runtime/`)**：
-   - **守护进程独占运行时**：常驻后台进程独占 `Arc<Runtime>`，集中实现 SDK 所需的 `HostAdapter`、`IdentityProvider`、`DriverFactory`、`ServiceRegistration`（含电脑/平板与 MacBook 独立身份切换 `device_profile`）、自动更新调度（`updater.rs`）与 `control_plane/`，负责生命周期管理与全局快照聚合。
-3. **互联业务服务层 (`src/services/`)**：
-   - 剪贴板、互传、投屏、远程文件、响铃和通知等业务分别维护协议适配器，通过 SDK 的 `ServiceRegistry`、`TopicRegistry` 与流式或 RPC 通道接入互联能力。需要处理蓝牙 GATT 消息的业务在各自的 `ble_gatt.rs` 中实现适配。
-   - `services/mirror/` 管理投屏的媒体解码、音频输出和独立的 wgpu 渲染窗口。视频解码器位于 `media/decoder/`，包括 libavcodec、Windows Media Foundation 和 macOS VideoToolbox 等后端。
-4. **跨平台互联 SDK (`interconnect-sdk/crates/`)**：
-   - **`interconnect-core`**：零 UI、零业务、零硬件库依赖的纯协议与会话内核，提供 `InterconnectEngine`、设备发现（mDNS）、证书与 D2D 认证、KCP / P2P 协商、Channel RPC / Stream、`MessageCenter` Topic 与 BLE/P2P 驱动契约（`driver_api`）。
-   - **`interconnect-driver-linux` / `interconnect-driver-windows` / `interconnect-driver-macos`**：通过实现 `BleDriver`、`WifiP2pDriver`、`GattLink` 与网络状态接口，封装各自平台的 BlueZ D-Bus / NetworkManager、WinRT BLE / WLAN API 与 macOS CoreBluetooth / CoreWLAN 原生细节。
-5. **系统宿主与平台适配层 (`src/host/`、`src/platform/`)**：
-   - `host/` 封装桌面剪贴板监听（`arboard` / macOS 原生桥接）、SQLite 历史库、三端系统凭据保管（Linux Secret Service / Windows DPAPI / macOS Keychain）、编译期静态目录脱敏日志与诊断导出（`host/logging/`）、自动更新下载与校验（`host/updater/`）、系统通知、图标与机型图缓存；
-   - `platform/` 提供网络接口、Wi-Fi P2P 驱动桥接、防火墙、虚拟输入与电池状态等平台能力。
+The desktop application and the [Interconnect SDK](../interconnect-sdk/README.md) live in the same Git repository. The application lives under `src/` and consumes the standalone Cargo workspace under `interconnect-sdk/` via versioned path dependencies. [`scripts/check_arch.sh`](../scripts/check_arch.sh) and the SDK dependency checker enforce strict one-way dependencies.
+
+1. **Multi-Role Single Binary, Daemon, and Frontend Layer (`src/main.rs`, `src/daemon/`, `src/ipc/`, `src/gpui_app/`)**:
+   - `ProcessRole` dispatches 6 startup roles at the earliest stage of `main()`: `LaunchOrActivate` (default entry: activates an existing daemon or becomes the daemon and spawns `--ui`), `DaemonOnly` (`--daemon` / `--hidden` silent background daemon and native tray with zero GPUI/GPU dependencies), `Ui` (`--ui` standalone main UI child process), `MishareConfirm` (`--mishare-confirm` inbound receive confirmation dialog), `MirrorWindow` (`--mirror-window` dedicated screen mirroring render window), and `ConfigureFirewall` (`--configure-firewall` one-shot Windows Firewall inbound rule configuration).
+   - The UI child process communicates over local IPC via the [Application API (Chinese)](modules/12_application_api.md) `AppClient` and subscribes to domain-scoped `Store`s. Closing the main window terminates the `--ui` process immediately to free all graphics memory while the daemon keeps connections and the tray running.
+2. **Runtime Assembly and Control Plane (`src/runtime/`)**:
+   - **Daemon-Owned Runtime**: The background daemon exclusively owns `Arc<Runtime>`, implementing the SDK's `HostAdapter`, `IdentityProvider`, `DriverFactory`, `ServiceRegistration` (including PC/Pad and standalone MacBook identity switching via `device_profile`), auto-update scheduling (`updater.rs`), and `control_plane/` for lifecycle management and global snapshot aggregation.
+3. **Interconnect Business Services Layer (`src/services/`)**:
+   - Clipboard, MiShare, screen mirroring, remote files, ring-to-find, and notification relay each maintain their own protocol adapters and plug into the SDK via `ServiceRegistry`, `TopicRegistry`, and RPC or stream channels. Services that handle BLE GATT messages implement adapters in their own `ble_gatt.rs`.
+   - `services/mirror/` manages media decoding, audio output, and the standalone wgpu rendering window. Video decoders live under `media/decoder/`, including libavcodec, Windows Media Foundation, and macOS VideoToolbox backends.
+4. **Cross-Platform Interconnect SDK (`interconnect-sdk/crates/`)**:
+   - **`interconnect-core`**: Pure protocol and session core with zero UI, business, or hardware-library dependencies. Provides `InterconnectEngine`, device discovery (mDNS), certificate and D2D authentication, KCP / P2P negotiation, Channel RPC / Stream, `MessageCenter` Topics, and BLE/P2P driver contracts (`driver_api`).
+   - **`interconnect-driver-linux` / `interconnect-driver-windows` / `interconnect-driver-macos`**: Implement `BleDriver`, `WifiP2pDriver`, `GattLink`, and network status traits, encapsulating BlueZ D-Bus / NetworkManager, WinRT BLE / WLAN API, and macOS CoreBluetooth / CoreWLAN details.
+5. **Host Infrastructure and Platform Layer (`src/host/`, `src/platform/`)**:
+   - `host/` wraps desktop clipboard monitoring (`arboard` / native macOS bridge), SQLite history storage, OS-native credential vaults (Linux Secret Service / Windows DPAPI / macOS Keychain), compile-time static-catalog redacted logging and diagnostic export (`host/logging/`), update downloading and verification (`host/updater/`), system notifications, and icon/device-render caches.
+   - `platform/` provides network interface enumeration, Wi-Fi P2P driver bridging, firewall management, virtual input, and battery status.
 
 ```text
-┌──────────────────────────────────────────┐          ┌──────────────────────────────┐
-│  GPUI (--ui / confirm) · wgpu (mirror)   │          │  小米手机 / 平板 (HyperOS)   │
-│    │ Store → AppClient ◄── IPC ──►       │          │                              │
-│  Daemon / Tray (src/daemon, src/ipc)     │          │  milink / mi_connect_service │
-│    ▼                                     │          │                              │
-│  Runtime 装配与服务层 (src/runtime,      │          │                              │
-│    src/services, src/host, src/platform) │          │                              │
-├──────────────────────────────────────────┤          │                              │
-│ interconnect-sdk/crates/interconnect-core│◄─ WLAN ─►│  Xiaomi Account / Cert / D2D │
-│    ├─ sdk::InterconnectEngine / Registry │   KCP /  │  UniversalClipboardService   │
-│    ├─ wire / auth / identity / discovery │   TCP    │  MiShare / Cast / RemoteFile │
-│    ├─ netbus / channel_rpc / p2p / topic │          │  SharedChannel / RingFind    │
-│    └─ driver_api::{BleDriver,WifiP2p}    │◄─ BLE ──►│  notifi_trans (通知流转)     │
-├──────────────────────────────────────────┤  (GATT)  │  BLE 0xFCC0 / 0xFDAA GATT    │
-│ interconnect-driver-{linux,windows,macos}│          │  Lyra Continuity Framework   │
-└──────────────────────────────────────────┘          └──────────────────────────────┘
+┌────────────────────────────────────────────┐          ┌──────────────────────────────────┐
+│  GPUI (--ui / confirm) · wgpu (mirror)     │          │  Xiaomi Phone / Tablet (HyperOS) │
+│    │ Store → AppClient ◄── IPC ──►         │          │                                  │
+│  Daemon / Tray (src/daemon, src/ipc)       │          │  milink / mi_connect_service     │
+│    ▼                                       │          │                                  │
+│  Runtime & Services (src/runtime,          │          │                                  │
+│    src/services, src/host, src/platform)   │          │                                  │
+├────────────────────────────────────────────┤          │                                  │
+│ interconnect-sdk/crates/interconnect-core  │◄─ WLAN ─►│  Xiaomi Account / Cert / D2D     │
+│    ├─ sdk::InterconnectEngine / Registry   │   KCP /  │  UniversalClipboardService       │
+│    ├─ wire / auth / identity / discovery   │   TCP    │  MiShare / Cast / RemoteFile     │
+│    ├─ netbus / channel_rpc / p2p / topic   │          │  SharedChannel / RingFind        │
+│    └─ driver_api::{BleDriver,WifiP2p}      │◄─ BLE ──►│  notifi_trans (Notifications)    │
+├────────────────────────────────────────────┤  (GATT)  │  BLE 0xFCC0 / 0xFDAA GATT        │
+│ interconnect-driver-{linux,windows,macos}  │          │  Lyra Continuity Framework       │
+└────────────────────────────────────────────┘          └──────────────────────────────────┘
 ```
 
-## 后台驻留与系统集成
+## Background Residency and System Integration
 
-在 Linux、Windows 与 macOS 登录桌面上，小米互联遵循多进程轻量驻留策略：
+Across Linux, Windows, and macOS desktop sessions, Xiaomi Interconnect uses a lightweight multi-process residency model:
 
-1. **零 GPU 后台守护进程与按需界面**：后台守护进程（`--daemon`）常驻持有互联运行时与系统状态栏/菜单栏托盘，不初始化 GPUI 图形上下文；关闭主窗口时 `--ui` 子进程直接退出释放全部 GUI/GPU 内存，运行时、剪贴板同步与设备连接继续工作，只有托盘“退出”或设置中的“停止并退出”才结束后台进程。登录自启在 Linux / Windows 通过系统自启项、在 macOS 通过 `~/Library/LaunchAgents` 原生 plist 启动 `--daemon`；macOS 下通过 `LSUIElement=true` 保证仅主窗口打开时显示单个 Dock 图标。多实例互斥由后台单实例锁与本地 IPC 保证，后启动的实例只会唤醒已有窗口。
-2. **连接自动化**：自动检测网卡和蓝牙状态，完成设备发现、双向认证并保持保活；网络切换或断开时自动重连。
-3. **应用进程分组（Linux）**：在支持 systemd 用户会话的环境中，主进程自动注册 `app-com.xiaomi.interconnect-<PID>.scope`，系统监视器会把该进程与它的工作线程统一归入「小米互联」。
+1. **Zero-GPU Background Daemon & On-Demand UI**: The background daemon (`--daemon`) owns the interconnect runtime and system tray / menu bar icon without initializing a GPUI graphics context. Closing the main window exits the `--ui` child process immediately to release all GUI/GPU memory while clipboard sync and device connections stay active. Only tray **Quit** or **Settings → About → Stop and Quit** terminates the daemon. Launch at login starts `--daemon` via OS autostart entries on Linux / Windows and a native `~/Library/LaunchAgents` plist on macOS. On macOS, `LSUIElement=true` ensures a single Dock icon is shown only while the main window is open. Single-instance enforcement is backed by a daemon lock and local IPC, so launching again simply activates the existing window.
+2. **Automatic Connectivity**: Monitors network interfaces and Bluetooth state automatically, performs discovery and mutual authentication, maintains keepalives, and reconnects across network switches or drops.
+3. **Application Process Grouping (Linux)**: Under systemd user sessions, the main process registers `app-com.xiaomi.interconnect-<PID>.scope` so system monitors group the process and its worker threads under Xiaomi Interconnect.
 
-## 项目结构
+## Repository Layout
 
 ```text
 xiaomi-interconnect/
-├── interconnect-sdk/                   # 互联 SDK，独立 Cargo Workspace
-│   ├── Cargo.toml / Cargo.lock         # 独立 Workspace 清单与锁文件
+├── interconnect-sdk/                   # Interconnect SDK (standalone Cargo workspace)
+│   ├── Cargo.toml / Cargo.lock         # Independent workspace manifest and lockfile
+│   ├── README.md / README.zh-CN.md     # SDK documentation (English / Simplified Chinese)
 │   ├── crates/
-│   │   ├── interconnect-core/          # 协议内核（wire/auth/identity/discovery/netbus/p2p/channel_rpc/sdk/driver_api）
-│   │   ├── interconnect-driver-linux/  # Linux 原生 BLE (BlueZ) 与 Wi-Fi P2P (NetworkManager) 驱动
-│   │   ├── interconnect-driver-windows/# Windows 原生 BLE (WinRT) 与 Wi-Fi P2P (WLAN API) 驱动
-│   │   └── interconnect-driver-macos/  # macOS 原生 BLE (CoreBluetooth) 与 CoreWLAN 网络/热点恢复驱动
-│   ├── docs/                           # SDK 架构、可靠性与 BLE 驱动契约文档
-│   └── scripts/                        # verify.sh 与 check_dependencies.py
+│   │   ├── interconnect-core/          # Protocol core (wire/auth/identity/discovery/netbus/p2p/channel_rpc/sdk/driver_api)
+│   │   ├── interconnect-driver-linux/  # Native Linux BLE (BlueZ) and Wi-Fi P2P (NetworkManager) driver
+│   │   ├── interconnect-driver-windows/# Native Windows BLE (WinRT) and Wi-Fi P2P (WLAN API) driver
+│   │   └── interconnect-driver-macos/  # Native macOS BLE (CoreBluetooth) and CoreWLAN network/hotspot restore driver
+│   ├── docs/                           # SDK architecture, reliability, and BLE driver contracts (Chinese)
+│   └── scripts/                        # verify.sh and check_dependencies.py
 ├── src/
-│   ├── main.rs                         # 桌面主程序的多角色入口（daemon / --ui / confirm / mirror / firewall）
-│   ├── paths.rs                        # 数据目录与平台路径解析
-│   ├── daemon/                         # 常驻后台守护进程、单实例锁、三端原生托盘与子进程监管
-│   ├── ipc/                            # 本地跨进程通信服务端/客户端与订阅桥
-│   ├── i18n/                           # 系统语言识别、应用语言偏好与中英文文案
-│   ├── gpui_app/                       # 桌面前端层 (独立 --ui / 确认窗 GPUI 子进程)
-│   │   ├── mod.rs                      # UI 子进程入口、构建一致性校验与 macOS Dock 策略
-│   │   ├── workspace.rs / workspace/   # 主工作台状态机、视图分发与快捷键
-│   │   ├── assets.rs                   # 图标解析、机型渲染图与头像缓存
-│   │   ├── theme.rs                    # 亮/暗色语义色板与主题令牌
-│   │   ├── store/                      # 分业务订阅、账号云快照与交互反馈
-│   │   ├── components/                 # 基础 UI 组件库
-│   │   └── views/                      # 主界面视图与独立弹窗
-│   │       ├── clipboard.rs            # 「剪贴板」列表与详情视图
-│   │       ├── mishare.rs              # 「小米互传」设备卡片与传输记录视图
-│   │       ├── interconnect.rs         # 「设备互联」在线设备视图
-│   │       ├── device_detail.rs        # 「设备详情」与查找设备响铃视图
-│   │       ├── notifications_view.rs   # 「通知流转」历史记录视图与操作
-│   │       ├── remote_files.rs         # 「远程文件」浏览、分类与下载视图
-│   │       ├── micloud/                # 「小米云服务」（相册/笔记/待办/查找设备）
-│   │       ├── login.rs                # 账号登录与二次验证视图
-│   │       ├── control_center/         # 设置中心模态弹窗 (account/general/interconnect/diagnostics/about)
-│   │       └── mishare_window/         # 入站接收确认窗 (confirm_window.rs)
-│   ├── bootstrap.rs                    # 主实例的运行时装配与依赖注入
-│   ├── application_api/                # AppClient、业务接口（含 updater.rs）、模型、错误、订阅与 Unix 兼容入口
-│   ├── runtime/                        # 运行时装配、控制面与生命周期中枢
-│   │   ├── mod.rs                      # Arc<Runtime> 运行时聚合根
+│   ├── main.rs                         # Multi-role desktop entry point (daemon / --ui / confirm / mirror / firewall)
+│   ├── paths.rs                        # Data directory and platform path resolution
+│   ├── daemon/                         # Background daemon, single-instance lock, native tray, and child supervision
+│   ├── ipc/                            # Local IPC server/client and subscription bridge
+│   ├── i18n/                           # System locale detection, language preference, and EN/ZH strings
+│   ├── gpui_app/                       # Desktop frontend (standalone --ui / confirm GPUI child processes)
+│   │   ├── mod.rs                      # UI child entry, build consistency check, and macOS Dock policy
+│   │   ├── workspace.rs / workspace/   # Main workspace state machine, view routing, and shortcuts
+│   │   ├── assets.rs                   # Icon resolution, device model renders, and avatar cache
+│   │   ├── theme.rs                    # Light/dark semantic color palette and design tokens
+│   │   ├── store/                      # Domain-scoped subscriptions, cloud snapshots, and UI feedback
+│   │   ├── components/                 # Shared UI primitives
+│   │   └── views/                      # Main views and standalone popups
+│   │       ├── clipboard.rs            # "Clipboard" list and detail view
+│   │       ├── mishare.rs              # "MiShare" device cards and transfer history view
+│   │       ├── interconnect.rs         # "Interconnect" online devices view
+│   │       ├── device_detail.rs        # Device details and Ring to Find view
+│   │       ├── notifications_view.rs   # "Notifications" history view and actions
+│   │       ├── remote_files.rs         # "Files" remote browsing, categories, and download view
+│   │       ├── micloud/                # Xiaomi Cloud (Photos, Notes, Tasks, Find Device)
+│   │       ├── login.rs                # Account login and two-factor verification view
+│   │       ├── control_center/         # Settings modal (account/general/interconnect/diagnostics/about)
+│   │       └── mishare_window/         # Inbound receive confirmation dialog (confirm_window.rs)
+│   ├── bootstrap.rs                    # Primary instance runtime assembly and dependency injection
+│   ├── application_api/                # AppClient, domain APIs (incl. updater.rs), models, errors, subscriptions, Unix compat
+│   ├── runtime/                        # Runtime assembly, control plane, and lifecycle coordinator
+│   │   ├── mod.rs                      # Arc<Runtime> aggregate root
 │   │   ├── host_adapter.rs / identity_provider.rs / driver_factory.rs / service_registration.rs
-│   │   ├── p2p_services.rs             # 当前代次的 P2P 服务准入、分发与投屏保活策略
-│   │   ├── control_plane/              # 服务 API 方法分发器（snapshot / clipboard / mishare / mirror / config_account）
-│   │   ├── clipboard_store.rs          # 剪贴板历史入库、去重与防回环
-│   │   ├── updater.rs                  # 稳定版 / 预览版更新检查与安装调度
+│   │   ├── p2p_services.rs             # Per-generation P2P service admission, dispatch, and mirror keepalive policy
+│   │   ├── control_plane/              # Service API method dispatcher (snapshot / clipboard / mishare / mirror / config_account)
+│   │   ├── clipboard_store.rs          # Clipboard history persistence, deduplication, and loop prevention
+│   │   ├── updater.rs                  # Stable / nightly update checking and installation scheduling
 │   │   ├── service_threads.rs / service_events.rs / service_bus.rs
-│   │   └── sync/                       # 业务同步调度器 (devices/clipboard_sync/ble_inbound/mishare/ringfind/mirror_cast)
-│   ├── services/                       # 互联业务服务层（平行解耦 + 各自适配）
-│   │   ├── clipboard/                  # 剪贴板 Topic 编解码/处理器、历史缓存、BLE 协调与虚拟粘贴
-│   │   ├── file_transfer/              # 小米互传引擎（KCP/Express/BLE）、流式接收与确认门控
-│   │   ├── ringfind/                   # 查找设备响铃信令、BLE 握手与音频播放
-│   │   ├── notify_trans/               # 跨端通知流转、AES-GCM 解密与 MiPush 云推送
-│   │   ├── mirror/                     # 妙享投屏：Lyra 00070727、miplayService/cast、RTSP/MPEG-TS、media/decoder 与 wgpu_window
-│   │   ├── remote_file/                # 远程文件浏览与 DistributedFile 双通道（SMB / HTTP）
-│   │   ├── micloud/                    # 小米云服务 API、Passport 登录与相册/笔记/待办/查找
+│   │   └── sync/                       # Service sync schedulers (devices/clipboard_sync/ble_inbound/mishare/ringfind/mirror_cast)
+│   ├── services/                       # Interconnect business services (decoupled peers + dedicated adapters)
+│   │   ├── clipboard/                  # Clipboard topic codec/handler, history cache, BLE coordination, virtual paste
+│   │   ├── file_transfer/              # MiShare engine (KCP/Express/BLE), streaming receive, confirmation gate
+│   │   ├── ringfind/                   # Ring-to-find signaling, BLE handshake, and audio playback
+│   │   ├── notify_trans/               # Cross-device notification relay, AES-GCM decryption, MiPush cloud push
+│   │   ├── mirror/                     # Screen mirroring: Lyra 00070727, miplayService/cast, RTSP/MPEG-TS, media/decoder, wgpu_window
+│   │   ├── remote_file/                # Remote file browsing and DistributedFile dual channel (SMB / HTTP)
+│   │   ├── micloud/                    # Xiaomi Cloud API, Passport login, Photos/Notes/Tasks/Find Device
 │   │   └── {aiot_action, deviceprofile, handoff, hotspot, kv_sync, messenger, shared_channel, synergy}/
-│   ├── continuity/ & src/bluetooth/    # 桌面端过渡会话适配器与对 SDK 协议的重导出边界
-│   ├── host/                           # 桌面宿主适配层 (clipboard / storage / notify / credential_vault / cache / logging / updater)
-│   └── platform/                       # 网络接口、Wi-Fi P2P 驱动桥接、防火墙、虚拟输入与电池状态
+│   ├── continuity/ & src/bluetooth/    # Transitional desktop session adapters and SDK protocol re-export boundaries
+│   ├── host/                           # Desktop host adapters (clipboard / storage / notify / credential_vault / cache / logging / updater)
+│   └── platform/                       # Network interfaces, Wi-Fi P2P driver bridge, firewall, virtual input, battery
 ├── docs/
-│   ├── images/                         # README 展示用的脱敏界面截图（不编入二进制）
-│   ├── modules/                        # 核心模块与架构重构技术文档（01–14 + 索引）
-│   ├── architecture.md                 # 本文档
-│   ├── build.md                        # 源码构建、打包与回归验证
-│   ├── xiaomi_protocol.md              # 逆向协议规范与底层帧格式
-│   ├── xiaomi_continuity_wire_invariants.md # 字节级线路不变量规范
-│   ├── service_api.md                  # 进程内服务 API 契约
-│   └── ui_architecture_and_modal_invariants.md # GPUI 桌面端 UI 架构与模态弹窗规范
-├── .github/workflows/                  # CI 与三端 Release / Nightly 自动发布流水线 (release.yml)
-├── assets/                             # 源图片、桌面模板、assets/macos/（图标与 Finder Sync 扩展）与 assets/windows/gpui_d3d11_shaders/
-├── scripts/                            # 三端打包脚本 (.sh / .ps1)、packaging/ 安装卸载脚本、macOS 开发脚本、check_arch.sh 门禁
-├── Cargo.toml / Cargo.lock             # 主应用清单与锁文件（通过 path 依赖 interconnect-sdk/）
-├── build.rs                            # 注入 build_id、Windows PE 图标与编译期静态日志目录
-├── LICENSE                             # GNU AGPL-3.0-only 开源许可证
-├── CONTRIBUTING.md                     # 贡献流程与代码规范
-└── README.md                           # 面向终端用户的项目主页
+│   ├── images/                         # Redacted UI screenshots for README (not embedded in binaries)
+│   ├── modules/                        # Core module and architecture technical docs (01–16 + index, Chinese)
+│   ├── architecture.md / architecture.zh-CN.md # Project architecture (English / Simplified Chinese)
+│   ├── build.md / build.zh-CN.md       # Source build, packaging, and verification (English / Simplified Chinese)
+│   ├── xiaomi_protocol.md              # Reverse-engineered protocol spec and frame formats (Chinese)
+│   ├── xiaomi_continuity_wire_invariants.md # Byte-level wire invariants (Chinese)
+│   ├── service_api.md                  # In-process Service API contract (Chinese)
+│   └── ui_architecture_and_modal_invariants.md # GPUI desktop UI architecture & modal invariants (Chinese)
+├── .github/workflows/                  # CI and cross-platform Release / Nightly pipelines (release.yml)
+├── assets/                             # Source images, desktop templates, assets/macos/ (icon & Finder Sync), assets/windows/gpui_d3d11_shaders/
+├── scripts/                            # Release packaging (.sh / .ps1), packaging/ install/uninstall, macOS dev scripts, check_arch.sh
+├── Cargo.toml / Cargo.lock             # Main application manifest and lockfile (path dependency on interconnect-sdk/)
+├── build.rs                            # Injects build_id, Windows PE icon, and compile-time static log catalog
+├── LICENSE                             # GNU AGPL-3.0-only license
+├── CONTRIBUTING.md / CONTRIBUTING.zh-CN.md # Contribution workflow & guidelines (English / Simplified Chinese)
+└── README.md / README.zh-CN.md         # End-user project homepage (English / Simplified Chinese)
 ```
 
-桌面主程序 `xiaomi_interconnect`（`src/main.rs`）是 `cargo run` 的默认目标。Linux 发布脚本还会启用 `linux-p2p-helper`，构建并打包独立的 [`xiaomi-p2p-client`](../interconnect-sdk/crates/interconnect-driver-linux/src/wifi_p2p/helper/main.rs)。它只在单次授权期间处理 Wi-Fi Direct 入组，父进程关闭输入后会清理本次申请的组。
+The desktop binary `xiaomi_interconnect` (`src/main.rs`) is the default `cargo run` target. Linux release packaging also enables `linux-p2p-helper` to build and bundle the standalone [`xiaomi-p2p-client`](../interconnect-sdk/crates/interconnect-driver-linux/src/wifi_p2p/helper/main.rs). It handles Wi-Fi Direct group joining only for a single authorization session and tears down the requested group once the parent closes stdin.
 
-应用构建使用根目录的 `Cargo.lock`，独立验证 SDK 时使用 `interconnect-sdk/Cargo.lock`。两者共用根目录的 `target/`，运行 `cargo clean` 会同时清理这份共享缓存。升级 SDK 版本时，同步更新应用清单中的版本要求，并运行 `bash scripts/verify.sh`。
+Application builds use the root `Cargo.lock`, while standalone SDK verification uses `interconnect-sdk/Cargo.lock`. Both share the root `target/` directory, so `cargo clean` clears both caches. When bumping the SDK version, update the version requirement in the root manifest and run `bash scripts/verify.sh`.

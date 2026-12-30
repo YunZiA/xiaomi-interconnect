@@ -624,94 +624,207 @@ pub(super) mod tests {
         assert_eq!(driver.0.load(Ordering::Relaxed), 0);
     }
 
-    #[test]
-    fn idle_wifi_join_succeeds_under_concurrent_only_even_after_adapter_becomes_connected() {
-        use crate::driver_api::wifi_p2p::{WifiConnectionState, WifiDirectMode};
-        use crate::transport::p2p::{P2pPolicy, P2pPreference};
+    /// 共用的 ConcurrentOnly 宿主桩，可选注入授权期间回调以模拟并发换网竞态。
+    struct ConcurrentTestHost {
+        on_authorize: Option<Box<dyn Fn() + Send + Sync>>,
+    }
 
-        struct IdleToConnectedDriver {
-            connected: AtomicBool,
-            restored: Arc<AtomicBool>,
+    impl ConcurrentTestHost {
+        fn new() -> Arc<Self> {
+            Arc::new(Self { on_authorize: None })
         }
-        impl WifiP2pDriver for IdleToConnectedDriver {
-            fn capabilities(&self) -> P2pCapabilities {
-                P2pCapabilities {
-                    join_legacy_ap: true,
-                    discover_group: false,
-                    host_autonomous_go: false,
+
+        fn with_on_authorize(f: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
+            Arc::new(Self {
+                on_authorize: Some(Box::new(f)),
+            })
+        }
+    }
+
+    impl crate::host_api::HostAdapter for ConcurrentTestHost {
+        fn snapshot(&self) -> crate::host_api::HostSnapshot {
+            unreachable!()
+        }
+        fn hardware_descriptor(&self) -> crate::domain::hardware::HardwareDescriptor {
+            unreachable!()
+        }
+        fn local_interfaces(&self) -> Vec<crate::host_api::LocalInterfaceInfo> {
+            Vec::new()
+        }
+        fn local_network_identity(&self) -> crate::host_api::LocalNetworkIdentity {
+            Default::default()
+        }
+        fn wifi_direct_mode(&self) -> crate::driver_api::wifi_p2p::WifiDirectMode {
+            crate::driver_api::wifi_p2p::WifiDirectMode::ConcurrentOnly
+        }
+        fn authorize_p2p_action_with_impact(
+            &self,
+            _: &str,
+            _: P2pAction,
+            switches_primary_wifi: bool,
+            active: &dyn Fn() -> bool,
+        ) -> bool {
+            if let Some(hook) = &self.on_authorize {
+                assert!(!switches_primary_wifi);
+                assert!(active());
+                hook();
+            }
+            true
+        }
+    }
+
+    enum IdleJoinBehavior {
+        /// 直接关联成功并将网卡置为 Connected。
+        ConnectOk,
+        /// 不应触发入组。
+        RejectJoin,
+        /// 关联前通过 will_associate 后将实时 SSID 设为指定值并返回守卫。
+        AssociateToSsid(String),
+        /// 写配置阶段用户切网，触发 will_associate 拒绝并清理临时配置。
+        RaceDuringProfileWrite,
+    }
+
+    struct ConfigurableIdleWifiDriver {
+        live_ssid: std::sync::Mutex<Option<String>>,
+        stale_local_info: bool,
+        behavior: IdleJoinBehavior,
+        restored: Arc<AtomicBool>,
+        joins: AtomicUsize,
+        profile_written: AtomicBool,
+        profile_cleaned_up: AtomicBool,
+    }
+
+    impl ConfigurableIdleWifiDriver {
+        fn new(behavior: IdleJoinBehavior, stale_local_info: bool) -> Arc<Self> {
+            Arc::new(Self {
+                live_ssid: std::sync::Mutex::new(None),
+                stale_local_info,
+                behavior,
+                restored: Arc::new(AtomicBool::new(false)),
+                joins: AtomicUsize::new(0),
+                profile_written: AtomicBool::new(false),
+                profile_cleaned_up: AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl WifiP2pDriver for ConfigurableIdleWifiDriver {
+        fn capabilities(&self) -> P2pCapabilities {
+            P2pCapabilities {
+                join_legacy_ap: true,
+                discover_group: false,
+                host_autonomous_go: false,
+            }
+        }
+        fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
+            use crate::driver_api::wifi_p2p::WifiConnectionState;
+            let connected = !self.stale_local_info && self.live_ssid.lock().unwrap().is_some();
+            Some(WifiInterfaceInfo {
+                state: if connected {
+                    WifiConnectionState::Connected
+                } else {
+                    WifiConnectionState::Disconnected
+                },
+                ..Default::default()
+            })
+        }
+        fn live_wifi_association(&self) -> Option<crate::driver_api::wifi_p2p::LiveWifiAssociation> {
+            use crate::driver_api::wifi_p2p::{LiveWifiAssociation, WifiConnectionState};
+            let ssid = self.live_ssid.lock().unwrap().clone();
+            Some(LiveWifiAssociation {
+                state: if ssid.is_some() {
+                    WifiConnectionState::Connected
+                } else {
+                    WifiConnectionState::Disconnected
+                },
+                connected_ssid: ssid,
+                interface: Some(NetworkInterfaceId("wlan0".into())),
+            })
+        }
+        fn join_group(
+            &self,
+            _: &P2pJoinConfig,
+            _: StopToken,
+        ) -> anyhow::Result<P2pAssociation> {
+            match &self.behavior {
+                IdleJoinBehavior::ConnectOk => {
+                    *self.live_ssid.lock().unwrap() = Some("DIRECT-fixture-go".into());
+                    Ok(P2pAssociation {
+                        local_addr: "192.0.2.2".parse().unwrap(),
+                        interface: NetworkInterfaceId("wlan0".into()),
+                        guard: Box::new(FakeGuard(Arc::clone(&self.restored))),
+                    })
+                }
+                IdleJoinBehavior::RejectJoin => {
+                    self.joins.fetch_add(1, Ordering::Release);
+                    anyhow::bail!("不应触发切网入组")
+                }
+                _ => anyhow::bail!("unused"),
+            }
+        }
+        fn join_group_staged(
+            &self,
+            config: &P2pJoinConfig,
+            stop: StopToken,
+            active: &dyn Fn() -> bool,
+            will_associate: &dyn Fn() -> bool,
+        ) -> anyhow::Result<P2pAssociation> {
+            match &self.behavior {
+                IdleJoinBehavior::ConnectOk | IdleJoinBehavior::RejectJoin => {
+                    anyhow::ensure!(active() && will_associate(), "关联前校验未通过");
+                    self.join_group(config, stop)
+                }
+                IdleJoinBehavior::AssociateToSsid(target_ssid) => {
+                    anyhow::ensure!(will_associate(), "关联前校验未通过");
+                    *self.live_ssid.lock().unwrap() = Some(target_ssid.clone());
+                    Ok(P2pAssociation {
+                        local_addr: "192.0.2.2".parse().unwrap(),
+                        interface: NetworkInterfaceId("wlan0".into()),
+                        guard: Box::new(FakeGuard(Arc::clone(&self.restored))),
+                    })
+                }
+                IdleJoinBehavior::RaceDuringProfileWrite => {
+                    anyhow::ensure!(active(), "写配置前许可已撤销");
+                    self.profile_written.store(true, Ordering::Release);
+                    *self.live_ssid.lock().unwrap() = Some("fixture-home-wifi".into());
+                    if !will_associate() {
+                        self.profile_cleaned_up.store(true, Ordering::Release);
+                        anyhow::bail!("切网前复核发现用户已连接新 Wi-Fi，已中止并清理临时配置");
+                    }
+                    self.joins.fetch_add(1, Ordering::Release);
+                    anyhow::bail!("不应执行到实际切网")
                 }
             }
-            fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
-                Some(WifiInterfaceInfo {
-                    state: if self.connected.load(Ordering::Acquire) {
-                        WifiConnectionState::Connected
-                    } else {
-                        WifiConnectionState::Disconnected
-                    },
-                    ..Default::default()
-                })
-            }
-            fn join_group(
-                &self,
-                _: &P2pJoinConfig,
-                _: StopToken,
-            ) -> anyhow::Result<P2pAssociation> {
-                // 模拟空闲 Wi-Fi 网卡成功连上手机 GO，网卡状态即时变为 Connected。
-                self.connected.store(true, Ordering::Release);
-                Ok(P2pAssociation {
-                    local_addr: "192.0.2.2".parse().unwrap(),
-                    interface: NetworkInterfaceId("wlan0".into()),
-                    guard: Box::new(FakeGuard(Arc::clone(&self.restored))),
-                })
-            }
         }
+    }
 
-        struct ConcurrentDesktopLikeHost {
-            mode: std::sync::Mutex<WifiDirectMode>,
-        }
-        impl crate::host_api::HostAdapter for ConcurrentDesktopLikeHost {
-            fn snapshot(&self) -> crate::host_api::HostSnapshot {
-                unreachable!()
-            }
-            fn hardware_descriptor(&self) -> crate::domain::hardware::HardwareDescriptor {
-                unreachable!()
-            }
-            fn local_interfaces(&self) -> Vec<crate::host_api::LocalInterfaceInfo> {
-                Vec::new()
-            }
-            fn local_network_identity(&self) -> crate::host_api::LocalNetworkIdentity {
-                Default::default()
-            }
-            fn wifi_direct_mode(&self) -> WifiDirectMode {
-                *self.mode.lock().unwrap()
-            }
-        }
+    #[test]
+    fn idle_wifi_join_succeeds_under_concurrent_only_even_after_adapter_becomes_connected() {
+        use crate::transport::p2p::{P2pPolicy, P2pPreference};
 
-        let restored = Arc::new(AtomicBool::new(false));
-        let driver = Arc::new(IdleToConnectedDriver {
-            connected: AtomicBool::new(false),
-            restored: Arc::clone(&restored),
-        });
-        let host = Arc::new(ConcurrentDesktopLikeHost {
-            mode: std::sync::Mutex::new(WifiDirectMode::ConcurrentOnly),
-        });
-        let policy = P2pPolicy::new(driver.clone(), P2pPreference::Auto).with_host(host);
+        let driver = ConfigurableIdleWifiDriver::new(IdleJoinBehavior::ConnectOk, false);
+        let policy = P2pPolicy::new(driver.clone(), P2pPreference::Auto)
+            .with_host(ConcurrentTestHost::new());
+        let cfg = WifiP2pConfig {
+            ssid: "DIRECT-fixture-go".into(),
+            ..Default::default()
+        };
         let assoc = policy
             .join_for_service(
                 "com.miui.mishare.connectivity:miShareBasic",
                 false,
-                &WifiP2pConfig::default(),
+                &cfg,
                 &StopToken::default(),
                 || Ok(()),
             )
             .expect("有线上网 + Wi-Fi 空闲入组成功后不应被误判切网并撤销");
-        assert!(!restored.load(Ordering::Acquire));
+        assert!(!driver.restored.load(Ordering::Acquire));
         assert_eq!(
             policy.active_p2p_action(),
             Some(P2pAction::JoinLegacySwitchSta)
         );
         drop(assoc);
-        assert!(restored.load(Ordering::Acquire));
+        assert!(driver.restored.load(Ordering::Acquire));
         assert_eq!(policy.active_p2p_action(), None);
     }
 
@@ -816,92 +929,12 @@ pub(super) mod tests {
 
     #[test]
     fn idle_wifi_aborts_if_user_connects_to_other_wifi_during_authorization() {
-        use crate::driver_api::wifi_p2p::{
-            LiveWifiAssociation, WifiConnectionState, WifiDirectMode,
-        };
         use crate::transport::p2p::{P2pPolicy, P2pPreference};
-        use std::sync::Mutex;
 
-        struct AuthRaceDriver {
-            live_ssid: Mutex<Option<String>>,
-            joins: AtomicUsize,
-        }
-        impl WifiP2pDriver for AuthRaceDriver {
-            fn capabilities(&self) -> P2pCapabilities {
-                P2pCapabilities {
-                    join_legacy_ap: true,
-                    discover_group: false,
-                    host_autonomous_go: false,
-                }
-            }
-            fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
-                Some(WifiInterfaceInfo {
-                    state: WifiConnectionState::Disconnected,
-                    ..Default::default()
-                })
-            }
-            fn live_wifi_association(&self) -> Option<LiveWifiAssociation> {
-                let ssid = self.live_ssid.lock().unwrap().clone();
-                Some(LiveWifiAssociation {
-                    state: if ssid.is_some() {
-                        WifiConnectionState::Connected
-                    } else {
-                        WifiConnectionState::Disconnected
-                    },
-                    connected_ssid: ssid,
-                    interface: Some(NetworkInterfaceId("wlan0".into())),
-                })
-            }
-            fn join_group(
-                &self,
-                _: &P2pJoinConfig,
-                _: StopToken,
-            ) -> anyhow::Result<P2pAssociation> {
-                self.joins.fetch_add(1, Ordering::Release);
-                anyhow::bail!("不应触发切网入组")
-            }
-        }
-
-        struct UserConnectsDuringAuthHost {
-            driver: Arc<AuthRaceDriver>,
-        }
-        impl crate::host_api::HostAdapter for UserConnectsDuringAuthHost {
-            fn snapshot(&self) -> crate::host_api::HostSnapshot {
-                unreachable!()
-            }
-            fn hardware_descriptor(&self) -> crate::domain::hardware::HardwareDescriptor {
-                unreachable!()
-            }
-            fn local_interfaces(&self) -> Vec<crate::host_api::LocalInterfaceInfo> {
-                Vec::new()
-            }
-            fn local_network_identity(&self) -> crate::host_api::LocalNetworkIdentity {
-                Default::default()
-            }
-            fn wifi_direct_mode(&self) -> WifiDirectMode {
-                WifiDirectMode::ConcurrentOnly
-            }
-            fn authorize_p2p_action_with_impact(
-                &self,
-                _: &str,
-                _: P2pAction,
-                switches_primary_wifi: bool,
-                active: &dyn Fn() -> bool,
-            ) -> bool {
-                assert!(!switches_primary_wifi);
-                assert!(active());
-                // 模拟用户在授权窗口内手动连接了家庭 Wi-Fi。
-                *self.driver.live_ssid.lock().unwrap() = Some("fixture-home-wifi".into());
-                true
-            }
-        }
-
-        let driver = Arc::new(AuthRaceDriver {
-            live_ssid: Mutex::new(None),
-            joins: AtomicUsize::new(0),
-        });
-        let host = Arc::new(UserConnectsDuringAuthHost {
-            driver: Arc::clone(&driver),
+        let driver = ConfigurableIdleWifiDriver::new(IdleJoinBehavior::RejectJoin, true);
+        let driver_for_hook = Arc::clone(&driver);
+        let host = ConcurrentTestHost::with_on_authorize(move || {
+            *driver_for_hook.live_ssid.lock().unwrap() = Some("fixture-home-wifi".into());
         });
         let policy = P2pPolicy::new(driver.clone(), P2pPreference::Auto).with_host(host);
         let cfg = WifiP2pConfig {
@@ -921,195 +954,8 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn idle_wifi_aborts_if_user_connects_during_scan_even_when_cached_local_info_is_stale() {
-        use crate::driver_api::wifi_p2p::{
-            LiveWifiAssociation, WifiConnectionState, WifiDirectMode,
-        };
-        use crate::transport::p2p::{P2pPolicy, P2pPreference};
-        use std::sync::Mutex;
-
-        struct StaleCacheScanRaceDriver {
-            live_ssid: Mutex<Option<String>>,
-            connect_attempts: AtomicUsize,
-        }
-        impl WifiP2pDriver for StaleCacheScanRaceDriver {
-            fn capabilities(&self) -> P2pCapabilities {
-                P2pCapabilities {
-                    join_legacy_ap: true,
-                    discover_group: false,
-                    host_autonomous_go: false,
-                }
-            }
-            fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
-                // 模拟 Windows 5 秒状态缓存仍然返回陈旧的 Disconnected。
-                Some(WifiInterfaceInfo {
-                    state: WifiConnectionState::Disconnected,
-                    ..Default::default()
-                })
-            }
-            fn live_wifi_association(&self) -> Option<LiveWifiAssociation> {
-                let ssid = self.live_ssid.lock().unwrap().clone();
-                Some(LiveWifiAssociation {
-                    state: if ssid.is_some() {
-                        WifiConnectionState::Connected
-                    } else {
-                        WifiConnectionState::Disconnected
-                    },
-                    connected_ssid: ssid,
-                    interface: Some(NetworkInterfaceId("wlan0".into())),
-                })
-            }
-            fn join_group(
-                &self,
-                _: &P2pJoinConfig,
-                _: StopToken,
-            ) -> anyhow::Result<P2pAssociation> {
-                anyhow::bail!("unused")
-            }
-            fn join_group_staged(
-                &self,
-                _: &P2pJoinConfig,
-                _: StopToken,
-                _: &dyn Fn() -> bool,
-                will_associate: &dyn Fn() -> bool,
-            ) -> anyhow::Result<P2pAssociation> {
-                // 模拟扫描探测期间用户连上了家庭 Wi-Fi，此时提交关联前的 will_associate() 必须拒绝。
-                *self.live_ssid.lock().unwrap() = Some("fixture-home-wifi".into());
-                if !will_associate() {
-                    anyhow::bail!("扫描期间用户已连上其他 Wi-Fi，放弃关联");
-                }
-                self.connect_attempts.fetch_add(1, Ordering::Release);
-                anyhow::bail!("不应执行到实际关联")
-            }
-        }
-
-        struct ConcurrentHost;
-        impl crate::host_api::HostAdapter for ConcurrentHost {
-            fn snapshot(&self) -> crate::host_api::HostSnapshot {
-                unreachable!()
-            }
-            fn hardware_descriptor(&self) -> crate::domain::hardware::HardwareDescriptor {
-                unreachable!()
-            }
-            fn local_interfaces(&self) -> Vec<crate::host_api::LocalInterfaceInfo> {
-                Vec::new()
-            }
-            fn local_network_identity(&self) -> crate::host_api::LocalNetworkIdentity {
-                Default::default()
-            }
-            fn wifi_direct_mode(&self) -> WifiDirectMode {
-                WifiDirectMode::ConcurrentOnly
-            }
-        }
-
-        let driver = Arc::new(StaleCacheScanRaceDriver {
-            live_ssid: Mutex::new(None),
-            connect_attempts: AtomicUsize::new(0),
-        });
-        let policy =
-            P2pPolicy::new(driver.clone(), P2pPreference::Auto).with_host(Arc::new(ConcurrentHost));
-        let cfg = WifiP2pConfig {
-            ssid: "DIRECT-fixture-go".into(),
-            ..Default::default()
-        };
-        assert!(policy
-            .join_for_service(
-                "com.miui.mishare.connectivity:miShareBasic",
-                false,
-                &cfg,
-                &StopToken::default(),
-                || Ok(()),
-            )
-            .is_err());
-        assert_eq!(driver.connect_attempts.load(Ordering::Acquire), 0);
-    }
-
-    #[test]
     fn idle_wifi_distinguishes_target_p2p_ssid_from_user_newly_connected_ssid_after_associate() {
-        use crate::driver_api::wifi_p2p::{
-            LiveWifiAssociation, WifiConnectionState, WifiDirectMode,
-        };
         use crate::transport::p2p::{P2pPolicy, P2pPreference};
-        use std::sync::Mutex;
-
-        struct StagedSsidDriver {
-            live_ssid: Mutex<Option<String>>,
-            result_ssid: String,
-            restored: Arc<AtomicBool>,
-        }
-        impl WifiP2pDriver for StagedSsidDriver {
-            fn capabilities(&self) -> P2pCapabilities {
-                P2pCapabilities {
-                    join_legacy_ap: true,
-                    discover_group: false,
-                    host_autonomous_go: false,
-                }
-            }
-            fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
-                let ssid = self.live_ssid.lock().unwrap().clone();
-                Some(WifiInterfaceInfo {
-                    state: if ssid.is_some() {
-                        WifiConnectionState::Connected
-                    } else {
-                        WifiConnectionState::Disconnected
-                    },
-                    ..Default::default()
-                })
-            }
-            fn live_wifi_association(&self) -> Option<LiveWifiAssociation> {
-                let ssid = self.live_ssid.lock().unwrap().clone();
-                Some(LiveWifiAssociation {
-                    state: if ssid.is_some() {
-                        WifiConnectionState::Connected
-                    } else {
-                        WifiConnectionState::Disconnected
-                    },
-                    connected_ssid: ssid,
-                    interface: Some(NetworkInterfaceId("wlan0".into())),
-                })
-            }
-            fn join_group(
-                &self,
-                _: &P2pJoinConfig,
-                _: StopToken,
-            ) -> anyhow::Result<P2pAssociation> {
-                anyhow::bail!("unused")
-            }
-            fn join_group_staged(
-                &self,
-                _: &P2pJoinConfig,
-                _: StopToken,
-                _: &dyn Fn() -> bool,
-                will_associate: &dyn Fn() -> bool,
-            ) -> anyhow::Result<P2pAssociation> {
-                anyhow::ensure!(will_associate(), "关联前校验未通过");
-                *self.live_ssid.lock().unwrap() = Some(self.result_ssid.clone());
-                Ok(P2pAssociation {
-                    local_addr: "192.0.2.2".parse().unwrap(),
-                    interface: NetworkInterfaceId("wlan0".into()),
-                    guard: Box::new(FakeGuard(Arc::clone(&self.restored))),
-                })
-            }
-        }
-
-        struct ConcurrentHost;
-        impl crate::host_api::HostAdapter for ConcurrentHost {
-            fn snapshot(&self) -> crate::host_api::HostSnapshot {
-                unreachable!()
-            }
-            fn hardware_descriptor(&self) -> crate::domain::hardware::HardwareDescriptor {
-                unreachable!()
-            }
-            fn local_interfaces(&self) -> Vec<crate::host_api::LocalInterfaceInfo> {
-                Vec::new()
-            }
-            fn local_network_identity(&self) -> crate::host_api::LocalNetworkIdentity {
-                Default::default()
-            }
-            fn wifi_direct_mode(&self) -> WifiDirectMode {
-                WifiDirectMode::ConcurrentOnly
-            }
-        }
 
         let cfg = WifiP2pConfig {
             ssid: "DIRECT-fixture-go".into(),
@@ -1117,14 +963,12 @@ pub(super) mod tests {
         };
 
         // 子场景 A：关联后网卡连上了本次目标 P2P GO（DIRECT-fixture-go），不应自我撤销。
-        let restored_ok = Arc::new(AtomicBool::new(false));
-        let ok_driver = Arc::new(StagedSsidDriver {
-            live_ssid: Mutex::new(None),
-            result_ssid: "DIRECT-fixture-go".into(),
-            restored: Arc::clone(&restored_ok),
-        });
-        let ok_policy =
-            P2pPolicy::new(ok_driver, P2pPreference::Auto).with_host(Arc::new(ConcurrentHost));
+        let ok_driver = ConfigurableIdleWifiDriver::new(
+            IdleJoinBehavior::AssociateToSsid("DIRECT-fixture-go".into()),
+            false,
+        );
+        let ok_policy = P2pPolicy::new(ok_driver.clone(), P2pPreference::Auto)
+            .with_host(ConcurrentTestHost::new());
         let assoc = ok_policy
             .join_for_service(
                 "com.miui.mishare.connectivity:miShareBasic",
@@ -1134,19 +978,17 @@ pub(super) mod tests {
                 || Ok(()),
             )
             .expect("关联到目标 P2P GO 时应保持成功");
-        assert!(!restored_ok.load(Ordering::Acquire));
+        assert!(!ok_driver.restored.load(Ordering::Acquire));
         drop(assoc);
-        assert!(restored_ok.load(Ordering::Acquire));
+        assert!(ok_driver.restored.load(Ordering::Acquire));
 
         // 子场景 B：关联期间用户切到了其他 Wi-Fi（fixture-office-wifi != DIRECT-fixture-go），必须中止并释放守卫。
-        let restored_mismatch = Arc::new(AtomicBool::new(false));
-        let mismatch_driver = Arc::new(StagedSsidDriver {
-            live_ssid: Mutex::new(None),
-            result_ssid: "fixture-office-wifi".into(),
-            restored: Arc::clone(&restored_mismatch),
-        });
-        let mismatch_policy = P2pPolicy::new(mismatch_driver, P2pPreference::Auto)
-            .with_host(Arc::new(ConcurrentHost));
+        let mismatch_driver = ConfigurableIdleWifiDriver::new(
+            IdleJoinBehavior::AssociateToSsid("fixture-office-wifi".into()),
+            false,
+        );
+        let mismatch_policy = P2pPolicy::new(mismatch_driver.clone(), P2pPreference::Auto)
+            .with_host(ConcurrentTestHost::new());
         assert!(mismatch_policy
             .join_for_service(
                 "com.miui.mishare.connectivity:miShareBasic",
@@ -1156,106 +998,17 @@ pub(super) mod tests {
                 || Ok(()),
             )
             .is_err());
-        assert!(restored_mismatch.load(Ordering::Acquire));
+        assert!(mismatch_driver.restored.load(Ordering::Acquire));
     }
 
     #[test]
     fn idle_wifi_aborts_when_user_connects_between_profile_write_and_final_switch() {
-        use crate::driver_api::wifi_p2p::{
-            LiveWifiAssociation, WifiConnectionState, WifiDirectMode,
-        };
         use crate::transport::p2p::{P2pPolicy, P2pPreference};
-        use std::sync::Mutex;
 
-        struct ThreeStepDriver {
-            live_ssid: Mutex<Option<String>>,
-            profile_written: AtomicBool,
-            profile_cleaned_up: AtomicBool,
-            radio_switches: AtomicUsize,
-        }
-        impl WifiP2pDriver for ThreeStepDriver {
-            fn capabilities(&self) -> P2pCapabilities {
-                P2pCapabilities {
-                    join_legacy_ap: true,
-                    discover_group: false,
-                    host_autonomous_go: false,
-                }
-            }
-            fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
-                Some(WifiInterfaceInfo {
-                    state: WifiConnectionState::Disconnected,
-                    ..Default::default()
-                })
-            }
-            fn live_wifi_association(&self) -> Option<LiveWifiAssociation> {
-                let ssid = self.live_ssid.lock().unwrap().clone();
-                Some(LiveWifiAssociation {
-                    state: if ssid.is_some() {
-                        WifiConnectionState::Connected
-                    } else {
-                        WifiConnectionState::Disconnected
-                    },
-                    connected_ssid: ssid,
-                    interface: Some(NetworkInterfaceId("wlan0".into())),
-                })
-            }
-            fn join_group(
-                &self,
-                _: &P2pJoinConfig,
-                _: StopToken,
-            ) -> anyhow::Result<P2pAssociation> {
-                anyhow::bail!("unused")
-            }
-            fn join_group_staged(
-                &self,
-                _: &P2pJoinConfig,
-                _: StopToken,
-                active: &dyn Fn() -> bool,
-                will_associate: &dyn Fn() -> bool,
-            ) -> anyhow::Result<P2pAssociation> {
-                // 步骤 1：写临时 profile 前检查许可（此时 Wi-Fi 空闲）。
-                anyhow::ensure!(active(), "写配置前许可已撤销");
-                // 步骤 2：写入临时 profile（对应 nmcli connection add / WlanSetProfile），
-                // 期间用户连上了自己的 Wi-Fi。
-                self.profile_written.store(true, Ordering::Release);
-                *self.live_ssid.lock().unwrap() = Some("fixture-home-wifi".into());
-                // 步骤 3：真正执行 connection up / WlanConnect 前再次复核 will_associate()。
-                if !will_associate() {
-                    self.profile_cleaned_up.store(true, Ordering::Release);
-                    anyhow::bail!("切网前复核发现用户已连接新 Wi-Fi，已中止并清理临时配置");
-                }
-                self.radio_switches.fetch_add(1, Ordering::Release);
-                anyhow::bail!("不应执行到实际切网")
-            }
-        }
-
-        struct ConcurrentHost;
-        impl crate::host_api::HostAdapter for ConcurrentHost {
-            fn snapshot(&self) -> crate::host_api::HostSnapshot {
-                unreachable!()
-            }
-            fn hardware_descriptor(&self) -> crate::domain::hardware::HardwareDescriptor {
-                unreachable!()
-            }
-            fn local_interfaces(&self) -> Vec<crate::host_api::LocalInterfaceInfo> {
-                Vec::new()
-            }
-            fn local_network_identity(&self) -> crate::host_api::LocalNetworkIdentity {
-                Default::default()
-            }
-            fn wifi_direct_mode(&self) -> WifiDirectMode {
-                WifiDirectMode::ConcurrentOnly
-            }
-        }
-
-        let driver = Arc::new(ThreeStepDriver {
-            live_ssid: Mutex::new(None),
-            profile_written: AtomicBool::new(false),
-            profile_cleaned_up: AtomicBool::new(false),
-            radio_switches: AtomicUsize::new(0),
-        });
-        let policy =
-            P2pPolicy::new(driver.clone(), P2pPreference::Auto).with_host(Arc::new(ConcurrentHost));
+        let driver =
+            ConfigurableIdleWifiDriver::new(IdleJoinBehavior::RaceDuringProfileWrite, true);
+        let policy = P2pPolicy::new(driver.clone(), P2pPreference::Auto)
+            .with_host(ConcurrentTestHost::new());
         let cfg = WifiP2pConfig {
             ssid: "DIRECT-fixture-go".into(),
             ..Default::default()
@@ -1271,6 +1024,6 @@ pub(super) mod tests {
             .is_err());
         assert!(driver.profile_written.load(Ordering::Acquire));
         assert!(driver.profile_cleaned_up.load(Ordering::Acquire));
-        assert_eq!(driver.radio_switches.load(Ordering::Acquire), 0);
+        assert_eq!(driver.joins.load(Ordering::Acquire), 0);
     }
 }

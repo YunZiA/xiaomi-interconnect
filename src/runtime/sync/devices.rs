@@ -323,21 +323,29 @@ impl Runtime {
         let snapshot = self.sdk_host.snapshot();
         let local_id = snapshot.local_device.local_ble_short_id.to_string();
         let current_gen = self.transport.current_generation();
-        let devices = current_gen
+        let mut devices = current_gen
             .as_ref()
             .and_then(|generation| generation.discovery.as_ref())
             .map(|disc| disc.get_discovered())
             .unwrap_or_default();
+        let additional = self.identities.active_engines();
+        for discovery in additional.iter().filter_map(|engine| engine.discovery()) {
+            for candidate in discovery.get_discovered() {
+                if !devices.iter().any(|d| d.account_hash == candidate.account_hash
+                    && same_device_id(&d.device_id, &candidate.device_id)) {
+                    devices.push(candidate);
+                }
+            }
+        }
         let same_account_hash = match self.account.same_account_hash.lock() {
             Ok(guard) => *guard,
             Err(_) => return Vec::new(),
         };
-        let mut devices = filter_visible_discovered_devices(
+        let devices = filter_visible_discovered_devices(
             devices,
             Some(&local_id),
             same_account_hash,
         );
-        devices.retain(|device| !self.lan_receiver.is_local(&device.device_id));
         let Some(account) = self.current_credential().filter(|_| same_account_hash.is_some()) else {
             return Vec::new();
         };
@@ -352,8 +360,11 @@ impl Runtime {
             })
             .unwrap_or_default();
         let ble_authenticated = self.authenticated_ble_device_ids();
-        let persisted_meta = load_account_endpoints(&self.identity_data_dir(), Some(&account.user_id)).unwrap_or_default();
-        let devices = connection::assemble_visible_devices(
+        let mut persisted_meta = load_account_endpoints(&self.identity_data_dir(), Some(&account.user_id)).unwrap_or_default();
+        for engine in &additional {
+            connection::add_authenticated_names(&mut persisted_meta, &engine.snapshot());
+        }
+        let mut devices = connection::assemble_visible_devices(
             devices,
             Some(&local_id),
             same_account_hash,
@@ -362,6 +373,7 @@ impl Runtime {
             &ble_authenticated,
             is_same_lan_subnet,
         );
+        devices.retain(|device| !self.is_local_identity(&device.device_id));
         if self.account_session_generation() == account_generation
             && self.sdk_host.snapshot().identity_revision == snapshot.identity_revision
         { devices } else { Vec::new() }

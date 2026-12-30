@@ -70,6 +70,10 @@ impl MiShareGattSession {
         p2p: &interconnect_core::sdk::P2pPolicy,
         stop: &interconnect_core::driver_api::StopToken,
     ) -> Result<GattTransfer> {
+        anyhow::ensure!(
+            ft_engine.primary_send_enabled() && !ft_engine.same_account_wlan_only(),
+            "当前互传发送身份不支持蓝牙协商"
+        );
         // 互传已经开始后不得隐式重复传输，尤其不能重试对端主动拒连。
         let mut connected = false;
         let result = run_interactive_gatt_once(&adapter, endpoint, can_connect, "MiShare", |client| {
@@ -660,7 +664,7 @@ impl MiShareGattSession {
                                     if let Some(ref peer_query) = upg.server_query {
                                         if !is_mc_frame
                                             && logi.encrypt
-                                            && peer_query.can_be_client
+                                            && peer_query.can_be_client_enabled()
                                             && p2p.allow_host_autonomous_go(wire.target, peer_on_lan)
                                         {
                                             if let Some(keys) = auth_state.active_keys.as_ref() {

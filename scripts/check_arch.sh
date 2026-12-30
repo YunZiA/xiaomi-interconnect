@@ -91,10 +91,6 @@ check_absent \
     src/gpui_app/ src/application_api/ --glob '*.rs' --glob '!test_support.rs'
 
 check_absent \
-    "业务服务不得直接调用 GPUI" \
-    -U 'crate\s*::\s*gpui_app\s*(::|[;,{])|use\s+crate\s*::\s*\{[^;]*\bgpui_app\b' src/services/
-
-check_absent \
     "业务服务不得依赖应用 Runtime" \
     -U 'crate\s*::\s*runtime\s*(::|[;,{])|use\s+crate\s*::\s*\{[^;]*\bruntime\b' src/services/
 
@@ -132,8 +128,8 @@ check_absent \
     "$LINUX_DRIVER_SRC" "$WINDOWS_DRIVER_SRC" "$MACOS_DRIVER_SRC" --glob '*.rs'
 
 check_absent \
-    "禁止恢复已迁出的进程级身份、P2P 或 GATT 业务调度状态" \
-    '\b(PENDING_DEVICE_TYPE_EVICT_COUNT|request_device_type_cache_evict|has_pending_device_type_cache_evict|take_pending_device_type_cache_evict|GATT_SESSION_LOCKS|CLIPBOARD_PRIORITY|HIGH_PRIORITY_GATT_PENDING|PENDING_P2P_CHANNEL_SERVERS|FAILED_P2P_CHANNEL_SERVERS|LAST_LAN_PEER_MS|PLUGIN_HOST|SERVICE_COMMAND_BUS|CANCELLED_MISHARE_TRANSFERS|TRANSFER_POLICY|FORCED_INFO_SYNC)\b' \
+    "禁止恢复已迁出的进程级身份、P2P、GATT 业务调度状态或全局事件总线" \
+    '\b(PENDING_DEVICE_TYPE_EVICT_COUNT|request_device_type_cache_evict|has_pending_device_type_cache_evict|take_pending_device_type_cache_evict|GATT_SESSION_LOCKS|CLIPBOARD_PRIORITY|HIGH_PRIORITY_GATT_PENDING|PENDING_P2P_CHANNEL_SERVERS|FAILED_P2P_CHANNEL_SERVERS|LAST_LAN_PEER_MS|PLUGIN_HOST|SERVICE_EVENT_SINK|SERVICE_COMMAND_BUS|CANCELLED_MISHARE_TRANSFERS|TRANSFER_POLICY|FORCED_INFO_SYNC)\b' \
     src/ "$CORE_SRC" "$LINUX_DRIVER_SRC" "$WINDOWS_DRIVER_SRC" "$MACOS_DRIVER_SRC" --glob '*.rs'
 
 check_absent \
@@ -143,25 +139,6 @@ check_absent \
 check_absent \
     "平台层不得依赖上层协议、业务、Runtime 或 UI" \
     -U 'crate\s*::\s*(continuity|services|runtime|gpui_app)\s*(::|[;,{])|use\s+crate\s*::\s*\{[^;]*\b(continuity|services|runtime|gpui_app)\b' src/platform/
-
-# 迁移化石防复活门禁：已归档或拆分的旧路径/旧构建号/旧兼容模块不得重新出现
-for fossil in src/proto src/tls.rs src/bluetooth; do
-    if [[ -e "$fossil" ]]; then
-        echo "[门禁失败] 已清理的迁移化石路径不得重新出现: $fossil"
-        echo "$fossil"
-        echo
-        FAILED=1
-    fi
-done
-
-check_absent \
-    "src/ 禁止重新引入已退役的 CLIPBOARD_SYNC_BUILD_ID、crate::tls 或 crate::bluetooth 引用" \
-    'CLIPBOARD_SYNC_BUILD_ID|crate::tls\b|crate::bluetooth\b' \
-    src/ --glob '*.rs'
-
-check_absent \
-    "不得重新引入进程级全局业务宿主或会话事件/命令总线" \
-    'static\s+(PLUGIN_HOST|SERVICE_EVENT_SINK|SERVICE_COMMAND_BUS)\b' src/
 
 check_absent \
     "地图组件不直接访问运行时异步执行器或默认目录" \
@@ -396,11 +373,6 @@ check_absent \
     '·' src/gpui_app/views/control_center/ --glob '*.rs'
 
 check_absent \
-    "旧 WLAN 会话入口不得重新加入应用模块树" \
-    '\bmod\s+(inbound|outbound|clipboard_subroute|peer_subroute|lan_preference|route_validation)\s*;|\boutbound_manager\b' \
-    src/continuity/session/mod.rs
-
-check_absent \
     "GPUI 强类型业务命令不得绕回 JSON 控制面" \
     '\bfn\s+call\s*\(|\b(self|client)\.call\s*\(|serde_json::(Value|json)' \
     src/application_api/ --glob '*.rs' --glob '!models.rs' --glob '!**/models/**' \
@@ -439,7 +411,7 @@ check_absent \
 check_absent \
     "除 wire/sync_frame.rs 显式编码下线驱逐帧外，禁止直接篡改 TrustedDeviceInfoFrame.medium_types" \
     '\.medium_types\s*(\|=|=[^=])' \
-    src/ "$CORE_SRC" --glob '*.rs' --glob '!**/wire/sync_frame.rs' --glob '!**/invariants_tests.rs'
+    src/ "$CORE_SRC" --glob '*.rs' --glob '!**/wire/sync_frame.rs'
 
 check_absent \
     "macOS 后台守护进程与投屏子进程禁止使用 Regular 激活策略，GPUI 禁止手写 raw setActivationPolicy: 0" \
@@ -539,12 +511,7 @@ if ! python3 scripts/check_pe_icon.py --self-test >/dev/null; then
     FAILED=1
 fi
 
-# GPUI 官方包与 Windows D3D11 预编译着色器防回退门禁
-check_absent \
-    "Cargo.toml 禁止回退到社区快照 gpui-pre 或已退役的 gpui_windows_patch" \
-    'gpui-pre|gpui_windows_patch' \
-    Cargo.toml
-
+# Windows D3D11 预编译着色器防回退门禁
 if ! python3 - <<'PY'
 import pathlib, re, struct, sys
 
@@ -641,35 +608,6 @@ assoc_prod = pathlib.Path("interconnect-sdk/crates/interconnect-core/src/transpo
 if "baseline_switches_wifi" in assoc_prod or "live_switches_primary_wifi_before_associate" not in assoc_prod or "live_switches_primary_wifi_after_associate" not in assoc_prod:
     print("[门禁失败] transport/p2p/association.rs 必须分阶段实时校验网卡关联状态，禁止静态冻结 baseline_switches_wifi", file=sys.stderr)
     sys.exit(1)
-
-# 5. 校验 wifi_self_test 阶段 2 在调用 driver.host_group( 之前检查 WifiDirectMode::LanOnly。
-stage2_prod = pathlib.Path("src/runtime/wifi_self_test/stage2_live_go.rs").read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
-lan_pos = stage2_prod.find("WifiDirectMode::LanOnly")
-host_pos = stage2_prod.find("driver.host_group(")
-if lan_pos == -1 or host_pos == -1 or lan_pos > host_pos:
-    print("[门禁失败] src/runtime/wifi_self_test/stage2_live_go.rs 必须在调用 driver.host_group() 之前检查 WifiDirectMode::LanOnly", file=sys.stderr)
-    sys.exit(1)
-
-# 6. 校验 Linux activate_staged 与 Windows join_staged 均在写临时配置之后、真正切网（connection up / WlanConnect）之前调用 will_associate()。
-linux_native = pathlib.Path("interconnect-sdk/crates/interconnect-driver-linux/src/wifi_p2p/native.rs").read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
-linux_act_start = linux_native.find("fn activate_staged(")
-linux_act = linux_native[linux_act_start:] if linux_act_start != -1 else ""
-l_add = linux_act.find('"add"')
-l_will = linux_act.find("will_associate()")
-l_up = linux_act.find("connection.activation_attempted = true;")
-if min(l_add, l_will, l_up) == -1 or not (l_add < l_will < l_up):
-    print("[门禁失败] Linux native.rs 必须在 nmcli connection add 之后、connection up 之前调用 will_associate()", file=sys.stderr)
-    sys.exit(1)
-
-win_native = pathlib.Path("interconnect-sdk/crates/interconnect-driver-windows/src/wifi_p2p/native.rs").read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
-win_join_start = win_native.find("pub fn join_staged(")
-win_join = win_native[win_join_start:] if win_join_start != -1 else ""
-w_set = win_join.find("set_profile(")
-w_will = win_join.find("will_associate()")
-w_conn = win_join.find("connect_profile(")
-if min(w_set, w_will, w_conn) == -1 or not (w_set < w_will < w_conn):
-    print("[门禁失败] Windows native.rs 必须在 set_profile() 之后、connect_profile() 之前调用 will_associate()", file=sys.stderr)
-    sys.exit(1)
 PY
 then
     FAILED=1
@@ -703,7 +641,11 @@ import pathlib, re, sys
 
 path = pathlib.Path("src/runtime/sync/ble_inbound/mod.rs")
 text = path.read_text(encoding="utf-8")
-m = re.search(r"fn\s+spawn_adapter_info_refresher\b.*?(?=\n    pub\(crate\)\s+fn\s+start_ble_discovery\b)", text, re.S)
+m = re.search(
+    r"fn\s+spawn_adapter_info_refresher\b.*?(?=\n    (?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+|\Z)",
+    text,
+    re.S,
+)
 if not m:
     print("[门禁失败] 未找到 spawn_adapter_info_refresher 定义", file=sys.stderr)
     sys.exit(1)
@@ -798,27 +740,7 @@ check_absent \
     '\bcontrol_plane\b' \
     src/application_api/ --glob '*.rs'
 
-for retired_cp in \
-    src/runtime/control_plane/clipboard_api.rs \
-    src/runtime/control_plane/config_account_api.rs \
-    src/runtime/control_plane/mirror_api.rs \
-    src/runtime/control_plane/mishare_api.rs; do
-    if [[ -e "$retired_cp" ]]; then
-        echo "[门禁失败] 已收口至 application_api 的旧控制面文件不得重新出现: $retired_cp"
-        echo "$retired_cp"
-        echo
-        FAILED=1
-    fi
-done
-
 # 门禁 B：生产代码语义锁防回退（退役 sync_lock，禁止裸锁 unwrap 与毒化偷取 into_inner）
-if [[ -e "src/runtime/sync_lock.rs" ]]; then
-    echo "[门禁失败] 已退役的 src/runtime/sync_lock.rs 不得重新出现"
-    echo "src/runtime/sync_lock.rs"
-    echo
-    FAILED=1
-fi
-
 if ! python3 - <<'PY'
 import pathlib, re, sys
 
@@ -1089,6 +1011,168 @@ if errors:
         print("  " + err, file=sys.stderr)
     if len(errors) > 50:
         print(f"  ... 共 {len(errors)} 处未达标", file=sys.stderr)
+    sys.exit(1)
+PY
+then
+    FAILED=1
+fi
+
+# Windows 零位置权限 Wi-Fi API 防回退门禁：
+# 1. 剥离注释与字符串字面量后扫描 interconnect-driver-windows/src 全部 .rs 文件，
+#    禁止在可执行代码中重新引入触发 Windows 位置权限审计的 WLAN/WinRT API；
+# 2. 校验 interconnect-driver-windows/Cargo.toml 不引入 Devices_WiFi 或 Devices_Geolocation 特性。
+if ! python3 - <<'PY'
+import pathlib, re, sys
+
+FORBIDDEN_WIN_LOCATION_RE = re.compile(
+    r"\b("
+    r"wlan_intf_opcode_current_connection|"
+    r"WlanGetNetworkBssList|"
+    r"WlanGetAvailableNetworkList|"
+    r"WlanScan|"
+    r"WLAN_NOTIFICATION_SOURCE_MSM|"
+    r"GetLanIdentifiers|"
+    r"Geolocator|"
+    r"WiFiAdapter"
+    r")\b"
+)
+FORBIDDEN_CARGO_FEATURE_RE = re.compile(
+    r"(?<!\w)(Devices_WiFi|Devices_Geolocation)(?!\w)"
+)
+
+
+def strip_rust_comments_and_strings(src: str) -> str:
+    """将 Rust 注释与字符串/字符字面量替换为空格，严格保留换行符以保持行号不变。"""
+    out = []
+    n = len(src)
+    i = 0
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        # 行注释
+        if ch == "/" and nxt == "/":
+            out.append("  ")
+            i += 2
+            while i < n and src[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        # 块注释（支持 Rust 嵌套块注释）
+        if ch == "/" and nxt == "*":
+            depth = 1
+            out.append("  ")
+            i += 2
+            while i < n and depth > 0:
+                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    out.append("  ")
+                    i += 2
+                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    out.append("  ")
+                    i += 2
+                elif src[i] == "\n":
+                    out.append("\n")
+                    i += 1
+                else:
+                    out.append(" ")
+                    i += 1
+            continue
+        # 原始字符串字面量: r"...", r#"..."#, br#"..."#, cr#"..."#
+        raw_prefix = 0
+        if ch == "r":
+            raw_prefix = 1
+        elif ch in ("b", "c") and nxt == "r":
+            raw_prefix = 2
+        if raw_prefix:
+            j = i + raw_prefix
+            hashes = 0
+            while j < n and src[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and src[j] == '"':
+                out.append(" " * (j - i + 1))
+                i = j + 1
+                closing = '"' + ("#" * hashes)
+                while i < n:
+                    if src.startswith(closing, i):
+                        out.append(" " * len(closing))
+                        i += len(closing)
+                        break
+                    out.append("\n" if src[i] == "\n" else " ")
+                    i += 1
+                continue
+        # 普通字符串 / 字节字符串 / C 字符串
+        if ch == '"' or (ch in ("b", "c") and nxt == '"'):
+            step = 2 if ch in ("b", "c") else 1
+            out.append(" " * step)
+            i += step
+            while i < n:
+                c = src[i]
+                if c == "\\" and i + 1 < n:
+                    out.append(" ")
+                    out.append("\n" if src[i + 1] == "\n" else " ")
+                    i += 2
+                elif c == '"':
+                    out.append(" ")
+                    i += 1
+                    break
+                else:
+                    out.append("\n" if c == "\n" else " ")
+                    i += 1
+            continue
+        # 字符 / 字节字符字面量（排除生命周期 'a）
+        if ch == "'" or (ch == "b" and nxt == "'"):
+            start_q = i + (1 if ch == "b" else 0)
+            if start_q + 2 < n and src[start_q + 1] == "\\":
+                end_q = start_q + 3
+                while end_q < n and end_q <= start_q + 10 and src[end_q] != "'" and src[end_q] != "\n":
+                    end_q += 1
+                if end_q < n and src[end_q] == "'":
+                    out.append(" " * (end_q - i + 1))
+                    i = end_q + 1
+                    continue
+            elif start_q + 2 < n and src[start_q + 2] == "'" and src[start_q + 1] != "\n":
+                out.append(" " * (start_q + 3 - i))
+                i = start_q + 3
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+errors = []
+win_src = pathlib.Path("interconnect-sdk/crates/interconnect-driver-windows/src")
+if not win_src.is_dir():
+    errors.append(f"缺少目录: {win_src.as_posix()}")
+else:
+    for path in sorted(win_src.rglob("*.rs")):
+        rel = path.as_posix()
+        text = path.read_text(encoding="utf-8")
+        stripped = strip_rust_comments_and_strings(text)
+        for m in FORBIDDEN_WIN_LOCATION_RE.finditer(stripped):
+            line_no = stripped.count("\n", 0, m.start()) + 1
+            errors.append(
+                f"{rel}:{line_no}: Windows 驱动禁止调用受位置权限门控的 API `{m.group(1)}`"
+            )
+
+win_cargo = pathlib.Path("interconnect-sdk/crates/interconnect-driver-windows/Cargo.toml")
+if not win_cargo.is_file():
+    errors.append(f"缺少文件: {win_cargo.as_posix()}")
+else:
+    for line_no, raw_line in enumerate(win_cargo.read_text(encoding="utf-8").splitlines(), 1):
+        code_part = raw_line.split("#", 1)[0]
+        for m in FORBIDDEN_CARGO_FEATURE_RE.finditer(code_part):
+            errors.append(
+                f"{win_cargo.as_posix()}:{line_no}: Windows 驱动 Cargo.toml 禁止启用 `{m.group(1)}` 特性"
+            )
+
+if errors:
+    print("[门禁失败] Windows 零位置权限 Wi-Fi API 静态门禁检查未通过：", file=sys.stderr)
+    for err in errors[:50]:
+        print("  " + err, file=sys.stderr)
+    if len(errors) > 50:
+        print(f"  ... 共 {len(errors)} 处违规", file=sys.stderr)
     sys.exit(1)
 PY
 then

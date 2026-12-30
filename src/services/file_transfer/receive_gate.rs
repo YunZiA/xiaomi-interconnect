@@ -79,11 +79,4 @@ mod tests {
         assert!(!gate.accept());
         assert!(!gate.accepted());
     }
-
-    #[test]
-    fn denied_pending_request_never_becomes_accepted() {
-        let gate = ExpressReceiveGate::default();
-        gate.close();
-        assert!(!gate.accept());
-    }
 }

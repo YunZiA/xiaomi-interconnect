@@ -43,6 +43,7 @@ impl Runtime {
                     .map_err(|reason| CommandError::new("mishare_direct_unavailable", reason))?)
             }
         };
+        let sender = self.mishare_sender();
         let mut tasks = Vec::with_capacity(paths.len());
         for path in paths {
             if direct.as_ref().is_some_and(|request| request.revoked()) {
@@ -86,7 +87,8 @@ impl Runtime {
         if direct.is_some() && !matched_dev.is_some_and(|device| device.device_id.eq_ignore_ascii_case(target)) {
             return Err(CommandError::new("device_offline", "直连目标已离线，请重新选择设备"));
         }
-        let is_ble_only = direct.is_none() && matched_dev
+        let sender = sender.map_err(|error| CommandError::new("device_offline", error.to_string()))?;
+        let is_ble_only = !sender.wlan_only() && direct.is_none() && matched_dev
             .as_ref()
             .is_some_and(|d| d.ip_addresses.is_empty() || d.kcp_port.is_none());
         let target_display = matched_dev
@@ -99,6 +101,7 @@ impl Runtime {
             .unwrap_or_else(|| target.to_owned());
         if self.account_session_generation() != account_generation
             || self.sdk_host.snapshot().identity_revision != revision
+            || sender.revoked(self)
             || direct.as_ref().is_some_and(|request| request.revoked())
         {
             return Err(CommandError::new("cancelled", "设备身份已切换，请重新选择接收设备"));
@@ -147,6 +150,7 @@ impl Runtime {
                     if !owner.cross_device_flow_enabled()
                         || owner.account_session_generation() != account_generation
                         || owner.sdk_host.snapshot().identity_revision != revision
+                        || sender.revoked(&owner)
                         || direct.as_ref().is_some_and(|request| request.revoked())
                     {
                         ft.request_cancel(&tid);
@@ -156,7 +160,7 @@ impl Runtime {
                     let size_str = crate::services::file_transfer::engine::format_bytes_human(meta.file_size);
                     let size_with_hint = if is_ble_only { format!("{size_str} · 连接同一 Wi-Fi 更快") } else { size_str };
                     crate::host::notify::mishare_sending(&fname, &size_with_hint, (!display.is_empty()).then_some(display.as_str()), Some(&path_buf));
-                    match owner.send_mishare_to_device(&path_buf, &meta, &tgt, direct.as_ref()) {
+                    match owner.send_bound_mishare(&sender, &path_buf, &meta, &tgt, direct.as_ref()) {
                 Ok((target_name, transport)) => {
                     if ft.is_cancelled(&tid) || owner.account_session_generation() != account_generation {
                         timer.finish(Some(Reason::Cancelled));

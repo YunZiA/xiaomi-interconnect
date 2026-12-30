@@ -332,5 +332,44 @@ impl AdvertisingEncryptor {
         out.extend_from_slice(&ct);
         out
     }
+}
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 小米非标准 2 字节 IV + 4 字节截断 tag 的 AES-256-GCM 确定性往返与防篡改校验。
+    #[test]
+    fn golden_mi_aes_256_gcm_truncated_tag_roundtrip_and_tamper_detection() {
+        let key = [0x5Au8; 32];
+        let iv = [0x00, 0x07];
+        let plaintext = b"xiaomi-continuity-wire-invariant-check";
+        let cipher = MiAes256Gcm::new(&key);
+        let mut tag = [0u8; 4];
+        let ciphertext = cipher.encrypt(&iv, plaintext, &mut tag);
+        assert_eq!(ciphertext.len(), plaintext.len());
+        assert_eq!(
+            cipher.decrypt(&iv, &ciphertext, &tag).as_deref(),
+            Some(plaintext.as_slice())
+        );
+
+        // 篡改密文任意 1 字节必须校验失败
+        let mut tampered = ciphertext.clone();
+        tampered[0] ^= 0x01;
+        assert!(cipher.decrypt(&iv, &tampered, &tag).is_none());
+
+        // 篡改截断 tag 任意 1 位必须校验失败
+        let mut bad_tag = tag;
+        bad_tag[3] ^= 0x80;
+        assert!(cipher.decrypt(&iv, &ciphertext, &bad_tag).is_none());
+
+        // AdvertisingEncryptor 0xFCC0 载荷往返
+        let mut enc = AdvertisingEncryptor::new(&key, 0x0009);
+        let a2 = enc.encrypt_fcc0_payload(plaintext);
+        let dec = AdvertisingEncryptor::new(&key, 0);
+        assert_eq!(
+            dec.decrypt_fcc0_payload(&a2).as_deref(),
+            Some(plaintext.as_slice())
+        );
+    }
 }

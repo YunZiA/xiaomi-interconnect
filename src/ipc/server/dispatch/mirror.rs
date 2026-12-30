@@ -38,5 +38,9 @@ pub(super) async fn handle(client: AppClient, req: MirrorRpc) -> AppResult<RpcRe
             client.mirror().open_app(device, package).await?;
             Ok(RpcResponse::Unit)
         }
+        MirrorRpc::UnlockPhone { device } => {
+            client.mirror().unlock_phone(device).await?;
+            Ok(RpcResponse::Unit)
+        }
     }
 }

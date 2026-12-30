@@ -32,42 +32,10 @@ use crate::continuity::wire::sync_frame::{
     build_device_info_reply, parse_device_info_exchange,
     DeviceInfoExchange, TrustedDeviceInfoFrame,
 };
+use crate::services::mirror::lan::MirrorLanRoute;
 use crate::services::mirror::protocol::{
     MIRROR_CAST_FULL_SERVICE_NAME, MIRROR_CAST_PACKAGE, MIRROR_CAST_TRUST_LEVEL,
 };
-
-/// BLE GATT 投屏协商期间对手机上报局域网 KCP 端点的处理策略。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BleMirrorLanPolicy {
-    /// 允许同网段可达 LAN 端点短路返回，但跳过已确认失败的地址集合（如缓存端口失效而手机切换新端口时仍可走 LAN）。
-    AllowExcept(Vec<SocketAddr>),
-    /// 忽略所有 LAN 端点快捷返回，强制经 BLE GATT 请求手机建立 Wi-Fi Direct (P2P) 组。
-    ForceP2p,
-}
-
-/// 判断经 BLE GATT 上报的局域网 KCP 端点是否应直接作为投屏路由使用。
-pub(crate) fn should_use_ble_lan_shortcut(
-    candidate: SocketAddr,
-    same_subnet: bool,
-    preference: crate::continuity::transport::p2p::P2pPreference,
-    policy: &BleMirrorLanPolicy,
-) -> bool {
-    if preference == crate::continuity::transport::p2p::P2pPreference::Always {
-        return false;
-    }
-    if !same_subnet
-        || !matches!(
-            candidate.ip(),
-            IpAddr::V4(ip) if crate::continuity::transport::p2p::is_usable_lan_unicast_ipv4(ip)
-        )
-    {
-        return false;
-    }
-    match policy {
-        BleMirrorLanPolicy::ForceP2p => false,
-        BleMirrorLanPolicy::AllowExcept(failed) => !failed.contains(&candidate),
-    }
-}
 
 /// 对端 `TrustedDeviceInfoFrame` 显式上报 Wi-Fi 开关关闭（`2`）且无局域网 IP 时，
 /// 手机无法建立 LAN 或 Wi-Fi Direct Group Owner，直接快速失败并提示用户。
@@ -168,14 +136,13 @@ impl MirrorGattSession {
         local_cred: Option<(String, Vec<u8>)>,
         identity: Option<DeviceIdentity>,
         local_device_info: Option<TrustedDeviceInfoFrame>,
-        lan_policy: BleMirrorLanPolicy,
+        lan_route: MirrorLanRoute,
         can_connect: &(dyn Fn() -> bool + Send + Sync),
         p2p: &crate::continuity::transport::p2p::P2pPolicy,
     ) -> Result<(MirrorBleNegotiatedEndpoint, MirrorBleHandoff)> {
         let keys = d2d_keys.as_ref();
         let credential = local_cred.as_ref();
         let local_info = local_device_info.as_ref();
-        let lan_policy = &lan_policy;
         let ((negotiated, notifications), lease) = run_interactive_gatt_retry_with_lease(
             &adapter,
             endpoint,
@@ -199,7 +166,7 @@ impl MirrorGattSession {
                         credential,
                         identity,
                         local_info,
-                        lan_policy,
+                        lan_route,
                         p2p,
                         &mut notifications,
                     ).await?;
@@ -220,7 +187,7 @@ impl MirrorGattSession {
         local_cred: Option<&(String, Vec<u8>)>,
         identity: Option<DeviceIdentity>,
         local_device_info: Option<&TrustedDeviceInfoFrame>,
-        lan_policy: &BleMirrorLanPolicy,
+        lan_route: MirrorLanRoute,
         p2p: &crate::continuity::transport::p2p::P2pPolicy,
         notify_stream: &mut GattNotifications,
     ) -> Result<MirrorBleNegotiatedEndpoint> {
@@ -396,13 +363,12 @@ impl MirrorGattSession {
                         if let Ok(ip) = peer_dev.ip.trim().parse::<IpAddr>() {
                             if peer_dev.kcp_port > 0 && peer_dev.kcp_port <= u32::from(u16::MAX) {
                                 let kcp_addr = SocketAddr::new(ip, peer_dev.kcp_port as u16);
-                                let same_subnet =
-                                    crate::continuity::discovery::lan_ip::is_same_lan_subnet(&ip.to_string());
-                                if should_use_ble_lan_shortcut(
+                                let interfaces = crate::platform::net_interfaces::ipv4_interfaces()
+                                    .unwrap_or_default();
+                                if lan_route.accepts_ble_endpoint(
                                     kcp_addr,
-                                    same_subnet,
+                                    &interfaces,
                                     p2p.p2p_preference(),
-                                    lan_policy,
                                 ) {
                                     info!(
                                         %self.endpoint,
@@ -417,8 +383,7 @@ impl MirrorGattSession {
                                 info!(
                                     %self.endpoint,
                                     %kcp_addr,
-                                    same_subnet,
-                                    ?lan_policy,
+                                    ?lan_route,
                                     "Skipping BLE-reported LAN KCP endpoint; proceeding to Wi-Fi Direct P2P negotiation"
                                 );
                             }
@@ -559,7 +524,7 @@ impl MirrorGattSession {
                             }
                             if let Some(peer_query) = upg.server_query.as_ref() {
                                 if p2p.allow_host_autonomous_go(&service_name, false)
-                                    && peer_query.can_be_client
+                                    && peer_query.can_be_client_enabled()
                                 {
                                     let keys = auth_state
                                         .active_keys
@@ -751,80 +716,6 @@ impl MirrorGattSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::continuity::transport::p2p::P2pPreference;
-
-    #[test]
-    fn should_use_ble_lan_shortcut_filters_failed_subnet_p2p_and_policies() {
-        let lan_ep: SocketAddr = "10.20.30.40:60109".parse().unwrap();
-        let rotated_port_ep: SocketAddr = "10.20.30.40:60110".parse().unwrap();
-        let p2p_ep: SocketAddr = "192.168.49.1:60109".parse().unwrap();
-
-        assert!(should_use_ble_lan_shortcut(
-            lan_ep,
-            true,
-            P2pPreference::Auto,
-            &BleMirrorLanPolicy::AllowExcept(Vec::new()),
-        ));
-        // 刚刚失败过的同一局域网端口应被跳过，以进入 P2P 建组流程
-        assert!(!should_use_ble_lan_shortcut(
-            lan_ep,
-            true,
-            P2pPreference::Auto,
-            &BleMirrorLanPolicy::AllowExcept(vec![lan_ep]),
-        ));
-        // 同 IP 但端口变化（例如手机重启服务）仍允许先走新 LAN 端口
-        assert!(should_use_ble_lan_shortcut(
-            rotated_port_ep,
-            true,
-            P2pPreference::Auto,
-            &BleMirrorLanPolicy::AllowExcept(vec![lan_ep]),
-        ));
-        // 跨网段私网地址不允许按 LAN 短路
-        assert!(!should_use_ble_lan_shortcut(
-            lan_ep,
-            false,
-            P2pPreference::Auto,
-            &BleMirrorLanPolicy::AllowExcept(Vec::new()),
-        ));
-        // 手机 P2P 固定子网 192.168.49.1 不是局域网地址
-        assert!(!should_use_ble_lan_shortcut(
-            p2p_ep,
-            true,
-            P2pPreference::Auto,
-            &BleMirrorLanPolicy::AllowExcept(Vec::new()),
-        ));
-        // CGNAT 100.64.0.0/10 与校园网非 RFC1918 同子网地址在 same_subnet == true 时允许走 LAN 短路
-        for campus_ep in [
-            "100.64.10.20:60109".parse().unwrap(),
-            "198.51.100.20:60109".parse().unwrap(),
-        ] {
-            assert!(should_use_ble_lan_shortcut(
-                campus_ep,
-                true,
-                P2pPreference::Auto,
-                &BleMirrorLanPolicy::AllowExcept(Vec::new()),
-            ));
-            assert!(!should_use_ble_lan_shortcut(
-                campus_ep,
-                false,
-                P2pPreference::Auto,
-                &BleMirrorLanPolicy::AllowExcept(Vec::new()),
-            ));
-        }
-        // 显式 ForceP2p 或 Always 时跳过 LAN 短路
-        assert!(!should_use_ble_lan_shortcut(
-            lan_ep,
-            true,
-            P2pPreference::Auto,
-            &BleMirrorLanPolicy::ForceP2p,
-        ));
-        assert!(!should_use_ble_lan_shortcut(
-            lan_ep,
-            true,
-            P2pPreference::Always,
-            &BleMirrorLanPolicy::AllowExcept(Vec::new()),
-        ));
-    }
 
     #[test]
     fn peer_wifi_disabled_triggers_only_when_switch_off_and_no_ip() {

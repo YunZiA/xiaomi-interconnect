@@ -4,35 +4,72 @@ use super::Runtime;
 use crate::continuity::channel_rpc::{
     ClipboardFetchTarget, ClipboardTopicAction, persist_received_clipboard_file,
 };
+use crate::host::device_profile::Business;
 use crate::services::clipboard::channel_adapter::ClipboardFetchResult;
-use interconnect_core::sdk::{MediumKind, TopicRouteContext};
+use interconnect_core::sdk::{InterconnectEngine, MediumKind, TopicRouteContext};
 use std::sync::Arc;
 
 impl Runtime {
+    /// BLE 广播、按需短连和专用拉取共用主身份的密钥，不能代副身份收发。
+    pub(super) fn ble_clipboard_enabled(&self) -> bool {
+        self.owns_business(Business::Clipboard)
+            && self.cross_device_flow_enabled()
+            && self.clipboard_sync_enabled()
+    }
+
     pub(super) fn register_native_clipboard(self: &Arc<Self>) -> anyhow::Result<()> {
-        let owner = Arc::downgrade(self);
-        crate::services::clipboard::topic_handler::register_native(
-            &self.engine,
+        self.register_clipboard_topics(&self.engine, self.ble_clipboard_enabled())
+    }
+
+    pub(super) fn register_secondary_clipboard(
+        self: &Arc<Self>,
+        engine: &Arc<InterconnectEngine>,
+    ) -> anyhow::Result<()> {
+        self.register_clipboard_topics(
+            engine,
             self.cross_device_flow_enabled() && self.clipboard_sync_enabled(),
+        )
+    }
+
+    fn register_clipboard_topics(
+        self: &Arc<Self>,
+        engine: &Arc<InterconnectEngine>,
+        enabled: bool,
+    ) -> anyhow::Result<()> {
+        let owner = Arc::downgrade(self);
+        let source = Arc::downgrade(engine);
+        crate::services::clipboard::topic_handler::register_native(
+            engine,
+            enabled,
             Arc::new(move |route, action| {
                 let runtime = owner
                     .upgrade()
                     .ok_or_else(|| anyhow::anyhow!("剪贴板宿主已释放"))?;
-                runtime.consume_native_clipboard(route, action)
+                let Some(engine) = source.upgrade() else { return Ok(()) };
+                runtime.consume_native_clipboard(&engine, route, action)
             }),
         )
     }
 
+    fn accepts_clipboard_from(&self, source: &Arc<InterconnectEngine>) -> bool {
+        self.cross_device_flow_enabled()
+            && self.clipboard_sync_enabled()
+            && self.business_engine(Business::Clipboard)
+                .is_some_and(|active| Arc::ptr_eq(&active, source))
+    }
+
     fn consume_native_clipboard(
         self: &Arc<Self>,
+        engine: &Arc<InterconnectEngine>,
         route: &TopicRouteContext,
         action: ClipboardTopicAction,
     ) -> anyhow::Result<()> {
-        if !self.cross_device_flow_enabled() || !self.clipboard_sync_enabled() {
+        if !self.accepts_clipboard_from(engine)
+            || (!Arc::ptr_eq(engine, &self.engine) && route.medium != MediumKind::Wlan)
+        {
             return Ok(());
         }
-        let stop = self
-            .engine
+        let stop = engine
             .stop_token()
             .ok_or_else(|| anyhow::anyhow!("剪贴板代次已停止"))?;
         stop.check()?;
@@ -41,7 +78,7 @@ impl Runtime {
             .active_events()
             .ok_or_else(|| anyhow::anyhow!("剪贴板业务代次未装配"))?;
         let id = route.peer.short_id.to_string();
-        let snapshot = self.engine.snapshot();
+        let snapshot = engine.snapshot();
         let (name, device_type) = snapshot
             .peer_metadata
             .iter()
@@ -84,9 +121,7 @@ impl Runtime {
             }),
             ClipboardTopicAction::Fetch(target) => {
                 if route.medium == MediumKind::Ble
-                    && !self
-                        .engine
-                        .snapshot()
+                    && !snapshot
                         .message_center_peers
                         .iter()
                         .any(|entry| {
@@ -96,6 +131,10 @@ impl Runtime {
                 {
                     return self.queue_native_ble_fetch(route, target);
                 }
+                // 反拉必须复用收到 Topic 的同一认证身份，即便两端看到了同一部手机。
+                let routes = engine
+                    .routing_handle()
+                    .ok_or_else(|| anyhow::anyhow!("剪贴板线路已停止"))?;
                 let sequence = target.sequence_id();
                 if !events.claim_remote_clipboard_fetch(&id, sequence) {
                     return Ok(());
@@ -113,11 +152,8 @@ impl Runtime {
                         return Err(error);
                     }
                 }
-                let routes = self
-                    .engine
-                    .routing_handle()
-                    .ok_or_else(|| anyhow::anyhow!("剪贴板线路已停止"))?;
                 let owner = Arc::downgrade(self);
+                let source = Arc::downgrade(engine);
                 let failure_events = events.clone();
                 let failure_id = id.clone();
                 let opened = self.plugin_host.clipboard_stream.request_fetch(
@@ -128,8 +164,8 @@ impl Runtime {
                         let Some(runtime) = owner.upgrade() else {
                             return;
                         };
-                        if !runtime.clipboard_sync_enabled() || !runtime.cross_device_flow_enabled()
-                        {
+                        if !source.upgrade().is_some_and(|engine| runtime.accepts_clipboard_from(&engine)) {
+                            events.release_remote_clipboard_fetch(&id, sequence);
                             return;
                         }
                         let committed = result.and_then(|result| {

@@ -572,195 +572,134 @@ mod tests {
     }
 
     #[test]
-    fn selects_192_168_137_1_on_virtual_direct_adapter() {
-        let pre_existing: HashSet<Ipv4Addr> = [Ipv4Addr::new(192, 168, 1, 50)].into_iter().collect();
-        let candidates = vec![
-            candidate(
-                "WLAN",
-                "Example Wi-Fi 6 Adapter",
-                true,
-                IF_TYPE_IEEE80211_CODE,
-                vec![Ipv4Addr::new(192, 168, 1, 50)],
-                "02:00:00:00:00:01",
-            ),
-            candidate(
-                "Local Area Connection* 12",
-                "Microsoft Wi-Fi Direct Virtual Adapter #2",
-                true,
-                IF_TYPE_IEEE80211_CODE,
-                vec![Ipv4Addr::new(192, 168, 137, 1)],
-                "02:00:00:00:00:02",
-            ),
-        ];
-
-        let selected = select_virtual_go_adapter_ipv4(&candidates, &pre_existing);
-        assert_eq!(
-            selected,
-            Some((
-                Ipv4Addr::new(192, 168, 137, 1),
-                "Local Area Connection* 12".to_owned(),
-                "02:00:00:00:00:02".to_owned(),
-            ))
-        );
-    }
-
-    #[test]
-    fn allows_dedicated_virtual_adapter_holding_default_192_168_137_1() {
-        // 仅非虚拟适配器的 IP 会进入 pre_existing_ips；未发生非虚拟 192.168.137.1 冲突时允许虚拟适配器复用。
-        let pre_existing: HashSet<Ipv4Addr> =
-            [Ipv4Addr::new(192, 168, 1, 50)].into_iter().collect();
-        let candidates = vec![candidate(
-            "Local Area Connection* 11",
-            "Microsoft Wi-Fi Direct Virtual Adapter",
-            true,
-            IF_TYPE_IEEE80211_CODE,
-            vec![Ipv4Addr::new(192, 168, 137, 1)],
-            "02:00:00:00:00:03",
-        )];
-
-        assert!(!has_non_virtual_ics_subnet_conflict(&candidates));
-        let selected = select_virtual_go_adapter_ipv4(&candidates, &pre_existing);
-        assert_eq!(
-            selected,
-            Some((
-                Ipv4Addr::new(192, 168, 137, 1),
-                "Local Area Connection* 11".to_owned(),
-                "02:00:00:00:00:03".to_owned(),
-            ))
-        );
-    }
-
-    #[test]
-    fn rejects_non_virtual_192_168_137_1_conflict() {
-        let pre_existing: HashSet<Ipv4Addr> =
-            [Ipv4Addr::new(192, 168, 137, 1)].into_iter().collect();
-        let candidates = vec![
-            candidate(
-                "vEthernet (WSL)",
-                "Hyper-V Virtual Ethernet Adapter",
-                true,
-                6,
-                vec![Ipv4Addr::new(192, 168, 137, 1)],
-                "02:00:00:00:00:10",
-            ),
-            candidate(
-                "Local Area Connection* 11",
-                "Microsoft Wi-Fi Direct Virtual Adapter",
-                true,
-                IF_TYPE_IEEE80211_CODE,
-                vec![Ipv4Addr::new(192, 168, 137, 1)],
-                "02:00:00:00:00:03",
-            ),
-        ];
-
-        assert!(has_non_virtual_ics_subnet_conflict(&candidates));
-        assert_eq!(
-            select_virtual_go_adapter_ipv4(&candidates, &pre_existing),
-            None
-        );
-
-        // 即使候选列表中仅剩虚拟适配器，只要 pre_existing_ips 记录了非虚拟 192.168.137.0/24 地址也必须拒绝。
-        let virtual_only = vec![candidates[1].clone()];
-        assert_eq!(
-            select_virtual_go_adapter_ipv4(&virtual_only, &pre_existing),
-            None
-        );
-        let other_ics_pre_existing: HashSet<Ipv4Addr> =
-            [Ipv4Addr::new(192, 168, 137, 42)].into_iter().collect();
-        assert_eq!(
-            select_virtual_go_adapter_ipv4(&virtual_only, &other_ics_pre_existing),
-            None
-        );
-    }
-
-    #[test]
-    fn rejects_primary_sta_pre_existing_ip() {
-        let pre_existing: HashSet<Ipv4Addr> = [Ipv4Addr::new(192, 168, 1, 50)].into_iter().collect();
-        let candidates = vec![candidate(
+    fn select_virtual_go_adapter_ipv4_covers_selection_conflicts_apipa_and_localized_names() {
+        let primary_sta = candidate(
             "WLAN",
             "Example Wi-Fi 6 Adapter",
             true,
             IF_TYPE_IEEE80211_CODE,
             vec![Ipv4Addr::new(192, 168, 1, 50)],
             "02:00:00:00:00:01",
-        )];
-
-        assert_eq!(
-            select_virtual_go_adapter_ipv4(&candidates, &pre_existing),
-            None
         );
-    }
-
-    #[test]
-    fn rejects_apipa_169_254_on_virtual_adapter() {
-        let pre_existing: HashSet<Ipv4Addr> = [Ipv4Addr::new(192, 168, 1, 50)].into_iter().collect();
-        let candidates = vec![
-            candidate(
-                "WLAN",
-                "Example Wi-Fi 6 Adapter",
-                true,
-                IF_TYPE_IEEE80211_CODE,
-                vec![Ipv4Addr::new(192, 168, 1, 50)],
-                "02:00:00:00:00:01",
-            ),
-            candidate(
-                "Local Area Connection* 12",
-                "Microsoft Wi-Fi Direct Virtual Adapter #2",
-                true,
-                IF_TYPE_IEEE80211_CODE,
-                vec![Ipv4Addr::new(169, 254, 42, 17)],
-                "02:00:00:00:00:02",
-            ),
-        ];
-
-        assert_eq!(
-            select_virtual_go_adapter_ipv4(&candidates, &pre_existing),
-            None
+        let virtual_go = candidate(
+            "Local Area Connection* 12",
+            "Microsoft Wi-Fi Direct Virtual Adapter #2",
+            true,
+            IF_TYPE_IEEE80211_CODE,
+            vec![Ipv4Addr::new(192, 168, 137, 1)],
+            "02:00:00:00:00:02",
         );
-    }
-
-    #[test]
-    fn rejects_down_virtual_adapter_and_accepts_newly_up_wireless_interface() {
-        let pre_existing: HashSet<Ipv4Addr> = [Ipv4Addr::new(192, 168, 1, 50)].into_iter().collect();
-        let down_only = vec![candidate(
+        let hyperv_conflict = candidate(
+            "vEthernet (WSL)",
+            "Hyper-V Virtual Ethernet Adapter",
+            true,
+            6,
+            vec![Ipv4Addr::new(192, 168, 137, 1)],
+            "02:00:00:00:00:10",
+        );
+        let apipa_virtual = candidate(
+            "Local Area Connection* 12",
+            "Microsoft Wi-Fi Direct Virtual Adapter #2",
+            true,
+            IF_TYPE_IEEE80211_CODE,
+            vec![Ipv4Addr::new(169, 254, 42, 17)],
+            "02:00:00:00:00:02",
+        );
+        let down_virtual = candidate(
             "Local Area Connection* 12",
             "Microsoft Wi-Fi Direct Virtual Adapter #2",
             false,
             IF_TYPE_IEEE80211_CODE,
             vec![Ipv4Addr::new(192, 168, 137, 1)],
             "02:00:00:00:00:02",
-        )];
-        assert_eq!(
-            select_virtual_go_adapter_ipv4(&down_only, &pre_existing),
-            None
+        );
+        let localized_virtual = candidate(
+            "本地连接* 15",
+            "本地化虚拟无线适配器",
+            true,
+            IF_TYPE_IEEE80211_CODE,
+            vec![Ipv4Addr::new(192, 168, 137, 1)],
+            "02:00:00:00:00:04",
         );
 
-        let localized_new_iface = vec![
-            candidate(
-                "WLAN",
-                "Example Wi-Fi 6 Adapter",
-                true,
-                IF_TYPE_IEEE80211_CODE,
-                vec![Ipv4Addr::new(192, 168, 1, 50)],
-                "02:00:00:00:00:01",
+        let sta_pre: HashSet<Ipv4Addr> = [Ipv4Addr::new(192, 168, 1, 50)].into_iter().collect();
+        let ics_conflict_pre: HashSet<Ipv4Addr> =
+            [Ipv4Addr::new(192, 168, 137, 1)].into_iter().collect();
+        let ics_other_pre: HashSet<Ipv4Addr> =
+            [Ipv4Addr::new(192, 168, 137, 42)].into_iter().collect();
+
+        assert!(!has_non_virtual_ics_subnet_conflict(&[virtual_go.clone()]));
+        assert!(has_non_virtual_ics_subnet_conflict(&[
+            hyperv_conflict.clone(),
+            virtual_go.clone(),
+        ]));
+
+        let cases = [
+            (
+                "选择虚拟直连适配器 192.168.137.1",
+                vec![primary_sta.clone(), virtual_go.clone()],
+                &sta_pre,
+                Some((
+                    Ipv4Addr::new(192, 168, 137, 1),
+                    "Local Area Connection* 12".to_owned(),
+                    "02:00:00:00:00:02".to_owned(),
+                )),
             ),
-            candidate(
-                "本地连接* 15",
-                "本地化虚拟无线适配器",
-                true,
-                IF_TYPE_IEEE80211_CODE,
-                vec![Ipv4Addr::new(192, 168, 137, 1)],
-                "02:00:00:00:00:04",
+            (
+                "允许专用虚拟适配器复用 192.168.137.1",
+                vec![virtual_go.clone()],
+                &sta_pre,
+                Some((
+                    Ipv4Addr::new(192, 168, 137, 1),
+                    "Local Area Connection* 12".to_owned(),
+                    "02:00:00:00:00:02".to_owned(),
+                )),
+            ),
+            (
+                "拒绝非虚拟 192.168.137.1 冲突",
+                vec![hyperv_conflict, virtual_go.clone()],
+                &ics_conflict_pre,
+                None,
+            ),
+            (
+                "pre_existing 含 192.168.137.1 时拒绝虚拟适配器",
+                vec![virtual_go.clone()],
+                &ics_conflict_pre,
+                None,
+            ),
+            (
+                "pre_existing 含 192.168.137.0/24 地址时拒绝虚拟适配器",
+                vec![virtual_go],
+                &ics_other_pre,
+                None,
+            ),
+            ("拒绝主 STA 已有地址", vec![primary_sta.clone()], &sta_pre, None),
+            (
+                "拒绝 APIPA 169.254.x.x",
+                vec![primary_sta.clone(), apipa_virtual],
+                &sta_pre,
+                None,
+            ),
+            ("拒绝未启用虚拟适配器", vec![down_virtual], &sta_pre, None),
+            (
+                "接受本地化名称的新无线虚拟接口",
+                vec![primary_sta, localized_virtual],
+                &sta_pre,
+                Some((
+                    Ipv4Addr::new(192, 168, 137, 1),
+                    "本地连接* 15".to_owned(),
+                    "02:00:00:00:00:04".to_owned(),
+                )),
             ),
         ];
-        assert_eq!(
-            select_virtual_go_adapter_ipv4(&localized_new_iface, &pre_existing),
-            Some((
-                Ipv4Addr::new(192, 168, 137, 1),
-                "本地连接* 15".to_owned(),
-                "02:00:00:00:00:04".to_owned(),
-            ))
-        );
+
+        for (label, candidates, pre_existing, expected) in cases {
+            assert_eq!(
+                select_virtual_go_adapter_ipv4(&candidates, pre_existing),
+                expected,
+                "{label}"
+            );
+        }
     }
 
     #[test]

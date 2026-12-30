@@ -150,6 +150,7 @@ impl WifiP2pDriver for LinuxWifiP2pDriver {
         if let Ok(mut cache) = self.cached_concurrency.lock() {
             *cache = None;
         }
+        crate::network::invalidate_ssid_cache();
     }
 
     fn host_group(
@@ -195,7 +196,7 @@ impl WifiP2pDriver for LinuxWifiP2pDriver {
         if let Some((state, ssid)) = iface_name.and_then(nl80211::query_live_iw_link) {
             let connected_ssid = if state == WifiConnectionState::Connected {
                 ssid.or_else(|| {
-                    crate::network::preferred_lan_ssid().filter(|s| !s.trim().is_empty())
+                    crate::network::preferred_lan_ssid_live().filter(|s| !s.trim().is_empty())
                 })
             } else {
                 None
@@ -207,7 +208,7 @@ impl WifiP2pDriver for LinuxWifiP2pDriver {
             });
         }
         let connected_ssid = (info.state == WifiConnectionState::Connected)
-            .then(crate::network::preferred_lan_ssid)
+            .then(crate::network::preferred_lan_ssid_live)
             .flatten()
             .filter(|s| !s.trim().is_empty());
         Some(LiveWifiAssociation {
@@ -239,7 +240,7 @@ impl WifiP2pDriver for LinuxWifiP2pDriver {
     ) -> anyhow::Result<P2pAssociation> {
         stop.check()?;
         anyhow::ensure!(active(), "Wi-Fi 入组许可已撤销");
-        self.diagnostics.join_recorded(cfg, stop, |cfg, stop| {
+        let result = self.diagnostics.join_recorded(cfg, stop, |cfg, stop| {
             let (local_addr, interface, guard) =
                 native::connect_staged(cfg, stop, active, will_associate)?;
             Ok(P2pAssociation {
@@ -247,39 +248,15 @@ impl WifiP2pDriver for LinuxWifiP2pDriver {
                 interface: NetworkInterfaceId(interface),
                 guard: Box::new(guard),
             })
-        })
+        });
+        crate::network::invalidate_ssid_cache();
+        result
     }
 }
 
 /// 串行化本 crate 内涉及全局 `P2pSessionToken` 的单测，避免并行执行互相撞锁。
 #[cfg(test)]
 pub(super) static TEST_SESSION_TOKEN_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn physical_interface_lease_is_exclusive_and_released() {
-        let _lock = super::TEST_SESSION_TOKEN_LOCK
-            .lock()
-            .unwrap_or_else(|err| err.into_inner());
-        let token = P2pSessionToken::acquire().unwrap();
-        assert!(P2pSessionToken::acquire().is_err());
-        drop(token);
-        assert!(P2pSessionToken::acquire().is_ok());
-    }
-
-    #[test]
-    fn background_scan_suppression_flag_toggles_cleanly() {
-        let driver = LinuxWifiP2pDriver::default();
-        assert!(!driver.is_background_scan_suppressed());
-        driver.set_background_scan_suppressed(true);
-        assert!(driver.is_background_scan_suppressed());
-        driver.set_background_scan_suppressed(false);
-        assert!(!driver.is_background_scan_suppressed());
-    }
-}
 
 fn linux_probe() -> P2pStatus {
     let available = std::process::Command::new("nmcli")

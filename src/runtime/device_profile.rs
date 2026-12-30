@@ -3,10 +3,10 @@
 use super::Runtime;
 use crate::continuity::{
     identity::{bootstrap::BootstrapPaths, profile::LinuxDeviceProfile},
-    sdk::host_adapter::{HostAdapter, HostSnapshot},
+    sdk::host_adapter::{HostAdapter, HostSnapshot, LocalDeviceDescriptor},
 };
 use crate::host::device_profile::{
-    derive_legacy_preferences, DeviceMode, DeviceProfileState, MacBookCredentials,
+    derive_legacy_preferences, DeviceMode, DeviceProfileState, IdentityCredentials,
     NetworkAdvancedSettings, TransferPreferences, WifiDirectMode,
 };
 use anyhow::{ensure, Context, Result};
@@ -17,6 +17,7 @@ use std::{path::{Path, PathBuf}, sync::{Arc, atomic::Ordering}};
 pub(super) fn identity_root(root: &Path, mode: DeviceMode, uid: &str) -> PathBuf {
     match mode {
         DeviceMode::XiaomiPc | DeviceMode::XiaomiPad => root.to_owned(),
+        DeviceMode::OtherPc => lan_receiver::root(root, uid),
         DeviceMode::MacBook => root.join("identities").join("macbook")
             .join(hex::encode(Sha256::digest(uid.as_bytes()))),
     }
@@ -34,19 +35,22 @@ impl Runtime {
         let snapshot = self.sdk_host.snapshot();
         let mode = DeviceMode::from_device_type(snapshot.local_device.device_type).unwrap_or_default();
         let identity_ready = self.sdk_host.identity_enrolled();
+        let assignment = self.sdk_host.assignment();
+        let secondary_ready = self.secondary_engine().is_some();
         let lan_receiver = self.lan_receiver_state(snapshot.account.as_ref());
-        let macbook_credentials = match snapshot.account {
-            None => MacBookCredentials::SignedOut,
-            Some(_) if mode == DeviceMode::MacBook && identity_ready => MacBookCredentials::Ready,
+        let credentials = |target| match snapshot.account.as_ref() {
+            None => IdentityCredentials::SignedOut,
+            Some(_) if (mode == target && identity_ready)
+                || (secondary_ready && assignment.and_then(|p| p.secondary) == Some(target)) => IdentityCredentials::Ready,
             Some(account) => {
-                let root = identity_root(&self.config.data_dir, DeviceMode::MacBook, &account.user_id);
+                let root = identity_root(&self.config.data_dir, target, &account.user_id);
                 let paths = BootstrapPaths::for_data_dir(&root);
                 if !paths.profile.exists() && !paths.identity.exists() {
-                    MacBookCredentials::Missing
-                } else if mode == DeviceMode::MacBook || !paths.profile.is_file() || !paths.identity.is_file() {
-                    MacBookCredentials::Invalid
+                    IdentityCredentials::Missing
+                } else if mode == target || !paths.profile.is_file() || !paths.identity.is_file() {
+                    IdentityCredentials::Invalid
                 } else {
-                    MacBookCredentials::Present
+                    IdentityCredentials::Present
                 }
             }
         };
@@ -60,8 +64,14 @@ impl Runtime {
             .unwrap_or_default();
         DeviceProfileState {
             mode,
+            identity_revision: snapshot.identity_revision,
             identity_ready,
-            macbook_credentials,
+            identity_plan: assignment.unwrap_or_default(),
+            custom_identities: assignment.is_some(),
+            secondary_ready,
+            pc_credentials: credentials(DeviceMode::XiaomiPc),
+            macbook_credentials: credentials(DeviceMode::MacBook),
+            other_pc_credentials: credentials(DeviceMode::OtherPc),
             lan_receiver,
             wifi_direct_mode,
             network_advanced,
@@ -79,19 +89,40 @@ impl Runtime {
         self.sdk_host.snapshot().local_device.device_id
     }
 
+    /// 投屏、应用接续和 MiPlay 共用一个业务归属。切换时一起替换标识，清除旧身份的待发回包。
+    pub(super) fn bind_mirror_identity(&self, local: &LocalDeviceDescriptor) {
+        use crate::services::mirror::lyra_adv::crc16_miplay_id;
+        let id = &local.device_id;
+        let host = &self.plugin_host;
+        host.handoff.replace_local_id(id);
+        host.mirror_cast.replace_local_identity(id, local.device_type == DeviceMode::MacBook.device_type());
+        host.mirror_cast.set_local_device_name(&local.device_name);
+        host.miplay_signaling.replace_local_id(crc16_miplay_id(id));
+    }
+
+    /// 同步跨端解锁信任服务的账号、设备标识与密钥目录。
+    pub(super) fn sync_trust_identity(&self, local: &LocalDeviceDescriptor, data_dir: PathBuf) {
+        let account_uid = self
+            .sdk_host
+            .snapshot()
+            .account
+            .map(|account| account.user_id);
+        self.plugin_host
+            .trust_service
+            .update_identity(account_uid, &local.device_id, data_dir);
+    }
+
     /// 旧会话停止后同步业务层标识。电脑沿用安装时的业务 ID，远程文件和通知使用 Lyra 短标识。
     pub(super) fn replace_plugin_identity(&self) {
         use crate::continuity::networking::registry::OS_TYPE_PC;
-        use crate::services::mirror::lyra_adv::crc16_miplay_id;
         let local = self.sdk_host.snapshot().local_device;
-        let id = &local.device_id;
         let host = &self.plugin_host;
-        host.kv_sync.replace_local_id(id);
-        host.messenger.replace_local_id(id);
-        host.handoff.replace_local_id(id);
-        host.mirror_cast.replace_local_identity(id, local.device_type == DeviceMode::MacBook.device_type());
-        host.miplay_signaling.replace_local_id(crc16_miplay_id(id));
+        host.kv_sync.replace_local_id(&local.device_id);
+        host.messenger.replace_local_id(&local.device_id);
+        self.bind_mirror_identity(&local);
+        self.sync_trust_identity(&local, self.identity_data_dir());
         host.remote_file.set_local_device_id(local.local_ble_short_id.to_string());
+        host.set_notification_id(local.local_ble_short_id.to_string());
         host.hotspot.clear_runtime_state();
         let (os, market) = if local.device_type == DeviceMode::MacBook.device_type() {
             (i64::from(DeviceMode::MacBook.os_type()), "Apple")
@@ -122,10 +153,11 @@ impl Runtime {
         derive_legacy_preferences(self.wifi_direct_mode(), self.network_advanced_settings())
     }
 
-    /// 业务工作者在启动时取得所属目录。无账号的 Mac 不得回落电脑的认证缓存。
+    /// 无账号的独立身份不得回落小米电脑的认证缓存。
     pub(crate) fn identity_data_dir(&self) -> PathBuf {
         let snapshot = self.sdk_host.snapshot();
-        if snapshot.account.is_none() && snapshot.local_device.device_type != DeviceMode::MacBook.device_type() {
+        if snapshot.account.is_none() && !DeviceMode::from_device_type(snapshot.local_device.device_type)
+            .is_some_and(DeviceMode::is_independent) {
             return self.config.data_dir.clone();
         }
         snapshot_root(&self.config.data_dir, &snapshot)
@@ -138,14 +170,16 @@ impl Runtime {
         let (profile, _) = paths.load_bound_identity(uid, mode.certificate_type())
             .context(if mode == DeviceMode::MacBook {
                 "当前账号没有可用的 MacBook 独立证书或档案，未申请新证书"
+            } else if mode == DeviceMode::OtherPc {
+                "当前账号没有可用的其他电脑证书或档案，未申请新证书"
             } else {
                 "当前账号没有可用的小米电脑证书或档案"
             })?;
-        if mode == DeviceMode::MacBook {
+        if mode.is_independent() {
             let pc = BootstrapPaths::for_data_dir(&self.config.data_dir);
             if let Ok(old) = LinuxDeviceProfile::load(&pc.profile) {
                 ensure!(profile.device_id_short_hex() != old.device_id_short_hex(),
-                    "MacBook 与电脑的发现标识冲突");
+                    "独立身份与小米电脑的发现标识冲突");
             }
         }
         Ok(profile)
@@ -165,7 +199,7 @@ impl Runtime {
         if old == next { return Ok(()); }
         let changes_store = old.certificate_type() != next.certificate_type();
         let account = self.sdk_host.snapshot().account;
-        let (target, previous) = if changes_store && account.is_none() && next != DeviceMode::MacBook {
+        let (target, previous) = if changes_store && account.is_none() && !next.is_independent() {
             // 退出后仍允许选回兼容模式，登录时再由原账号流程恢复电脑档案。
             (None, None)
         } else if changes_store {
@@ -196,12 +230,20 @@ impl Runtime {
         } else {
             (None, None)
         };
+        let old_plan = self.sdk_host.assignment();
+        let next_plan = account.as_ref().map(|a| self.load_assignment(next, &a.user_id)).transpose()?.flatten();
+        // 平板与小米电脑共用证书，但业务可能刚从另一台电脑身份收回。
+        let rebind = changes_store || old_plan.is_some() || next_plan.is_some();
         let _lifecycle = self.transport.lifecycle.lock()?;
+        self.identities.stop_all()?;
+        // 主身份与副身份都可能接管原局域网接收档案，须先等旧监听完全退出。
+        self.lan_receiver.stop()?;
         if changes_store {
             self.account.bootstrap_epoch.invalidate();
         }
-        self.stop_for_identity_change(changes_store);
+        self.stop_for_identity_change(rebind);
         let apply = |mode, profile: Option<&LinuxDeviceProfile>| -> Result<()> {
+            self.sdk_host.set_assignment(if mode == next { next_plan } else { old_plan })?;
             self.update_config(|config| config.device_mode = mode)?;
             self.configure_transfer_channels()?;
             if changes_store {
@@ -224,6 +266,11 @@ impl Runtime {
                     self.engine.notify_host_changed()?;
                 }
                 self.activate_notification_session(&account.user_id);
+            } else if rebind {
+                self.replace_plugin_identity();
+                if let Some(account) = &account {
+                    self.activate_notification_session(&account.user_id);
+                }
             }
             if self.transport.service_requested.load(Ordering::Acquire) && self.cross_device_flow_enabled() {
                 self.start_mdns_service()?;
@@ -231,7 +278,7 @@ impl Runtime {
             Ok(())
         };
         if let Err(error) = apply(next, target.as_ref()) {
-            self.stop_for_identity_change(changes_store);
+            self.stop_for_identity_change(rebind);
             if let Err(rollback) = apply(old, previous.as_ref()) {
                 self.stop_xiaomi_inbound_service();
                 self.set_last_error(format!("设备身份恢复失败：{rollback}"));
@@ -252,16 +299,18 @@ impl Runtime {
         if changes_store {
             self.plugin_host.remote_file.clear_account_state();
             self.plugin_host.ringfind.impl_handle().clear_remote();
+            self.plugin_host.trust_service.clear_account_state();
             crate::services::notify_trans::mipush_cloud::deactivate_account_session(&self.plugin_host.notify_trans.cloud);
             self.plugin_host.notify_trans.clear_account_peers();
         }
     }
 
-    fn configure_transfer_channels(&self) -> Result<()> {
-        self.file_transfer.set_express_enabled(self.device_mode() != DeviceMode::MacBook);
+    pub(super) fn configure_transfer_channels(&self) -> Result<()> {
+        self.file_transfer.set_device_mode(self.device_mode());
         self.plugin_host.registry.set_enabled(
             crate::services::trust_service::SERVICE,
-            self.device_mode() == DeviceMode::XiaomiPc,
+            self.owns_business(crate::host::device_profile::Business::Mirror)
+                && self.device_mode().supports_phone_unlock(),
         )?;
         let direct_mode = self.wifi_direct_mode();
         let advanced = self.network_advanced_settings();
@@ -271,10 +320,11 @@ impl Runtime {
         self.p2p_policy.rate_coordinator().set_settings(advanced);
         let prefer_lan_on_same_subnet =
             direct_mode == WifiDirectMode::LanOnly || advanced.prefer_lan_when_concurrent;
-        crate::services::file_transfer::channel_adapter::configure(
+        crate::services::file_transfer::channel_adapter::configure_primary(
             &self.plugin_host.registry,
             self.device_mode(),
             self.pcmanager_lan_probe,
+            self.owns_business(crate::host::device_profile::Business::Receive),
         )?;
         crate::services::mirror::channel_adapter::configure_wlan_profile(
             &self.plugin_host.registry,
@@ -291,6 +341,8 @@ impl Runtime {
     ) -> Result<()> {
         let _account = self.account.credential_update.lock()?;
         ensure!(mode == self.device_mode(), "设备身份已切换，请刷新后再试");
+        ensure!(mode != DeviceMode::OtherPc || direct_mode == WifiDirectMode::LanOnly,
+            "其他电脑身份仅支持局域网");
         self.update_config(|c| c.network_direct.set_wifi_direct_mode(mode, direct_mode))?;
         self.configure_transfer_channels()
     }
@@ -315,6 +367,8 @@ impl Runtime {
     ) -> Result<()> {
         let _account = self.account.credential_update.lock()?;
         ensure!(mode == self.device_mode(), "设备身份已切换，请刷新后再试");
+        ensure!(mode != DeviceMode::OtherPc || !preferences.allow_cross_network,
+            "其他电脑身份仅支持局域网");
         self.update_config(|c| c.network_direct.set_from_legacy_preferences(mode, preferences))?;
         self.configure_transfer_channels()
     }

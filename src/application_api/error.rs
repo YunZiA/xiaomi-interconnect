@@ -61,8 +61,10 @@ impl AppError {
             | "device_offline"
             | "cast_unavailable"
             | "hotspot_route_unavailable"
-            | "recent_apps_route_failed" => Self::DeviceOffline,
-            "device_not_supported" => Self::UnsupportedDevice,
+            | "recent_apps_route_failed"
+            | "unlock_route_failed"
+            | "device_not_found" => Self::DeviceOffline,
+            "device_not_supported" | "unlock_unsupported" => Self::UnsupportedDevice,
             "permission_denied" => Self::PermissionDenied,
             "cross_device_flow_disabled" | "mirror_relay_disabled" | "service_disabled" => {
                 Self::ServiceDisabled
@@ -70,11 +72,20 @@ impl AppError {
             "transfer_rejected" => Self::TransferRejected,
             "remote_file_already_exists" => Self::FileAlreadyExists,
             "timeout" => Self::Timeout,
-            "cancelled" | "runtime_closed" => Self::Cancelled,
+            "unlock_timeout" => Self::Timeout,
+            "cancelled" | "runtime_closed" | "unlock_cancelled" => Self::Cancelled,
             "invalid_device_name" | "invalid_file" | "invalid_params" | "ambiguous_device" => {
                 Self::InvalidInput
             }
             "mishare_direct_unavailable" => Self::PreconditionFailed(message),
+            "unlock_not_ready" | "unlock_in_progress" | "unlock_failed" => {
+                let detail = if message.trim().is_empty() {
+                    "手机当前未准备好跨端解锁".to_owned()
+                } else {
+                    message
+                };
+                Self::PreconditionFailed(detail)
+            }
             "macbook_credentials_missing" => {
                 let detail = if message.trim().is_empty() {
                     crate::i18n::errors::err_macbook_credentials_missing().to_string()

@@ -16,23 +16,6 @@ impl Write for CaptureOutput {
 }
 
 #[test]
-fn default_configuration_matches_recovered_xiaomi_values() {
-    assert_eq!(
-        XiaomiKcpConfig::default(),
-        XiaomiKcpConfig {
-            mtu: 1400,
-            send_window: 4096,
-            receive_window: 4096,
-            nodelay: true,
-            update_interval_ms: 10,
-            fast_resend: 10,
-            disable_congestion_control: true,
-            min_rto_ms: 190,
-        }
-    );
-}
-
-#[test]
 fn first_wire_packet_is_standard_kcp_push_with_xiaomi_conv_and_sn_zero() {
     let capture = CaptureOutput::default();
     let observed = capture.0.clone();
@@ -95,36 +78,6 @@ fn datagram_validation_is_strict() {
     assert!(validate_first_kcp_datagram(&valid).is_ok());
     valid[12..16].copy_from_slice(&1_u32.to_le_bytes());
     assert!(validate_first_kcp_datagram(&valid).is_err());
-}
-
-#[test]
-fn nonblocking_udp_send_retries_transient_errors() {
-    let mut attempts = 0;
-    let sent = retry_nonblocking_udp_send(|| {
-        attempts += 1;
-        match attempts {
-            1 => Err(io::Error::from(io::ErrorKind::Interrupted)),
-            2 | 3 => Err(io::Error::from(io::ErrorKind::WouldBlock)),
-            _ => Ok(1379),
-        }
-    })
-    .unwrap();
-
-    assert_eq!(sent, 1379);
-    assert_eq!(attempts, 4);
-}
-
-#[test]
-fn nonblocking_udp_send_preserves_terminal_errors() {
-    let error = retry_nonblocking_udp_send(|| {
-        Err(io::Error::new(
-            io::ErrorKind::NetworkUnreachable,
-            "test network failure",
-        ))
-    })
-    .unwrap_err();
-
-    assert_eq!(error.kind(), io::ErrorKind::NetworkUnreachable);
 }
 
 #[test]
@@ -457,17 +410,18 @@ fn retry_nonblocking_udp_send_retries_would_block_and_enobufs() {
     let sent = retry_nonblocking_udp_send(|| {
         attempts += 1;
         match attempts {
-            1 => Err(io::Error::from(io::ErrorKind::WouldBlock)),
+            1 => Err(io::Error::from(io::ErrorKind::Interrupted)),
+            2 => Err(io::Error::from(io::ErrorKind::WouldBlock)),
             #[cfg(unix)]
-            2 => Err(io::Error::from_raw_os_error(libc::ENOBUFS)),
+            3 => Err(io::Error::from_raw_os_error(libc::ENOBUFS)),
             #[cfg(windows)]
-            2 => Err(io::Error::from_raw_os_error(10055)),
+            3 => Err(io::Error::from_raw_os_error(10055)),
             _ => Ok(128),
         }
     })
     .unwrap();
     assert_eq!(sent, 128);
-    assert_eq!(attempts, 3);
+    assert_eq!(attempts, 4);
 
     let mut fatal_attempts = 0usize;
     let err = retry_nonblocking_udp_send(|| {

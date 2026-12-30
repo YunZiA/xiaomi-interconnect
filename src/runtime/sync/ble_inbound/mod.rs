@@ -49,7 +49,7 @@ impl Runtime {
                 && route.trust == AuthenticatedTrust::SameAccount,
             "当前线路不支持专用 BLE 剪贴板拉取"
         );
-        anyhow::ensure!(self.cross_device_flow_enabled() && self.clipboard_sync_enabled(), "剪贴板同步已关闭");
+        anyhow::ensure!(self.ble_clipboard_enabled(), "当前身份未启用 BLE 剪贴板同步");
         let ClipboardFetchTarget::Text { sequence_id, item_id, mime_code } = target else {
             anyhow::bail!("仅 BLE 线路尚不支持剪贴板文件拉取");
         };
@@ -550,7 +550,7 @@ impl Runtime {
                                             sequence_id,
                                         }) => {
                                             if !is_current() || runtime.account_session_generation() != observed_account_generation
-                                                || !runtime.clipboard_sync_enabled() {
+                                                || !runtime.ble_clipboard_enabled() {
                                                 continue;
                                             }
                                             // 来源身份由通过认证的密钥记录决定，不能用广播中的自报 ID 代替。
@@ -707,7 +707,7 @@ impl Runtime {
                             Some(fetch) = native_fetch_rx.recv() => {
                                 if !is_current() || fetch.sdk_generation != sdk_generation
                                     || fetch.account_generation != runtime.account_session_generation()
-                                    || !runtime.cross_device_flow_enabled() || !runtime.clipboard_sync_enabled() {
+                                    || !runtime.ble_clipboard_enabled() {
                                     continue;
                                 }
                                 let pull = fetch.pull;

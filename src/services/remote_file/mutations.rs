@@ -182,13 +182,15 @@ impl RemoteFileService {
         bail!("无法拉取 {norm}：当前仅同步了文件索引，手机端 SMB 文件服务尚未就绪，请点击右上角「连接」重试")
     }
 
-    /// 上传本地文件到指定设备的 SMB 目录。
-    pub fn upload_file(
+    /// 只使用本次取得的挂载和 SMB 凭据。取出快照后复核归属，禁止旧任务借用新身份的连接。
+    /// 已开始的系统拷贝无法撤回，索引由调用者在同一身份代次内另行提交。
+    pub(crate) fn upload_file(
         &self,
         raw_device_id: &str,
         local_file: &Path,
         remote_target_dir: &str,
-    ) -> Result<String> {
+        current: impl Fn() -> bool,
+    ) -> Result<RemoteFileEntry> {
         let dev_id_owned = canonical_peer_key(raw_device_id);
         let device_id = dev_id_owned.as_str();
         if !local_file.is_file() {
@@ -213,9 +215,11 @@ impl RemoteFileService {
         if let Some(state) = &state_opt {
             if let Some(mount_root) = &state.local_mount_path {
                 let dst = Self::resolve_mount_target(mount_root, &remote_path);
+                anyhow::ensure!(current(), "上传所属身份已变化");
                 if let Some(parent) = dst.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
+                anyhow::ensure!(current(), "上传所属身份已变化");
                 if std::fs::copy(local_file, &dst).is_ok() {
                     uploaded = true;
                 }
@@ -224,6 +228,7 @@ impl RemoteFileService {
                 if let (Some(samba), false) = (&state.samba_info, state.peer_ip.is_empty()) {
                     let rel = Self::relative_to_sdcard(&remote_path).replace('/', "\\");
                     let cmd = format!("put \"{}\" \"{}\"", local_file.display(), rel);
+                    anyhow::ensure!(current(), "上传所属身份已变化");
                     if Self::run_smbclient_cmd(&state.peer_ip, samba, &cmd).is_ok() {
                         uploaded = true;
                     }
@@ -235,26 +240,27 @@ impl RemoteFileService {
             bail!("上传远程文件失败：当前仅同步了文件索引，手机端 SMB 文件服务尚未就绪，请点击右上角「连接」重试");
         }
 
-        let now = unix_ms_i64() / 1000;
-        let _ = self.upsert_entries(
-            device_id,
-            [RemoteFileEntry {
-                id: remote_path.clone(),
-                name: file_name.to_string(),
-                path: remote_path.clone(),
-                parent_path: norm_dir,
-                is_dir: false,
-                size,
-                modified_at: now,
-                mime_type: String::new(),
-                category: RemoteFileCategory::infer_from_path_or_mime(file_name, ""),
-                source_engine: RemoteFileEngineKind::MiDfsSmb,
-                mirror_resource_url: None,
-                local_cache_path: Some(local_file.to_string_lossy().to_string()),
-            }],
-            true,
-        );
-        Ok(remote_path)
+        Ok(RemoteFileEntry {
+            id: remote_path.clone(),
+            name: file_name.to_string(),
+            path: remote_path,
+            parent_path: norm_dir,
+            is_dir: false,
+            size,
+            modified_at: unix_ms_i64() / 1000,
+            mime_type: String::new(),
+            category: RemoteFileCategory::infer_from_path_or_mime(file_name, ""),
+            source_engine: RemoteFileEngineKind::MiDfsSmb,
+            mirror_resource_url: None,
+            local_cache_path: Some(local_file.to_string_lossy().to_string()),
+        })
+    }
+
+    /// 文件已写入手机。索引刷新失败不应让客户端重复上传。
+    pub(crate) fn record_uploaded_file(&self, device_id: &str, entry: RemoteFileEntry) -> String {
+        let path = entry.path.clone();
+        let _ = self.upsert_entries(device_id, [entry], true);
+        path
     }
 
     /// 通过引擎三（`com.xiaomi.mirror` `/api/1.0/*` `POST`）将本地修改后的文件直接原地写回手机原路径。

@@ -10,7 +10,6 @@ use crate::continuity::sdk::{host_adapter::HostAdapter, identity_provider::Ident
 use crate::runtime::sync_state::XIAOMI_ACCOUNT_SID;
 use crate::services::micloud::CloudContentAccess;
 use anyhow::Context;
-use crate::host::device_profile::DeviceMode;
 use crate::host::lock_policy::CriticalMutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
@@ -174,6 +173,7 @@ impl Runtime {
         // 在持久化前确认关键内存状态仍可访问，不使用中断事务留下的凭据。
         drop(app.account.credential.lock()?);
         drop(app.account.same_account_hash.lock()?);
+        let assignment = app.load_assignment(app.device_mode(), &token.user_id)?;
 
         if persist {
             app.account.vault.save(&app.account.db, &token)?;
@@ -212,7 +212,7 @@ impl Runtime {
         } else if previous_user.is_none() && cache_owner.as_deref() != Some(token.user_id.as_str())
         {
             // 旧版本没有所有者标记时也不能把跨设备会话缓存直接交给新登录账号。
-            if self.device_mode() != DeviceMode::MacBook {
+            if !self.device_mode().is_independent() {
                 self.clear_account_session(cache_owner.as_deref().unwrap_or(""));
             }
         }
@@ -225,6 +225,8 @@ impl Runtime {
 
         *app.account.same_account_hash.lock()? = None;
         app.sdk_host.replace_account(Some(&token.user_id))?;
+        app.sdk_host.set_assignment(assignment)?;
+        app.configure_business_owners()?;
         *app.account.credential.lock()? = Some(token.clone());
         app.engine.notify_host_changed()?;
         if let Err(error) = app.write_account_cache_owner(&token.user_id) {
@@ -232,7 +234,7 @@ impl Runtime {
         }
         app.transport.client.mark_account_ready();
         self.schedule_identity_bootstrap()?;
-        if self.device_mode() != DeviceMode::MacBook || self.sdk_host.identity_enrolled() {
+        if !self.device_mode().is_independent() || self.sdk_host.identity_enrolled() {
             self.activate_notification_session(&token.user_id);
         }
         if let Err(error) = self.ensure_realtime_service() {
@@ -243,6 +245,8 @@ impl Runtime {
     }
 
     pub(super) fn activate_notification_session(&self, user_id: &str) {
+        let Some(mode) = self.business_mode(crate::host::device_profile::Business::Notification) else { return };
+        if mode != self.device_mode() && self.identities.engine(mode).is_none() { return; }
         let app = self;
         let credential_ref = Arc::downgrade(&app.account.credential);
         let credential_provider: crate::services::notify_trans::mipush_cloud::CloudCredentialProvider =
@@ -265,7 +269,7 @@ impl Runtime {
             });
         crate::services::notify_trans::mipush_cloud::activate_account_session(
             &app.plugin_host.notify_trans.cloud,
-            &app.identity_data_dir(),
+            &super::device_profile::identity_root(&app.config.data_dir, mode, user_id),
             user_id,
             &app.plugin_host.notify_trans,
             credential_provider,
@@ -274,9 +278,10 @@ impl Runtime {
 
     pub(crate) fn schedule_identity_bootstrap(self: &Arc<Self>) -> anyhow::Result<()> {
         // 独立身份仅允许恢复本地签发材料。缺证书时保留账号登录，禁止自动调用在线签发或电脑迁移。
-        if self.device_mode() == DeviceMode::MacBook {
+        let mode = self.device_mode();
+        if mode.is_independent() {
             let account = self.sdk_host.snapshot().account.context("当前没有账号授权上下文")?;
-            match self.existing_profile(DeviceMode::MacBook, &account.user_id) {
+            match self.existing_profile(mode, &account.user_id) {
                 Ok(profile) => {
                     self.bind_profile(&profile)?;
                     *self.account.same_account_hash.lock()? = Some(account.account_hash);
@@ -569,6 +574,22 @@ impl Runtime {
         self.replace_plugin_identity();
         let root = super::device_profile::identity_root(&self.config.data_dir, self.device_mode(), user_id);
         crate::services::notify_trans::mipush_cloud::clear_account_session(&self.plugin_host.notify_trans.cloud, &root);
+        // 退出时分配方案已撤销。所有使用过的身份都可能留有端点，只有电脑和 MacBook 承担通知。
+        if !user_id.is_empty() {
+            use crate::host::device_profile::DeviceMode;
+            use crate::continuity::discovery::endpoint_cache;
+            for mode in [DeviceMode::XiaomiPc, DeviceMode::MacBook, DeviceMode::OtherPc] {
+                let dir = super::device_profile::identity_root(&self.config.data_dir, mode, user_id);
+                if dir == root || !dir.is_dir() { continue; }
+                if mode.is_independent() || endpoint_cache::account_cache_owner(&dir).as_deref() == Some(user_id) {
+                    if mode != DeviceMode::OtherPc {
+                        crate::services::notify_trans::mipush_cloud::clear_account_session(
+                            &self.plugin_host.notify_trans.cloud, &dir);
+                    }
+                    endpoint_cache::clear_account_endpoints(&dir);
+                }
+            }
+        }
         self.plugin_host.notify_trans.clear_account_peers();
         if let Some(generation) = self.transport.current_generation() {
             generation
@@ -615,6 +636,8 @@ impl Runtime {
             if let Err(error) = app.sdk_host.replace_account(None) {
                 tracing::warn!(%error, "宿主身份状态已隔离，继续清除账号资源");
             }
+            let _ = app.sdk_host.set_assignment(None);
+            let _ = app.configure_business_owners();
             if let Err(error) = app.engine.notify_host_changed() {
                 tracing::warn!(%error, "SDK 退登身份快照刷新失败");
             }

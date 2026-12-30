@@ -298,7 +298,7 @@ impl AesCrypto {
     pub const GCM_TAG_LENGTH: usize = 16;
 
     /// 加密通知明文：返回 `12 字节 IV || 密文 || 16 字节 tag`（对应 `AesCrypto.aesGcmEncrypt`）。
-#[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     pub fn aes_gcm_encrypt(plaintext: &[u8], key: &[u8; 32]) -> anyhow::Result<Vec<u8>> {
         use aes_gcm::{
             aead::{Aead, KeyInit},

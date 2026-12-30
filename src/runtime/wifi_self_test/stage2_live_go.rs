@@ -132,8 +132,8 @@ pub(super) fn run_stage2_controlled_probe_with_binder(
                 "Skipped in LAN Only mode",
             ),
             tr(
-                "当前处于「仅使用局域网」模式，已跳过虚拟网卡建组实测；如需验证并发直连能力，请先切换为智能连接模式",
-                "Currently in LAN Only mode; skipped virtual adapter test. Switch to Smart Connection to test concurrency.",
+                "当前网络策略未启用 Wi-Fi Direct，已跳过虚拟网卡建组实测。",
+                "The current network policy disables Wi-Fi Direct. The virtual adapter test was skipped.",
             ),
         );
     }

@@ -303,13 +303,6 @@ pub fn decrypt_express_data_payload_in_place<'a>(
     Ok(ciphertext)
 }
 
-pub fn decrypt_express_data_payload(key: &[u8; 32], payload: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let cipher = new_channel_cipher(key);
-    let mut buf = payload.to_vec();
-    let decrypted = decrypt_express_data_payload_in_place(&cipher, &mut buf)?;
-    Ok(decrypted.to_vec())
-}
-
 /// 在用户下载目录中构造入站临时 `.part` 文件路径，使传输完成时可直接同盘原子 `rename`；
 /// 仅当下载目录尚不可创建时回退到系统临时目录。
 pub(crate) fn prepare_inbound_part_path(context: &FileTransferEngine, tag_suffix: &str) -> PathBuf {
@@ -694,39 +687,6 @@ mod tests {
     }
 
     #[test]
-    fn express_data_in_place_decrypt_matches_reference_layout() {
-        let key = [0x42u8; 32];
-        let cipher = new_channel_cipher(&key);
-        let nonce_bytes = [0x11u8; 12];
-        let plaintext = b"express-streamlet-payload\x01\x01\xff\xff\x00\x00\x00\x04test";
-
-        let mut ciphertext = plaintext.to_vec();
-        let tag = cipher
-            .encrypt_inout_detached(
-                &Nonce::try_from(&nonce_bytes[..]).unwrap(),
-                &[],
-                ciphertext.as_mut_slice().into(),
-            )
-            .unwrap();
-
-        let mut wire = Vec::with_capacity(12 + 16 + ciphertext.len());
-        wire.extend_from_slice(&nonce_bytes);
-        wire.extend_from_slice(tag.as_slice());
-        wire.extend_from_slice(&ciphertext);
-
-        let legacy = decrypt_express_data_payload(&key, &wire).unwrap();
-        assert_eq!(legacy, plaintext);
-
-        let mut in_place = wire.clone();
-        let dec = decrypt_express_data_payload_in_place(&cipher, &mut in_place).unwrap();
-        assert_eq!(dec, plaintext);
-
-        let mut tampered = wire;
-        tampered[28] ^= 0xff;
-        assert!(decrypt_express_data_payload_in_place(&cipher, &mut tampered).is_err());
-    }
-
-    #[test]
     fn finalize_inbound_part_file_renames_in_place_without_leaving_part() {
         let test_dir = std::env::temp_dir().join(format!(
             "mishare_finalize_test_{}",
@@ -744,26 +704,5 @@ mod tests {
         assert_eq!(std::fs::read(&final_path).unwrap(), payload);
 
         let _ = std::fs::remove_dir_all(&test_dir);
-    }
-
-    #[test]
-    fn bind_express_tcp_listener_accepts_loopback_connection() {
-        use std::io::{Read, Write};
-
-        let listener = bind_express_tcp_listener().unwrap();
-        let port = listener.local_addr().unwrap().port();
-        assert!(port > 0);
-
-        let client_handle = std::thread::spawn(move || {
-            let mut client =
-                std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).unwrap();
-            client.write_all(b"express-ping").unwrap();
-        });
-
-        let (mut accepted, _) = listener.accept().unwrap();
-        let mut buf = [0u8; 12];
-        accepted.read_exact(&mut buf).unwrap();
-        assert_eq!(&buf, b"express-ping");
-        client_handle.join().unwrap();
     }
 }

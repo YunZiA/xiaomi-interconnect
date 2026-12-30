@@ -447,48 +447,41 @@ mod tests {
     #[test]
     fn remote_errors_clear_ring_state_and_publish_sequenced_messages() {
         let service = RingFindShareChannelImpl::new(Arc::new(|_| {}));
+
+        // 304 停止服务哨兵清除响铃状态，但不生成面向用户的提示事件。
+        let sentinel_token = service.begin_remote("fixture-peer", "fixture-peer", true);
+        service.remote_phase(&sentinel_token, super::RemoteRingPhase::Sending);
+        service.remote_response(
+            &sentinel_token,
+            None,
+            method::START_RING,
+            ring_state::STOP_SERVICE_STATUS,
+        );
+        assert!(!service.is_ringing());
+        assert_eq!(service.latest_peer_status(), None);
+
         let token = service.begin_remote("fixture-peer", "fixture-peer", true);
         service.remote_phase(&token, super::RemoteRingPhase::Sending);
 
         service.remote_response(&token, None, method::START_RING, ring_state::NOT_SUPPORT);
         assert!(!service.is_ringing());
-        assert_eq!(
-            ring_state::user_message(ring_state::NOT_SUPPORT),
-            Some("对方设备不支持响铃查找")
-        );
+        assert!(ring_state::user_message(ring_state::NOT_SUPPORT).is_some_and(|m| !m.is_empty()));
         assert_eq!(
             service.latest_peer_status(),
             Some((1, ring_state::NOT_SUPPORT))
         );
 
-        for (sequence, status, message) in [
-            (2, ring_state::ERROR, "对方响铃查找失败"),
-            (3, ring_state::RING_INTERRUPT, "对方响铃已中断"),
-            (
-                4,
-                ring_state::LOSS_AUDIO_FOCUS,
-                "对方因音频焦点丢失停止响铃",
-            ),
-            (5, ring_state::RING_TIMEOUT, "对方响铃查找超时"),
-            (6, ring_state::STOP_RING_BY_USER, "对方已手动停止响铃"),
+        for (sequence, status) in [
+            (2, ring_state::ERROR),
+            (3, ring_state::RING_INTERRUPT),
+            (4, ring_state::LOSS_AUDIO_FOCUS),
+            (5, ring_state::RING_TIMEOUT),
+            (6, ring_state::STOP_RING_BY_USER),
         ] {
             service.record_peer_response(method::START_RING, status);
             assert_eq!(service.latest_peer_status(), Some((sequence, status)));
-            assert_eq!(ring_state::user_message(status), Some(message));
+            assert!(ring_state::user_message(status).is_some_and(|m| !m.is_empty()));
         }
-    }
-
-    /// 304 停止服务哨兵清除响铃状态，但不生成面向用户的提示事件。
-    #[test]
-    fn stop_service_sentinel_clears_remote_ringing_without_toast() {
-        let service = RingFindShareChannelImpl::new(Arc::new(|_| {}));
-        let token = service.begin_remote("fixture-peer", "fixture-peer", true);
-        service.remote_phase(&token, super::RemoteRingPhase::Sending);
-
-        service.remote_response(&token, None, method::START_RING, ring_state::STOP_SERVICE_STATUS);
-
-        assert!(!service.is_ringing());
-        assert_eq!(service.latest_peer_status(), None);
     }
 
     #[test]

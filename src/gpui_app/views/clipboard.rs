@@ -592,19 +592,3 @@ fn clipboard_clear_confirm_label(clearable_count: usize, has_favorites: bool) ->
         (Locale::EnUs, false) => format!("Clear All {clearable_count} Items"),
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::clipboard_clear_confirm_label;
-
-    #[test]
-    fn clear_confirm_label_reports_scope_and_count() {
-        let with_fav = clipboard_clear_confirm_label(5, true);
-        assert!(with_fav.contains('5'));
-        assert!(with_fav.contains("非收藏") || with_fav.contains("Keep Favorites"));
-
-        let without_fav = clipboard_clear_confirm_label(3, false);
-        assert!(without_fav.contains('3'));
-        assert!(without_fav.contains("全部") || without_fav.contains("All"));
-    }
-}

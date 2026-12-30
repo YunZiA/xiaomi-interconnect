@@ -90,8 +90,8 @@ SDK 选择方法见 [README](../README.md)。桌面宿主可在仓库根使用 `
 在本机蓝牙已开启、两台自有 BLE 客户端可配合操作时，从互联 SDK 的 Workspace 根目录执行以下命令。
 
 ```sh
-cargo test -p interconnect-driver-linux manual_acquire_notify_two_devices -- --ignored --nocapture
-cargo test -p interconnect-driver-linux --no-default-features --features zbus-backend manual_acquire_notify_two_devices -- --ignored --nocapture
+cargo run -p interconnect-driver-linux --example ble_hardware_probe -- acquire-notify
+cargo run -p interconnect-driver-linux --no-default-features --features zbus-backend --example ble_hardware_probe -- acquire-notify
 ```
 
 测试仅注册虚构 SDK 测试特征（无账号或业务数据），分别验证两台客户端的正常订阅、独立通知、实际可写容量及断开后重新订阅。

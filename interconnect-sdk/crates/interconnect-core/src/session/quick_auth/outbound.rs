@@ -277,6 +277,21 @@ mod tests {
         let sync_outer = encode_protocol_miconnect_frame(7, auth.local_id, auth.logi_conn_id, &sync_frame, None).unwrap();
         let sync_logi = decode_miconnect_frame(&sync_outer).unwrap().frame_v0.unwrap().logi_conn_frames.remove(0);
         assert!(quick.handle(&auth, &sync_logi, account).is_err());
+
+        // 账号不匹配的 SyncInfo 同样必须被拒绝。
+        let bad_account = sync_info_inner_frame(LogiConnSyncInfoFrame {
+            timeout: 0,
+            trust_level: 0,
+            device_key: 22,
+            service_name: String::new(),
+            uid_feature: Some(UidFeatureInfo::for_account_uid("other-account").unwrap()),
+            encrypted_cred: Vec::new(),
+            field7_unknown: 0,
+            field8_unknown: Vec::new(),
+        });
+        let bad_outer = encode_protocol_miconnect_frame(7, 0, auth.logi_conn_id, &bad_account, None).unwrap();
+        let bad_logi = decode_miconnect_frame(&bad_outer).unwrap().frame_v0.unwrap().logi_conn_frames.remove(0);
+        assert!(quick.handle(&auth, &bad_logi, account).is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 

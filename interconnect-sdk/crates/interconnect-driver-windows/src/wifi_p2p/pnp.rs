@@ -58,7 +58,7 @@ pub(super) fn probe_concurrency_capabilities(
     let adapter_fingerprint =
         desensitized_adapter_fingerprint(vendor_id, device_id, bus_type, interface_guid);
 
-    let (dual_sta, bands) = query_wlan_hardware_traits();
+    let (dual_sta, bands) = query_wlan_hardware_traits(interface_guid);
 
     let sta_go = if winrt_go_available {
         CapabilityState::Advertised
@@ -259,23 +259,19 @@ fn read_devnode_registry_bytes(devinst: u32, property: u32) -> Option<Vec<u8>> {
     Some(buffer)
 }
 
-/// 通过 `wlanapi` 查询主无线网卡的 Dual-STA 支持态与物理层频段列表。
-fn query_wlan_hardware_traits() -> (CapabilityState, Vec<WifiBand>) {
+/// 只查询与能力画像指纹对应的接口，避免重新选卡时将其他网卡能力写入此画像。
+fn query_wlan_hardware_traits(interface_guid: &str) -> (CapabilityState, Vec<WifiBand>) {
     let Ok(handle) = native::open_handle() else {
         return (CapabilityState::Unknown, Vec::new());
     };
     let result = (|| {
         let interfaces = native::enumerate_interfaces(handle).ok()?;
-        let iface = native::pick_interface(&interfaces)?;
+        let iface = interfaces
+            .iter()
+            .find(|iface| iface.ready && native::guid_to_string(&iface.guid) == interface_guid)?;
         let dual_sta = query_dual_sta_capability(handle, &iface.guid);
-        let mut bands = query_interface_bands(handle, &iface.guid);
-        if let Some(freq) = native::bss_frequency_mhz(handle, &iface.guid) {
-            if let Some(band) = WifiBand::from_frequency_mhz(freq) {
-                if !bands.contains(&band) {
-                    bands.push(band);
-                }
-            }
-        }
+        // 能力画像也由后台诊断刷新，只读驱动声明，不能为补充频段查询含位置数据的 BSS 列表。
+        let bands = query_interface_bands(handle, &iface.guid);
         Some((dual_sta, bands))
     })();
     // SAFETY: `handle` 由本函数通过 `native::open_handle()` 打开并独占，所有查询已结束，此处仅关闭一次。
@@ -324,6 +320,53 @@ fn query_dual_sta_capability(handle: HANDLE, guid: &GUID) -> CapabilityState {
             CapabilityState::Unknown
         }
     }
+}
+
+/// 根据网卡描述判断是否明确标识支持 6 GHz（用于识别仅上报 `dot11_phy_type_he` 的 Wi-Fi 6E 网卡）。
+fn description_indicates_6ghz(description: &str) -> bool {
+    let lower = description.to_ascii_lowercase();
+    if lower.contains("wi-fi 6e")
+        || lower.contains("wifi 6e")
+        || lower.contains("wi-fi 7")
+        || lower.contains("wifi 7")
+    {
+        return true;
+    }
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| token == "6e")
+}
+
+/// 判断指定无线接口是否支持 6 GHz，用于旧版信道号降级路径对重叠信道做防歧义过滤。
+///
+/// 除直接声明 `dot11_phy_type_eht`（Wi-Fi 7）外，若网卡声明 `dot11_phy_type_he` 且描述表明为
+/// Wi-Fi 6E / 7，同样视为支持 6 GHz。
+pub(super) fn interface_supports_6ghz(handle: HANDLE, guid: &GUID, description: &str) -> bool {
+    let mut cap_ptr: *mut WLAN_INTERFACE_CAPABILITY = std::ptr::null_mut();
+    // SAFETY: `handle` 与 `guid` 在同步调用期间有效，`&mut cap_ptr` 为有效输出指针；非空结果由下方 `WlanFreeMemory` 释放。
+    let code = unsafe { WlanGetInterfaceCapability(handle, guid, None, &mut cap_ptr) };
+    if code != ERROR_SUCCESS.0 || cap_ptr.is_null() {
+        if !cap_ptr.is_null() {
+            // SAFETY: `cap_ptr` 由 `WlanGetInterfaceCapability` 分配且非空，异常路径释放一次防泄漏。
+            unsafe { WlanFreeMemory(cap_ptr as *const core::ffi::c_void) };
+        }
+        return false;
+    }
+    // SAFETY: 已确认返回 `ERROR_SUCCESS` 且 `cap_ptr` 非空，指向有效对齐的 `WLAN_INTERFACE_CAPABILITY`。
+    let cap = unsafe { &*cap_ptr };
+    let count = (cap.dwNumberOfSupportedPhys as usize).min(cap.dot11PhyTypes.len());
+    let mut has_he = false;
+    let mut has_eht = false;
+    for phy in &cap.dot11PhyTypes[..count] {
+        if *phy == dot11_phy_type_eht {
+            has_eht = true;
+        } else if *phy == dot11_phy_type_he {
+            has_he = true;
+        }
+    }
+    // SAFETY: `cap_ptr` 由本次 `WlanGetInterfaceCapability` 分配，此前对 `cap` 的借用已结束，此处仅释放一次。
+    unsafe { WlanFreeMemory(cap_ptr as *const core::ffi::c_void) };
+    has_eht || (has_he && description_indicates_6ghz(description))
 }
 
 /// 通过 `WlanGetInterfaceCapability` 推导接口支持的无线频段。
@@ -500,5 +543,17 @@ mod tests {
             match_adapter_description("Example Wi-Fi 6 Adapter", "Ethernet Controller", ""),
             MatchStrength::None
         );
+    }
+
+    #[test]
+    fn description_indicates_6ghz_matches_wifi_6e_and_7_tokens() {
+        assert!(description_indicates_6ghz("Example Wi-Fi 6E Wireless Adapter"));
+        assert!(description_indicates_6ghz("Example WiFi 6E NIC"));
+        assert!(description_indicates_6ghz("Example Wi-Fi 7 Adapter"));
+        assert!(description_indicates_6ghz("Example WiFi 7 Card"));
+        assert!(description_indicates_6ghz("Example Wireless (6E) Adapter"));
+        assert!(!description_indicates_6ghz("Example Wi-Fi 6 Adapter"));
+        assert!(!description_indicates_6ghz("Example 6E200 Legacy Adapter"));
+        assert!(!description_indicates_6ghz("Example Ethernet Controller"));
     }
 }

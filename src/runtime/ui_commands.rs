@@ -270,21 +270,6 @@ mod tests {
         assert_eq!(snapshot["history"], serde_json::json!([]));
         assert_eq!(snapshot["transfers"], serde_json::json!([]));
         assert_eq!(snapshot["notifications"], serde_json::json!([]));
-
-        // JSON v1 已裁剪为纯只读诊断，旧的领域读写方法统一返回 unsupported_method。
-        for (method, params) in [
-            (
-                "config.notifications.set",
-                serde_json::json!({"enabled": true}),
-            ),
-            ("clipboard.history", serde_json::json!({})),
-            ("mishare.transfers", serde_json::json!({})),
-            ("notify_trans.history", serde_json::json!({})),
-        ] {
-            let response = runtime.dispatch_daemon_value(method, params);
-            assert!(!response.ok, "{method}");
-            assert_eq!(response.error.unwrap().code, "unsupported_method", "{method}");
-        }
         assert!(!runtime.notification_preferences().enabled);
 
         runtime.set_notifications_enabled(true).unwrap();
@@ -371,27 +356,15 @@ mod tests {
             ),
         ];
         for (method, typed_error) in command_errors {
-            assert_eq!(typed_error.code, "cross_device_flow_disabled");
-            let response = runtime.dispatch_daemon_value(method, serde_json::json!({}));
-            assert!(!response.ok, "{method}");
-            assert_eq!(response.error.unwrap().code, "unsupported_method", "{method}");
+            assert_eq!(typed_error.code, "cross_device_flow_disabled", "{method}");
         }
         assert!(runtime.remote_file_status().is_empty());
-        let response = runtime.dispatch_daemon_value("remote_file.status", serde_json::json!({}));
-        assert!(!response.ok);
-        assert_eq!(response.error.unwrap().code, "unsupported_method");
 
         let typed_error = runtime
             .copy_clipboard_history_file("relative-fixture.txt")
             .err()
             .unwrap();
         assert_eq!(typed_error.code, "invalid_file");
-        let response = runtime.dispatch_daemon_value(
-            "clipboard.record_file",
-            serde_json::json!({"path": "relative-fixture.txt"}),
-        );
-        assert!(!response.ok);
-        assert_eq!(response.error.unwrap().code, "unsupported_method");
 
         drop(runtime);
         std::fs::remove_dir_all(dir).unwrap();

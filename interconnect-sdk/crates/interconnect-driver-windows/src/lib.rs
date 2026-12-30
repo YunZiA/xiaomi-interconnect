@@ -12,3 +12,5 @@ pub mod network;
 pub mod com;
 /// 基于 `wlanapi.dll` 与 WinRT 诊断的 Wi-Fi Direct 临时入组驱动。
 pub mod wifi_p2p;
+/// 基于 ACM 事件通知与无位置权限接口的 WLAN 状态与频率读取。
+mod wlan_acm;

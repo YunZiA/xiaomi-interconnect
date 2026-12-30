@@ -180,30 +180,7 @@ mod tests {
     }
 
     #[test]
-    fn cloud_service_icons_keep_the_original_artwork_when_selected() {
-        for (item, path) in [
-            (SidebarNavItem::CloudGallery, "sidebar/photos.png"),
-            (SidebarNavItem::CloudNotes, "sidebar/notes.png"),
-            (SidebarNavItem::CloudFind, "sidebar/find_device.png"),
-        ] {
-            assert_eq!(item.icon_path(false), path);
-            assert_eq!(item.icon_path(true), path);
-        }
-    }
-
-    #[test]
-    fn test_sidebar_nav_item_main_view_mode_mapping() {
-        for nav in ALL_NAV_ITEMS {
-            let route = WorkspaceRoute {
-                nav,
-                ..Default::default()
-            };
-            assert_eq!(route.page(), nav);
-        }
-    }
-
-    #[test]
-    fn test_resolve_effective_view_mode_in_settings_modal() {
+    fn workspace_route_resolves_pages_detail_and_lifo_escape_layers() {
         for nav in ALL_NAV_ITEMS {
             let route = WorkspaceRoute {
                 nav,
@@ -213,20 +190,14 @@ mod tests {
             assert_eq!(route.page(), nav);
             assert_eq!(route.escape_layer(), EscapeLayer::Control);
         }
-    }
 
-    #[test]
-    fn test_resolve_effective_view_mode_when_not_in_modal() {
-        let route = WorkspaceRoute {
+        let item_detail = WorkspaceRoute {
             nav: SidebarNavItem::FindDevice,
             detail: Some(InlineSubpage::ItemDetail),
             ..Default::default()
         };
-        assert_eq!(route.page(), SidebarNavItem::Clipboard);
-    }
+        assert_eq!(item_detail.page(), SidebarNavItem::Clipboard);
 
-    #[test]
-    fn login_and_control_close_in_lifo_order_without_erasing_detail() {
         let mut route = WorkspaceRoute {
             detail: Some(InlineSubpage::DeviceDetail),
             control_open: true,

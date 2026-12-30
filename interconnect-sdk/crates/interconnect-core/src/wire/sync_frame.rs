@@ -952,6 +952,13 @@ mod tests {
 
     #[test]
     fn sync_and_reply_reject_nonzero_medium_types() {
+        let mut missing_adv_key = valid_local_device_info();
+        missing_adv_key.adv_key.clear();
+        assert!(
+            build_device_info_sync(missing_adv_key).is_err(),
+            "缺少 32 字节 AdvKey 的设备宣告必须被编码器拒绝"
+        );
+
         for bad_medium in [2, 32, 128, 128 | 2, 128 | 32 | 2] {
             let mut frame = valid_local_device_info();
             frame.medium_types = bad_medium;

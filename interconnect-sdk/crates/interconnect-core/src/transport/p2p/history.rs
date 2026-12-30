@@ -120,6 +120,24 @@ impl CompatibilityHistoryStore {
         self.records.remove(fingerprint).is_some()
     }
 
+    /// 被动采样的频率缓存过期时，无法确认当前仍在历史记录所属的频段。
+    /// 此时诊断只展示驱动声明，保留原记录供主动协商继续执行熔断保护。
+    pub(super) fn diagnostic_capabilities(
+        &self,
+        raw: &WifiConcurrencyCapabilities,
+        current_band: Option<WifiBand>,
+        now_unix_ms: u64,
+    ) -> WifiConcurrencyCapabilities {
+        if current_band.is_none()
+            && self
+                .get(&raw.adapter_fingerprint)
+                .is_some_and(|record| record.band.is_some())
+        {
+            return raw.clone();
+        }
+        self.effective_capabilities(raw, current_band, now_unix_ms)
+    }
+
     /// 将实时探测得到的静态能力画像与本机历史记录融合，输出当前生效的能力画像。
     ///
     /// 自动重评规则：
@@ -433,6 +451,25 @@ mod tests {
                 .sta_go,
             CapabilityState::Advertised
         );
+    }
+
+    #[test]
+    fn expired_passive_band_does_not_restore_history_after_a_band_change() {
+        let mut store = CompatibilityHistoryStore::default();
+        let mut caps = sample_caps("示例驱动", "示例系统");
+        caps.sta_gc = CapabilityState::Advertised;
+        let band = Some(WifiBand::Band5Ghz);
+        store.record_verified(&caps, P2pAction::HostAutonomousGo, band, 1_000);
+        store.record_unstable(&caps, P2pAction::JoinConcurrentGc, band, true, 2_000);
+
+        let known = store.diagnostic_capabilities(&caps, band, 3_000);
+        assert_eq!(known.sta_go, CapabilityState::Verified);
+        assert_eq!(known.sta_gc, CapabilityState::Unstable);
+        let changed = store.diagnostic_capabilities(&caps, Some(WifiBand::Band6Ghz), 4_000);
+        assert_eq!(changed, caps);
+        assert_eq!(store.diagnostic_capabilities(&caps, None, 35_000), caps);
+        assert_eq!(store.effective_capabilities(&caps, None, 35_000), known);
+        assert_eq!(store.diagnostic_capabilities(&caps, band, 36_000), known);
     }
 
     #[test]

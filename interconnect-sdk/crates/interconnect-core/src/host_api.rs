@@ -83,6 +83,12 @@ pub trait HostAdapter: Send + Sync + 'static {
     /// 返回当前本机蓝牙 MAC、Wi-Fi MAC、IP 与 SSID 等线路同步属性。
     fn local_network_identity(&self) -> LocalNetworkIdentity;
 
+    /// 当前身份只使用现有 WLAN 时跳过 BLE 角色并撤销 P2P 声明。
+    /// 随身份代次切换，不影响普通身份单独设置的 Wi-Fi 直连偏好。
+    fn wlan_only_identity(&self) -> bool {
+        false
+    }
+
     /// 返回宿主当前生效的直连网络模式（单一事实源），默认 `ConcurrentOnly`。
     fn wifi_direct_mode(&self) -> WifiDirectMode {
         WifiDirectMode::default()

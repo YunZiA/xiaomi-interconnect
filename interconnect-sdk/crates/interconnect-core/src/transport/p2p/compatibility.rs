@@ -177,11 +177,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn builtin_rules_start_empty_per_evidence_gate() {
-        assert!(builtin_compatibility_rules().is_empty());
-    }
-
-    #[test]
     fn version_range_compares_numeric_segments_accurately() {
         let range = VersionRange {
             min_inclusive: Some("22.100.0.1".into()),

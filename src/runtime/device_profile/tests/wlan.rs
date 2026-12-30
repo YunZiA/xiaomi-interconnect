@@ -12,7 +12,12 @@ use interconnect_core::sdk::{
 use std::{net::{Ipv4Addr, SocketAddr}, time::Duration};
 
 mod clipboard;
+mod dual_transfer;
 mod lan_receiver;
+mod other_pc_mishare;
+mod other_pc_remote;
+mod secondary_mirror;
+mod secondary_auxiliary;
 
 struct Phone(HostSnapshot, DeviceIdentity);
 
@@ -262,50 +267,27 @@ fn same_lan_without_a_ble_route_uses_wlan_once_and_never_switches_wifi() {
             assert!(result.is_err());
             assert!(!transfer.download_dir().join(name).exists());
         }
-        assert_eq!(runtime.file_transfer.get_progress(name).unwrap().phase, expected);
+        let progress = runtime.file_transfer.get_progress(name).unwrap();
+        assert_eq!(progress.phase, expected);
+        assert_eq!(progress.rejected, expected == TransferPhase::Failed);
     }
     assert_eq!(confirmations.load(Ordering::SeqCst), 2);
     assert_eq!(runtime.wifi_direct_mode(), WifiDirectMode::ConcurrentOnly);
     assert_eq!(runtime.p2p_driver.join_stats(), (0, 0));
     phone.stop().unwrap();
-    runtime.shutdown_daemon_runtime();
-}
 
-#[test]
-fn file_rejection_and_sender_cancellation_leave_no_file_and_allow_retry() {
-    use crate::services::file_transfer::engine::TransferPhase;
-    let fixture = Fixture::new();
-    fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
-    fixture.prepare(DeviceMode::MacBook, ACCOUNT, 14);
-    let runtime = fixture.open();
-    runtime.set_device_mode(DeviceMode::MacBook).unwrap();
-    runtime.start_unified_service().unwrap();
-    let (phone, transfer, phone_id, _) = phone(&fixture);
-    phone.start().unwrap();
-    connect(&runtime.engine, &phone, phone_id);
-    let service = runtime.device_mode().mishare().target;
-    for (name, cancel) in [("reject.bin", false), ("cancel.bin", true)] {
-        let sender = runtime.file_transfer.clone();
-        transfer.install_confirmation_handler(Arc::new(move |request| {
-            assert!(!request.network_switch);
-            if cancel { sender.request_cancel(name); }
-            let _ = request.reply.unwrap().decide(cancel);
-        }));
-        let path = fixture.root.join(name);
-        std::fs::write(&path, b"fixture").unwrap();
-        let meta = FileTransferEngine::prepare_outbound_meta(&path, name).unwrap();
-        let result = runtime.file_transfer.send_file_via_native_wlan(
-            &runtime.engine.routing_handle().unwrap(), phone_id, &path, meta, "示例发送端", service,
-        );
-        assert!(result.is_err());
-        let progress = runtime.file_transfer.get_progress(name).unwrap();
-        assert_eq!(progress.phase, if cancel { TransferPhase::Cancelled } else { TransferPhase::Failed });
-        assert_eq!(progress.rejected, !cancel);
-        assert!(!progress.is_complete && progress.transferred_bytes == 0);
-        assert!(!transfer.download_dir().join(name).exists());
-    }
-    send(&runtime.engine, &runtime.file_transfer, &transfer, phone_id, service, "retry.bin", &fixture.root);
-    phone.stop().unwrap();
+    // 切至 LanOnly 且无活跃 WLAN 会话时，即使存在 BLE 发现记录也必须直接拒绝而不触发 P2P/BLE 回退。
+    runtime
+        .set_wifi_direct_mode(DeviceMode::XiaomiPc, WifiDirectMode::LanOnly)
+        .unwrap();
+    let lan_only_path = fixture.root.join("lan-only.bin");
+    std::fs::write(&lan_only_path, b"fixture-lan-only").unwrap();
+    let lan_only_meta = FileTransferEngine::prepare_outbound_meta(&lan_only_path, "fixture-lan-only").unwrap();
+    let lan_only_err = runtime
+        .send_mishare_to_device(&lan_only_path, &lan_only_meta, &target, None)
+        .unwrap_err();
+    assert!(lan_only_err.to_string().contains("仅使用局域网"), "{lan_only_err:#}");
+    assert_eq!(runtime.p2p_driver.join_stats(), (0, 0));
     runtime.shutdown_daemon_runtime();
 }
 
@@ -532,15 +514,93 @@ fn type4_wlan_accepts_sequential_auxiliary_channels_across_trust_levels() {
     runtime.shutdown_daemon_runtime();
 }
 
+/// 构造注册了自定义 `com.xiaomi.mirror:cast` 处理器的模拟手机引擎。
+fn phone_with_cast_handler(
+    fixture: &Fixture,
+    subdir: &str,
+    handler: Arc<dyn interconnect_core::sdk::RpcChannelHandler>,
+) -> (InterconnectEngine, ShortDeviceId) {
+    use crate::services::mirror::protocol::MIRROR_CAST_FULL_SERVICE_NAME;
+    use interconnect_core::sdk::{
+        ChannelProfile, ServiceSpec, TrustPolicy, WlanChannelProfile,
+    };
+
+    let phone_root = fixture.root.join(subdir);
+    let (phone_profile, phone_identity) = fixture.authority.identity_with_device_type(ACCOUNT, 1);
+    phone_profile
+        .save(&BootstrapPaths::for_data_dir(&phone_root).profile)
+        .unwrap();
+    let phone_id = ShortDeviceId::from_cert_did(&phone_identity.did).unwrap();
+    let phone_host = Arc::new(Phone(
+        HostSnapshot {
+            revision: 1,
+            identity_revision: 1,
+            local_device: LocalDeviceDescriptor {
+                device_id: phone_profile.did().into(),
+                device_name: "示例手机".into(),
+                device_type: 1,
+                local_ble_short_id: phone_id,
+                model_name: "示例型号".into(),
+                capabilities: LocalCapabilities {
+                    business_services: Vec::new(),
+                    mdns_extensions: Vec::new(),
+                },
+            },
+            account: Some(AccountIdentity {
+                user_id: ACCOUNT.into(),
+                account_hash: account_hash_for_uid(ACCOUNT),
+            }),
+        },
+        phone_identity,
+    ));
+    let mut phone_config = EngineConfig::new(phone_root);
+    phone_config.network.discovery_enabled = false;
+    phone_config.network.bind_port = 0;
+    let phone_services = Arc::new(ServiceRegistry::default());
+    phone_services
+        .register_rpc(
+            ServiceSpec {
+                canonical_name: MIRROR_CAST_FULL_SERVICE_NAME.into(),
+                aliases: vec!["cast".into()],
+                capability_mask: 0,
+                profile: ChannelProfile {
+                    trust_policy: TrustPolicy::Authenticated,
+                    medium_policy: interconnect_core::sdk::MediumPolicy::Any,
+                    idle_timeout: Duration::from_secs(60),
+                },
+                mdns_extensions: Vec::new(),
+            },
+            handler,
+        )
+        .unwrap();
+    phone_services
+        .set_wlan_profile(
+            MIRROR_CAST_FULL_SERVICE_NAME,
+            WlanChannelProfile {
+                allowed_wire_trust_levels: vec![0x10, 0x30],
+                default_wire_trust: 0x30,
+                compatible_socket_response: true,
+                allow_unwrapped_rpc: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let phone_engine = InterconnectEngine::with_registry(
+        phone_config,
+        phone_host.clone(),
+        phone_host,
+        DriverSet::default(),
+        phone_services,
+        Arc::new(RoutePolicy::default()),
+    )
+    .unwrap();
+    (phone_engine, phone_id)
+}
+
 #[test]
 fn type4_lan_p2p_cast_intercept_triggers_reverse_wlan_takeover_with_debounce() {
-    use crate::services::mirror::protocol::{
-        screen_action, MirrorCastMessage, MIRROR_CAST_FULL_SERVICE_NAME,
-    };
-    use interconnect_core::sdk::{
-        ChannelContext, ChannelProfile, RpcChannelHandler, ServiceSpec, TrustPolicy,
-        WlanChannelProfile,
-    };
+    use crate::services::mirror::protocol::{screen_action, MirrorCastMessage};
+    use interconnect_core::sdk::{ChannelContext, RpcChannelHandler};
     use std::sync::mpsc;
 
     struct CastCollector {
@@ -573,76 +633,12 @@ fn type4_lan_p2p_cast_intercept_triggers_reverse_wlan_takeover_with_debounce() {
     runtime.start_unified_service().unwrap();
     let pc_id = ShortDeviceId::from_hex(&pc.device_id_short_hex()).unwrap();
 
-    let phone_root = fixture.root.join("phone-cast-takeover");
-    let (phone_profile, phone_identity) = fixture.authority.identity_with_device_type(ACCOUNT, 1);
-    phone_profile
-        .save(&BootstrapPaths::for_data_dir(&phone_root).profile)
-        .unwrap();
-    let phone_id = ShortDeviceId::from_cert_did(&phone_identity.did).unwrap();
-    let phone_host = Arc::new(Phone(
-        HostSnapshot {
-            revision: 1,
-            identity_revision: 1,
-            local_device: LocalDeviceDescriptor {
-                device_id: phone_profile.did().into(),
-                device_name: "示例手机".into(),
-                device_type: 1,
-                local_ble_short_id: phone_id,
-                model_name: "示例型号".into(),
-                capabilities: LocalCapabilities {
-                    business_services: Vec::new(),
-                    mdns_extensions: Vec::new(),
-                },
-            },
-            account: Some(AccountIdentity {
-                user_id: ACCOUNT.into(),
-                account_hash: account_hash_for_uid(ACCOUNT),
-            }),
-        },
-        phone_identity,
-    ));
-    let mut phone_config = EngineConfig::new(phone_root);
-    phone_config.network.discovery_enabled = false;
-    phone_config.network.bind_port = 0;
-    let phone_services = Arc::new(ServiceRegistry::default());
     let (cast_tx, cast_rx) = mpsc::channel();
-    phone_services
-        .register_rpc(
-            ServiceSpec {
-                canonical_name: MIRROR_CAST_FULL_SERVICE_NAME.into(),
-                aliases: vec!["cast".into()],
-                capability_mask: 0,
-                profile: ChannelProfile {
-                    trust_policy: TrustPolicy::Authenticated,
-                    medium_policy: interconnect_core::sdk::MediumPolicy::Any,
-                    idle_timeout: Duration::from_secs(60),
-                },
-                mdns_extensions: Vec::new(),
-            },
-            Arc::new(CastCollector { tx: cast_tx }),
-        )
-        .unwrap();
-    phone_services
-        .set_wlan_profile(
-            MIRROR_CAST_FULL_SERVICE_NAME,
-            WlanChannelProfile {
-                allowed_wire_trust_levels: vec![0x10, 0x30],
-                default_wire_trust: 0x30,
-                compatible_socket_response: true,
-                allow_unwrapped_rpc: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let phone_engine = InterconnectEngine::with_registry(
-        phone_config,
-        phone_host.clone(),
-        phone_host,
-        DriverSet::default(),
-        phone_services,
-        Arc::new(RoutePolicy::default()),
-    )
-    .unwrap();
+    let (phone_engine, phone_id) = phone_with_cast_handler(
+        &fixture,
+        "phone-cast-takeover",
+        Arc::new(CastCollector { tx: cast_tx }),
+    );
     phone_engine.start().unwrap();
     connect(&phone_engine, &runtime.engine, pc_id);
 
@@ -656,8 +652,8 @@ fn type4_lan_p2p_cast_intercept_triggers_reverse_wlan_takeover_with_debounce() {
         .peer;
 
     // 连续触发两次同网拦截接管：第二次应命中活跃会话与防抖门禁，不重复打断首轮接管。
-    runtime.takeover_lan_mirror_cast_after_p2p_intercept(peer_identity.clone());
-    runtime.takeover_lan_mirror_cast_after_p2p_intercept(peer_identity.clone());
+    runtime.takeover_lan_mirror_cast_after_p2p_intercept(&runtime.engine, peer_identity.clone());
+    runtime.takeover_lan_mirror_cast_after_p2p_intercept(&runtime.engine, peer_identity.clone());
 
     let first_packet = cast_rx
         .recv_timeout(Duration::from_secs(10))
@@ -685,7 +681,7 @@ fn type4_lan_p2p_cast_intercept_triggers_reverse_wlan_takeover_with_debounce() {
             },
         )
         .unwrap();
-    runtime.takeover_lan_mirror_cast_after_p2p_intercept(peer_identity.clone());
+    runtime.takeover_lan_mirror_cast_after_p2p_intercept(&runtime.engine, peer_identity.clone());
     assert!(!runtime
         .plugin_host
         .cast
@@ -693,7 +689,7 @@ fn type4_lan_p2p_cast_intercept_triggers_reverse_wlan_takeover_with_debounce() {
 
     // 切换到 MacBook 身份后，反向接管同样应直接忽略。
     runtime.set_device_mode(DeviceMode::MacBook).unwrap();
-    runtime.takeover_lan_mirror_cast_after_p2p_intercept(peer_identity);
+    runtime.takeover_lan_mirror_cast_after_p2p_intercept(&runtime.engine, peer_identity);
     assert!(!runtime
         .plugin_host
         .cast
@@ -705,13 +701,8 @@ fn type4_lan_p2p_cast_intercept_triggers_reverse_wlan_takeover_with_debounce() {
 
 #[test]
 fn type4_lan_p2p_cast_takeover_recovers_after_peer_aborts_first_attempt_during_p2p_retry() {
-    use crate::services::mirror::protocol::{
-        screen_action, MirrorCastMessage, MIRROR_CAST_FULL_SERVICE_NAME,
-    };
-    use interconnect_core::sdk::{
-        ChannelContext, ChannelProfile, RpcChannelHandler, ServiceSpec, TrustPolicy,
-        WlanChannelProfile,
-    };
+    use crate::services::mirror::protocol::{screen_action, MirrorCastMessage};
+    use interconnect_core::sdk::{ChannelContext, RpcChannelHandler};
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
@@ -763,79 +754,15 @@ fn type4_lan_p2p_cast_takeover_recovers_after_peer_aborts_first_attempt_during_p
     runtime.start_unified_service().unwrap();
     let pc_id = ShortDeviceId::from_hex(&pc.device_id_short_hex()).unwrap();
 
-    let phone_root = fixture.root.join("phone-cast-takeover-retry");
-    let (phone_profile, phone_identity) = fixture.authority.identity_with_device_type(ACCOUNT, 1);
-    phone_profile
-        .save(&BootstrapPaths::for_data_dir(&phone_root).profile)
-        .unwrap();
-    let phone_id = ShortDeviceId::from_cert_did(&phone_identity.did).unwrap();
-    let phone_host = Arc::new(Phone(
-        HostSnapshot {
-            revision: 1,
-            identity_revision: 1,
-            local_device: LocalDeviceDescriptor {
-                device_id: phone_profile.did().into(),
-                device_name: "示例手机".into(),
-                device_type: 1,
-                local_ble_short_id: phone_id,
-                model_name: "示例型号".into(),
-                capabilities: LocalCapabilities {
-                    business_services: Vec::new(),
-                    mdns_extensions: Vec::new(),
-                },
-            },
-            account: Some(AccountIdentity {
-                user_id: ACCOUNT.into(),
-                account_hash: account_hash_for_uid(ACCOUNT),
-            }),
-        },
-        phone_identity,
-    ));
-    let mut phone_config = EngineConfig::new(phone_root);
-    phone_config.network.discovery_enabled = false;
-    phone_config.network.bind_port = 0;
-    let phone_services = Arc::new(ServiceRegistry::default());
     let (cast_tx, cast_rx) = mpsc::channel();
-    phone_services
-        .register_rpc(
-            ServiceSpec {
-                canonical_name: MIRROR_CAST_FULL_SERVICE_NAME.into(),
-                aliases: vec!["cast".into()],
-                capability_mask: 0,
-                profile: ChannelProfile {
-                    trust_policy: TrustPolicy::Authenticated,
-                    medium_policy: interconnect_core::sdk::MediumPolicy::Any,
-                    idle_timeout: Duration::from_secs(60),
-                },
-                mdns_extensions: Vec::new(),
-            },
-            Arc::new(FlakyRetryCastHandler {
-                attempts: AtomicUsize::new(0),
-                tx: cast_tx,
-            }),
-        )
-        .unwrap();
-    phone_services
-        .set_wlan_profile(
-            MIRROR_CAST_FULL_SERVICE_NAME,
-            WlanChannelProfile {
-                allowed_wire_trust_levels: vec![0x10, 0x30],
-                default_wire_trust: 0x30,
-                compatible_socket_response: true,
-                allow_unwrapped_rpc: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let phone_engine = InterconnectEngine::with_registry(
-        phone_config,
-        phone_host.clone(),
-        phone_host,
-        DriverSet::default(),
-        phone_services,
-        Arc::new(RoutePolicy::default()),
-    )
-    .unwrap();
+    let (phone_engine, phone_id) = phone_with_cast_handler(
+        &fixture,
+        "phone-cast-takeover-retry",
+        Arc::new(FlakyRetryCastHandler {
+            attempts: AtomicUsize::new(0),
+            tx: cast_tx,
+        }),
+    );
     phone_engine.start().unwrap();
     connect(&phone_engine, &runtime.engine, pc_id);
 
@@ -849,15 +776,23 @@ fn type4_lan_p2p_cast_takeover_recovers_after_peer_aborts_first_attempt_during_p
         .peer;
 
     // 1. 第 1 次同网 52020 拦截触发反向接管，手机拆掉首条反向通道。
-    runtime.takeover_lan_mirror_cast_after_p2p_intercept(peer_identity.clone());
+    runtime.takeover_lan_mirror_cast_after_p2p_intercept(&runtime.engine, peer_identity.clone());
     let (first_attempt, _) = cast_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("首轮反向接管应经 WLAN 发出 OPEN_MIRROR_SCREEN");
     assert_eq!(first_attempt, 1);
 
-    // 2. 250ms 后（远小于原 2.5s 前沿防抖窗口）模拟手机发出第 2 次 conn_type=32 并被回复 52020。
-    std::thread::sleep(Duration::from_millis(250));
-    runtime.takeover_lan_mirror_cast_after_p2p_intercept(peer_identity);
+    // 2. 等待首条被对端拆掉的反向信令租约释放后，模拟手机再次触发同网 52020 拦截。
+    let lease_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while runtime
+        .plugin_host
+        .mirror_cast
+        .has_live_signaling_lease_for(&phone_id.to_string())
+        && std::time::Instant::now() < lease_deadline
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    runtime.takeover_lan_mirror_cast_after_p2p_intercept(&runtime.engine, peer_identity);
 
     // 3. 桌面端不得吞掉第 2 次拦截，应在尾随静默后建立新 WLAN cast 通道重发 OPEN_MIRROR_SCREEN。
     let (second_attempt, second_packet) = cast_rx
@@ -888,41 +823,5 @@ fn type4_lan_p2p_cast_takeover_recovers_after_peer_aborts_first_attempt_during_p
 
     runtime.plugin_host.cast.stop_device(&phone_id.to_string());
     phone_engine.stop().unwrap();
-    runtime.shutdown_daemon_runtime();
-}
-
-#[test]
-fn lan_only_mode_blocks_p2p_and_ble_fallback_for_xiaomi_pc_outbound() {
-    use crate::continuity::discovery::mdns::DiscoveredXiaomiDevice;
-    use interconnect_core::sdk::ble::{build_fcc0_service_data, XiaomiBleAdvertisement};
-
-    let fixture = Fixture::new();
-    fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
-    let runtime = fixture.open();
-    runtime
-        .set_wifi_direct_mode(DeviceMode::XiaomiPc, WifiDirectMode::LanOnly)
-        .unwrap();
-    runtime.start_unified_service().unwrap();
-
-    let (_, _, phone_id, _) = phone(&fixture);
-    let id = phone_id.to_string();
-    let discovery = runtime.engine.discovery().unwrap();
-    let mut data = build_fcc0_service_data(
-        phone_id.to_bytes(),
-        account_hash_for_uid(ACCOUNT),
-        "示例手机",
-        &[],
-    );
-    data[2] = 1;
-    let advert = XiaomiBleAdvertisement::parse_fcc0(Default::default(), None, &data).unwrap();
-    discovery.record_ble_device(DiscoveredXiaomiDevice::from_ble_advertisement(&advert).unwrap());
-
-    let path = fixture.root.join("lan-only.bin");
-    std::fs::write(&path, b"fixture-lan-only").unwrap();
-    let meta = FileTransferEngine::prepare_outbound_meta(&path, "fixture-lan-only").unwrap();
-    let err = runtime.send_mishare_to_device(&path, &meta, &id, None).unwrap_err();
-    assert!(err.to_string().contains("仅使用局域网"), "{err:#}");
-    assert_eq!(runtime.p2p_driver.join_stats(), (0, 0));
-
     runtime.shutdown_daemon_runtime();
 }

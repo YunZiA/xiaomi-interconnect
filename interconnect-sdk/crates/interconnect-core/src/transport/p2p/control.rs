@@ -3,7 +3,7 @@
 use super::P2P_MEDIUM_TYPE;
 use crate::{
     auth::d2d_cipher::DirectionalD2dKeys,
-    driver_api::StopToken,
+    driver_api::{wifi_p2p::P2pAssociation, StopToken},
     wire::{
         kcp::XiaomiKcpSession,
         logical_channel::decode_protocol_logical_frame,
@@ -67,6 +67,35 @@ pub(crate) fn encode_physical_open(
     };
     let frame = build_miconnect_physical_sync_request(1, request)?;
     encode_trans_packet(TRANS_DATA_TYPE_PHYSICAL_PROTOCOL, &frame)
+}
+
+impl super::P2pPolicy {
+    /// 主动和被动升级共用同一关联的 IP、MAC 和后备频率。多网卡入组后重新选卡
+    /// 可能选中主网或另一张空闲网卡，因此优先读取守卫持有的实际接口。
+    pub(crate) fn client_introduction_for(
+        &self,
+        association: &P2pAssociation,
+        device_id: &str,
+        config_channel: u32,
+        wifi_capabilities: u32,
+    ) -> LogiConnUpgradeFrame {
+        let configured = resolve_p2p_frequency_mhz(config_channel, 0);
+        let wifi = association
+            .guard
+            .associated_wifi_info(configured == 0)
+            .unwrap_or_else(|| self.local_wifi_info());
+        client_introduction(
+            device_id,
+            &association.local_addr.to_string(),
+            if configured == 0 {
+                wifi.frequency_mhz
+            } else {
+                configured
+            },
+            wifi_capabilities,
+            &wifi.mac_addr,
+        )
+    }
 }
 
 /// 在已完成关联的网段上引入本机控制线路。频率由调用方按实际网卡状态选择，
@@ -258,6 +287,48 @@ mod tests {
             (config.medium_type, config.frequency, config.band_or_cap),
             (P2P_MEDIUM_TYPE, 2412, 0x31)
         );
+    }
+
+    #[test]
+    fn introduction_uses_the_joined_interface_and_only_requests_missing_frequency() {
+        use crate::driver_api::wifi_p2p::{
+            NetworkInterfaceId, P2pAction, P2pJoinGuard, WifiInterfaceInfo,
+        };
+        use crate::transport::p2p::P2pPolicy;
+
+        struct JoinedInterface {
+            expect_probe: bool,
+        }
+        impl P2pJoinGuard for JoinedInterface {
+            fn associated_wifi_info(&self, include_frequency: bool) -> Option<WifiInterfaceInfo> {
+                assert_eq!(include_frequency, self.expect_probe);
+                Some(WifiInterfaceInfo {
+                    mac_addr: "示例入组地址".into(),
+                    frequency_mhz: if include_frequency { 5955 } else { 0 },
+                    ..Default::default()
+                })
+            }
+        }
+
+        let policy = P2pPolicy::default();
+        for (channel, expect_probe, frequency) in [(0, true, 5955), (36, false, 5180)] {
+            let association = P2pAssociation {
+                local_addr: "192.0.2.2".parse().unwrap(),
+                interface: NetworkInterfaceId("示例入组网卡".into()),
+                guard: policy.track_association_for_action(
+                    P2pAction::JoinConcurrentGc,
+                    Box::new(JoinedInterface { expect_probe }),
+                ),
+            };
+            let intro = policy
+                .client_introduction_for(&association, "示例设备", channel, 0)
+                .client_introduction
+                .unwrap();
+            assert_eq!(intro.ip_addr, association.local_addr.to_string());
+            let config = intro.client_config.unwrap();
+            assert_eq!(config.mac_addr, "示例入组地址");
+            assert_eq!(config.frequency, frequency);
+        }
     }
 
     #[test]

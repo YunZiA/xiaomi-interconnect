@@ -55,8 +55,9 @@ pub(super) async fn handle(client: AppClient, req: RemoteFileRpc) -> AppResult<R
             let saved = client.remote_file().download(id, path, dir).await?;
             Ok(RpcResponse::Path(saved))
         }
-        RemoteFileRpc::Upload { id, path, dir } => {
-            let remote = client.remote_file().upload(&id, &path, &dir).await?;
+        RemoteFileRpc::Upload { id, path, dir, identity_revision } => {
+            let revision = identity_revision.ok_or(crate::application_api::AppError::Cancelled)?;
+            let remote = client.remote_file().upload(&id, &path, &dir, revision).await?;
             Ok(RpcResponse::Text(remote))
         }
         RemoteFileRpc::MountOpen { id } => {

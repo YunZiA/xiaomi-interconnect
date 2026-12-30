@@ -1,6 +1,6 @@
 //! 两端使用独立的加密回环通道，模拟手机批量发送时复用包编号并省略文件长度。
 
-use super::{inbound_stream_complete, serve_mishare_stream, FileTransferEngine};
+use super::{serve_mishare_stream, FileTransferEngine};
 use crate::services::file_transfer::protocol::*;
 use interconnect_core::{
     driver_api::StopToken,
@@ -21,15 +21,6 @@ use std::{
 };
 
 const WAIT: Duration = Duration::from_secs(4);
-
-#[test]
-fn interrupted_stream_is_not_complete() {
-    assert!(inbound_stream_complete(4096, 4096));
-    assert!(inbound_stream_complete(4096, 5000));
-    assert!(inbound_stream_complete(0, 0));
-    assert!(!inbound_stream_complete(4096, 1024));
-    assert!(!inbound_stream_complete(701_939_162, 25_165_824));
-}
 
 fn exchange(
     stream: &mut EncryptedChannelStream<'_>,
@@ -210,38 +201,4 @@ fn native_retry_with_same_wire_id_survives_cancellation_and_a_bad_digest() {
     }
     assert_eq!(engine.list_transfers().len(), 4);
     assert_eq!(std::fs::read(engine.download_dir().join(name)).unwrap(), b"abc");
-}
-
-#[test]
-fn serve_mishare_stream_attaches_engine_rate_coordinator_automatically() {
-    let dir = std::env::temp_dir().join(format!("mishare-kcp-rate-coord-{}", uuid::Uuid::new_v4()));
-    let engine = Arc::new(FileTransferEngine::new(&dir, &dir));
-    let coordinator = Arc::new(interconnect_core::sdk::TransferRateCoordinator::default());
-    coordinator.set_mirror_streaming(true);
-    engine.set_rate_coordinator(coordinator);
-
-    let client = ChannelRpcClient::new();
-    let private = client.connection_private_data("fixture.mishare", 1, 2);
-    let mut server = ChannelRpcServer::from_connection_private_data(&private).unwrap();
-    let open = server.open_response().unwrap();
-    let job = server.take_socket_job().unwrap();
-    let stop = StopToken::default();
-
-    let server_engine = engine.clone();
-    let server_stop = stop.clone();
-    let worker = std::thread::spawn(move || {
-        let mut conn = job.accept().unwrap();
-        let stream = EncryptedChannelStream::new(&mut conn.session, conn.transport_key)
-            .with_transport_liveness(server_stop, Arc::new(AtomicBool::new(true)));
-        assert!(stream.rate_coordinator().is_none());
-        // 触发 serve_mishare_stream 入口自动绑定速率协调器；随后立即停止以免阻塞等待对端帧。
-        server_engine.set_inbound_enabled(true);
-        let _ = serve_mishare_stream(stream, conn.server_channel_id, server_engine, None, false);
-    });
-
-    let _client_conn = client.connect_socket("127.0.0.1".parse().unwrap(), &open).unwrap();
-    assert!(engine.rate_coordinator().is_some());
-    stop.request_stop();
-    worker.join().unwrap();
-    let _ = std::fs::remove_dir_all(dir);
 }

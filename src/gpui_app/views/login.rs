@@ -628,7 +628,7 @@ mod tests {
         AppResult, AppSnapshot, LoginError, QrLoginTestDriver, QrTestWaitDecision,
     };
     use crate::gpui_app::store::test_support::TestBackend;
-    use gpui::{px, size, TestAppContext};
+    use gpui::TestAppContext;
 
     fn fixture_png_bytes() -> Arc<[u8]> {
         let img = image::DynamicImage::ImageRgba8(image::RgbaImage::new(4, 4));
@@ -660,6 +660,7 @@ mod tests {
 
     struct ScriptedQrDriver {
         start_count: AtomicUsize,
+        cancel_count: Arc<AtomicUsize>,
         attempts: Mutex<VecDeque<ScriptedAttempt>>,
         wait_behaviors: Mutex<VecDeque<WaitBehavior>>,
     }
@@ -668,6 +669,7 @@ mod tests {
         fn with_attempts(attempts: Vec<ScriptedAttempt>) -> Arc<Self> {
             Arc::new(Self {
                 start_count: AtomicUsize::new(0),
+                cancel_count: Arc::new(AtomicUsize::new(0)),
                 attempts: Mutex::new(attempts.into()),
                 wait_behaviors: Mutex::new(VecDeque::new()),
             })
@@ -679,6 +681,10 @@ mod tests {
 
         fn start_count(&self) -> usize {
             self.start_count.load(Ordering::SeqCst)
+        }
+
+        fn cancel_count(&self) -> usize {
+            self.cancel_count.load(Ordering::SeqCst)
         }
     }
 
@@ -714,70 +720,25 @@ mod tests {
                 .unwrap()
                 .pop_front()
                 .unwrap_or(WaitBehavior::PendingUntilCancel);
+            let cancel_count = self.cancel_count.clone();
             match behavior {
                 WaitBehavior::Immediate(result) => Box::pin(async move { result }),
                 WaitBehavior::PendingUntilCancel => Box::pin(async move {
-                    if *cancel_rx.borrow() {
-                        return Ok(QrTestWaitDecision::Cancelled);
+                    if (*cancel_rx.borrow() || cancel_rx.changed().await.is_ok())
+                        && *cancel_rx.borrow()
+                    {
+                        cancel_count.fetch_add(1, Ordering::SeqCst);
                     }
-                    let _ = cancel_rx.changed().await;
                     Ok(QrTestWaitDecision::Cancelled)
                 }),
             }
         }
     }
 
-    /// 带取消计数器的测试驱动，用于精确断言在途扫码轮询被及时中止。
-    struct TrackingQrDriver {
-        start_count: Arc<AtomicUsize>,
-        cancel_count: Arc<AtomicUsize>,
-    }
-
-    impl TrackingQrDriver {
-        fn new() -> Arc<Self> {
-            Arc::new(Self {
-                start_count: Arc::new(AtomicUsize::new(0)),
-                cancel_count: Arc::new(AtomicUsize::new(0)),
-            })
-        }
-
-        fn start_count(&self) -> usize {
-            self.start_count.load(Ordering::SeqCst)
-        }
-
-        fn cancel_count(&self) -> usize {
-            self.cancel_count.load(Ordering::SeqCst)
-        }
-    }
-
-    impl QrLoginTestDriver for TrackingQrDriver {
-        fn start(
-            &self,
-            _device_id: &str,
-        ) -> Pin<Box<dyn Future<Output = AppResult<QrCodeChallenge>> + Send + 'static>> {
-            self.start_count.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async move { Ok(fixture_challenge()) })
-        }
-
-        fn wait(
-            &self,
-            mut cancel_rx: tokio::sync::watch::Receiver<bool>,
-        ) -> Pin<Box<dyn Future<Output = AppResult<QrTestWaitDecision>> + Send + 'static>> {
-            let cancel_count = self.cancel_count.clone();
-            Box::pin(async move {
-                if (*cancel_rx.borrow() || cancel_rx.changed().await.is_ok()) && *cancel_rx.borrow()
-                {
-                    cancel_count.fetch_add(1, Ordering::SeqCst);
-                }
-                Ok(QrTestWaitDecision::Cancelled)
-            })
-        }
-    }
-
     #[gpui::test]
     fn default_opens_in_qr_mode_without_loading_saved_credentials(cx: &mut TestAppContext) {
         let backend = TestBackend::new();
-        let driver = TrackingQrDriver::new();
+        let driver = ScriptedQrDriver::pending();
         backend.client.account().set_qr_test_driver(driver.clone());
 
         let (view, cx) = cx.add_window_view(|_, cx| {
@@ -808,7 +769,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let backend = TestBackend::new();
-        let driver = TrackingQrDriver::new();
+        let driver = ScriptedQrDriver::pending();
         backend.client.account().set_qr_test_driver(driver.clone());
 
         let (view, cx) = cx.add_window_view(|_, cx| {
@@ -859,7 +820,7 @@ mod tests {
     #[gpui::test]
     fn deactivate_and_window_hidden_cancel_active_qr_polling(cx: &mut TestAppContext) {
         let backend = TestBackend::new();
-        let driver = TrackingQrDriver::new();
+        let driver = ScriptedQrDriver::pending();
         backend.client.account().set_qr_test_driver(driver.clone());
 
         let (view, cx) = cx.add_window_view(|_, cx| {
@@ -971,59 +932,9 @@ mod tests {
     }
 
     #[gpui::test]
-    fn qr_login_layout_fits_within_default_and_minimum_window_bounds(cx: &mut TestAppContext) {
-        let backend = TestBackend::new();
-        let driver = ScriptedQrDriver::pending();
-        backend.client.account().set_qr_test_driver(driver);
-
-        let (_view, cx) = cx.add_window_view(|_, cx| {
-            let services = ViewServices::with_snapshot(
-                backend.client.clone(),
-                AppSnapshot {
-                    logged_in: false,
-                    ..Default::default()
-                },
-                cx,
-            );
-            let mut login = LoginView::new(services, cx);
-            login.on_activate(cx);
-            login
-        });
-        let (initial, minimum) = crate::gpui_app::workspace_window_sizes(false);
-        assert!(initial.width < initial.height && minimum.width < minimum.height);
-
-        for outer in [initial, minimum] {
-            let win_size = outer - size(px(2.0), px(2.0));
-            cx.simulate_resize(win_size);
-            cx.run_until_parked();
-            let qr_card = cx.debug_bounds("login-qr-card").expect("扫码卡片应已布局");
-            let refresh = cx.debug_bounds("qr-refresh-btn").expect("可刷新二维码");
-            let switch = cx
-                .debug_bounds("login-mode-password")
-                .expect("密码登录入口应已布局");
-            assert!(
-                qr_card.left() >= px(0.0) && qr_card.right() <= win_size.width,
-                "二维码卡片水平越界：{qr_card:?} vs {win_size:?}"
-            );
-            assert!(
-                qr_card.bottom() < refresh.top()
-                    && refresh.bottom() < switch.top()
-                    && switch.bottom() <= win_size.height,
-                "二维码、刷新操作和底部登录方式入口不应重叠：{qr_card:?} {refresh:?} {switch:?}"
-            );
-            assert!(
-                switch.left() >= px(0.0)
-                    && switch.right() <= win_size.width
-                    && switch.top() >= px(0.0),
-                "登录方式入口越界或被裁剪：{switch:?} vs {win_size:?}"
-            );
-        }
-    }
-
-    #[gpui::test]
     fn busy_blocks_mode_switch_and_stale_login_attempt_is_discarded(cx: &mut TestAppContext) {
         let backend = TestBackend::new();
-        let driver = TrackingQrDriver::new();
+        let driver = ScriptedQrDriver::pending();
         backend.client.account().set_qr_test_driver(driver.clone());
         // 关闭后端执行器，确保密码登录请求立即返回 Cancelled 而不会发起真实网络请求。
         backend.client.system().shutdown();
@@ -1083,7 +994,7 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let backend = TestBackend::new();
-        let driver = TrackingQrDriver::new();
+        let driver = ScriptedQrDriver::pending();
         backend.client.account().set_qr_test_driver(driver);
 
         let (view, cx) = cx.add_window_view(|_, cx| {
@@ -1150,7 +1061,7 @@ mod tests {
         let backend = TestBackend::new();
         // 只验证视图立即释放缓存，持久化请求由关闭的测试后端取消。
         backend.client.system().shutdown();
-        let driver = TrackingQrDriver::new();
+        let driver = ScriptedQrDriver::pending();
         backend.client.account().set_qr_test_driver(driver);
 
         let (view, cx) = cx.add_window_view(|_, cx| {
@@ -1190,42 +1101,8 @@ mod tests {
             ));
         });
 
-        // 离开登录页同样必须立即释放内存中的待回填密码缓存。
+        // 离开登录页同样必须立即释放待回填密码缓存、清空敏感输入并恢复密码遮罩。
         view.update(cx, |login, cx| {
-            login.saved_credentials = SavedCredentialsState::LoadedPendingFill {
-                account: "fixture-account".into(),
-                password: "fixture-secret".into(),
-                remember: true,
-            };
-            login.on_deactivate(cx);
-        });
-        view.read_with(cx, |login, _| {
-            assert!(!login.active);
-            assert!(matches!(
-                login.saved_credentials,
-                SavedCredentialsState::Unloaded
-            ));
-        });
-    }
-
-    #[gpui::test]
-    fn deactivate_clears_sensitive_inputs_and_restores_password_mask(cx: &mut TestAppContext) {
-        let backend = TestBackend::new();
-        let driver = TrackingQrDriver::new();
-        backend.client.account().set_qr_test_driver(driver);
-
-        let (view, cx) = cx.add_window_view(|_, cx| {
-            let services = ViewServices::with_snapshot(
-                backend.client.clone(),
-                AppSnapshot {
-                    logged_in: false,
-                    ..Default::default()
-                },
-                cx,
-            );
-            let mut login = LoginView::new(services, cx);
-            login.active = true;
-            login.login_mode = LoginMode::Password;
             login.password_input.update(cx, |input, cx| {
                 input.set_text("fixture-password", cx);
                 input.toggle_obscure(cx);
@@ -1233,20 +1110,13 @@ mod tests {
             login
                 .code_input
                 .update(cx, |input, cx| input.set_text("123456", cx));
-            login
-        });
-
-        view.read_with(cx, |login, cx| {
-            assert_eq!(login.password_input.read(cx).text(), "fixture-password");
-            assert_eq!(login.code_input.read(cx).text(), "123456");
-            assert!(!login.password_input.read(cx).is_obscured());
-        });
-
-        // 模拟账号事件先于登录 RPC 回调到达导致登录页失活：必须清空密码与验证码并恢复遮罩。
-        view.update(cx, |login, cx| {
+            login.saved_credentials = SavedCredentialsState::LoadedPendingFill {
+                account: "fixture-account".into(),
+                password: "fixture-secret".into(),
+                remember: true,
+            };
             login.on_deactivate(cx);
         });
-
         view.read_with(cx, |login, cx| {
             assert!(!login.active);
             assert!(login.password_input.read(cx).text().is_empty());

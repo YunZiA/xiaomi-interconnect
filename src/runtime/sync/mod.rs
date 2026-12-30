@@ -264,7 +264,7 @@ impl Runtime {
         if self.is_closed() {
             anyhow::bail!("runtime is closed");
         }
-        if self.device_mode() == crate::host::device_profile::DeviceMode::MacBook
+        if (self.device_mode().is_independent() || self.identity_plan().secondary.is_some())
             && !self.sdk_host.identity_enrolled()
         {
             // 保留启动意图，等待账号对应的独立身份就绪，期间不能发布临时短标识。
@@ -274,7 +274,8 @@ impl Runtime {
         let stop = self.engine.stop_token().context("互传监听所属 SDK 代次已结束")?;
         self.file_transfer.set_inbound_enabled(self.cross_device_flow_enabled());
         self.refresh_lan_receiver();
-        if self.device_mode() == crate::host::device_profile::DeviceMode::MacBook {
+        if self.device_mode().is_independent()
+            || !self.owns_business(crate::host::device_profile::Business::Receive) {
             // 独立身份只接受经过认证的业务路由，不开放电脑兼容模式的 Express TCP 入口。
             return Ok(());
         }

@@ -6,7 +6,7 @@ pub use return_path::WifiReturnPath;
 use anyhow::{bail, Context};
 use interconnect_core::driver_api::network::{
     macos_networksetup_join_args, macos_networksetup_output_error, parse_macos_wifi_device,
-    LocalInterfaceInfo, NetworkInterfaceInfo, WifiJoinRequest,
+    LocalInterfaceInfo, NetworkInterfaceInfo, SsidCache, WifiJoinRequest,
 };
 use std::collections::BTreeMap;
 use std::ffi::CStr;
@@ -113,9 +113,28 @@ pub fn network_interfaces() -> anyhow::Result<Vec<NetworkInterfaceInfo>> {
         .collect())
 }
 
-/// 查询当前首选 Wi-Fi 接口的 SSID；macOS 14+ 缺少定位权限、未连接 Wi-Fi 或读取失败时返回 `None`。
-pub fn preferred_lan_ssid() -> Option<String> {
+/// 本机首选 Wi-Fi SSID 缓存（无系统变更推送订阅时使用 15 秒降级 TTL），避免 5 秒局域网刷新频繁触发 `CoreWLAN` 查询。
+static SSID_CACHE: SsidCache = SsidCache::new(Duration::from_secs(60), Duration::from_secs(15));
+
+/// 直接经由 `CoreWLAN` 查询当前首选 Wi-Fi 接口的 SSID，不经过缓存。
+fn query_lan_ssid() -> Option<String> {
     crate::corewlan::with_default_interface(|iface| iface.ssid()).flatten()
+}
+
+/// 查询当前首选 Wi-Fi 接口的 SSID（走进程内 15 秒降级 TTL 缓存）；macOS 14+ 缺少定位权限、未连接 Wi-Fi 或读取失败时返回 `None`。
+pub fn preferred_lan_ssid() -> Option<String> {
+    SSID_CACHE.get(false, query_lan_ssid)
+}
+
+/// 主动失效首选 Wi-Fi SSID 缓存（用于关联、断开或恢复 Wi-Fi 后刷新视图）。
+pub(crate) fn invalidate_ssid_cache() {
+    SSID_CACHE.invalidate();
+}
+
+/// 失效缓存后立即实时查询当前首选 Wi-Fi 接口的 SSID，用于入组、回连等写路径前置核验。
+pub(crate) fn preferred_lan_ssid_live() -> Option<String> {
+    SSID_CACHE.invalidate();
+    SSID_CACHE.get(false, query_lan_ssid)
 }
 
 /// 读取当前首选 Wi-Fi 接口的 BSD 名称（例如 `en0`），避免硬编码。
@@ -226,7 +245,7 @@ pub fn connect_wifi_network(
     if is_cancelled() {
         bail!("连接热点 Wi-Fi 已取消");
     }
-    if preferred_lan_ssid().as_deref() == Some(ssid) {
+    if preferred_lan_ssid_live().as_deref() == Some(ssid) {
         return Ok(());
     }
     let deadline = Instant::now() + request.timeout;
@@ -236,7 +255,10 @@ pub fn connect_wifi_network(
             bail!("连接热点 Wi-Fi 已取消");
         }
         match corewlan_try_associate(ssid, &request.password, is_cancelled) {
-            Ok(true) => return Ok(()),
+            Ok(true) => {
+                invalidate_ssid_cache();
+                return Ok(());
+            }
             Ok(false) => {
                 last_error = Some(format!("未扫描到热点 Wi-Fi「{ssid}」"));
             }
@@ -262,6 +284,7 @@ pub fn connect_wifi_network(
                         {
                             last_error = Some(err_msg);
                         } else {
+                            invalidate_ssid_cache();
                             return Ok(());
                         }
                     }

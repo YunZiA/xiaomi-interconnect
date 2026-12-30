@@ -25,7 +25,7 @@ impl DeviceDetail<'_> {
         sync: &RecentAppsSync,
         cx: &mut Context<InterconnectView>,
     ) -> Option<Div> {
-        if !self.device.supports_mirror() && apps.is_empty() {
+        if !self.actions.screen_mirror && apps.is_empty() {
             return None;
         }
         let palette = self.palette;

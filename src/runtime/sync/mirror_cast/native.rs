@@ -4,12 +4,13 @@ use super::{
     MIRROR_CAST_FULL_SERVICE_NAME, MIRROR_CAST_TRUST_LEVEL, MIRROR_DATA_STARTUP_TIMEOUT, Runtime,
 };
 use crate::continuity::discovery::mdns::DiscoveredXiaomiDevice;
+use crate::host::device_profile::Business;
 use crate::services::mirror::protocol::{MirrorCastMessage, ProtoScreenAction};
 use crate::services::mirror::session::CastSessionState;
 use interconnect_core::{
     driver_api::StopToken,
     sdk::{
-        ConnectionTaskState, DeliveryState, MediumKind,
+        ConnectionTaskState, DeliveryState, InterconnectEngine, MediumKind,
         protocol::peer::{PeerIdentity, ShortDeviceId},
     },
 };
@@ -34,9 +35,9 @@ impl Runtime {
         device: &DiscoveredXiaomiDevice,
         pin: Option<ShortDeviceId>,
     ) -> Option<PeerIdentity> {
-        let selected = pin.or_else(|| self.resolve_sdk_peer(&device.device_id));
+        let selected = pin.or_else(|| self.resolve_business_peer(Business::Mirror, &device.device_id));
         let interfaces = crate::platform::net_interfaces::ipv4_interfaces().unwrap_or_default();
-        self.engine
+        self.business_engine(Business::Mirror)?
             .snapshot()
             .message_center_peers
             .into_iter()
@@ -66,24 +67,27 @@ impl Runtime {
         if let Some(peer) = self.ready_native_mirror_peer(device, pin) {
             return Ok(peer);
         }
+        let engine = self.business_engine(Business::Mirror)
+            .ok_or_else(|| anyhow::anyhow!("投屏身份未就绪"))?;
         let task = if ble_refreshed {
+            anyhow::ensure!(self.owns_business(Business::Mirror), "副身份不能通过蓝牙协商投屏");
             // BLE 协商所得新端点只能使用已经有可信证书归属的实际对端拨号。
             let id = pin
-                .or_else(|| self.resolve_sdk_peer(&device.device_id))
+                .or_else(|| self.resolve_business_peer(Business::Mirror, &device.device_id))
                 .ok_or_else(|| anyhow::anyhow!("BLE 刷新的 LAN 端点缺少已认证对端身份"))?;
-            self.engine.connect_verified_endpoint(
+            engine.connect_verified_endpoint(
                 id,
                 endpoint.ok_or_else(|| anyhow::anyhow!("缺少 BLE 刷新的 LAN 端点"))?,
             )?
         } else {
-            match self.engine.connect_discovered_peer_with_pin(&device.device_id, pin) {
+            match engine.connect_discovered_peer_with_pin(&device.device_id, pin) {
                 Ok(task) => task,
                 Err(error) => {
                     if !crate::runtime::sdk_errors::permits_cached_endpoint(error.code()) {
                         return Err(error.into());
                     }
                     let id = pin.ok_or(error)?;
-                    self.engine.connect_verified_endpoint(id, endpoint.ok_or_else(|| anyhow::anyhow!("缺少可信 WLAN 端点"))?)?
+                    engine.connect_verified_endpoint(id, endpoint.ok_or_else(|| anyhow::anyhow!("缺少可信 WLAN 端点"))?)?
                 }
             }
         };
@@ -115,6 +119,15 @@ pub(super) enum NativeMirrorOpenOutcome {
     Cancelled,
     /// 尚未进入媒体播放，对端或底层传输便关闭了 `cast` 信令通道。
     PeerClosedBeforeMedia,
+}
+
+/// 等待手机重试期间可能断开并重连。相同短标识不足以把接管请求交给另一张证书。
+fn has_authenticated_wlan_peer(engine: &InterconnectEngine, peer: &PeerIdentity) -> bool {
+    engine.snapshot().message_center_peers.iter().any(|entry| {
+        entry.medium == MediumKind::Wlan
+            && entry.peer.short_id == peer.short_id
+            && entry.peer.cert_did == peer.cert_did
+    })
 }
 
 /// 绑定到单次同网反向接管工作者生命周期的 RAII 守卫，退出时仅清理自身代次占位。
@@ -179,7 +192,10 @@ impl Runtime {
         const SECOND_CAST_DELIVERY_TIMEOUT: Duration = Duration::from_secs(8);
         const REAP_WAIT: Duration = Duration::from_millis(120);
 
+        let engine = self.business_engine(Business::Mirror)
+            .ok_or_else(|| anyhow::anyhow!("投屏身份未就绪"))?;
         match self.open_native_mirror_cast_attempt(
+            &engine,
             peer,
             stop,
             FIRST_CAST_DELIVERY_TIMEOUT,
@@ -206,6 +222,7 @@ impl Runtime {
                     );
                 }
                 match self.open_native_mirror_cast_attempt(
+                    &engine,
                     peer,
                     stop,
                     SECOND_CAST_DELIVERY_TIMEOUT,
@@ -222,14 +239,15 @@ impl Runtime {
 
     /// 跟踪原生 WLAN 投屏开屏请求，支持自定义子路由交付期限与提前中止条件。
     /// 只要交付未成功（超时、提前中止或取消）且租约从未建立，一律主动关闭未应答的出站租约，避免悬空等待 30 秒。
-    pub(super) fn open_native_mirror_cast_with_options(
+    fn open_native_mirror_cast_with_options(
         &self,
+        engine: &InterconnectEngine,
         peer: &PeerIdentity,
         stop: &std::sync::Arc<StopToken>,
         delivery_timeout: Duration,
         abort_delivery: impl Fn() -> bool,
     ) -> anyhow::Result<NativeMirrorOpenOutcome> {
-        match self.open_native_mirror_cast_attempt(peer, stop, delivery_timeout, abort_delivery)? {
+        match self.open_native_mirror_cast_attempt(engine, peer, stop, delivery_timeout, abort_delivery)? {
             MirrorCastAttemptOutcome::Finished(outcome) => Ok(outcome),
             MirrorCastAttemptOutcome::UnansweredHandshakeTimeout(err) => Err(err),
         }
@@ -237,6 +255,7 @@ impl Runtime {
 
     fn open_native_mirror_cast_attempt(
         &self,
+        engine: &InterconnectEngine,
         peer: &PeerIdentity,
         stop: &std::sync::Arc<StopToken>,
         delivery_timeout: Duration,
@@ -245,9 +264,7 @@ impl Runtime {
         self.check_native_mirror_run(stop)?;
         self.plugin_host.cast.bind_operation_alias(stop, &peer.short_id.to_string());
         if let Some(endpoint) = peer.endpoint { self.plugin_host.cast.bind_operation_alias(stop, &endpoint.ip().to_string()); }
-        let routes = self
-            .engine
-            .routing_handle()
+        let routes = engine.routing_handle()
             .ok_or_else(|| anyhow::anyhow!("SDK 投屏代次已停止"))?;
         stop.check()?;
         let service = MIRROR_CAST_FULL_SERVICE_NAME;
@@ -348,8 +365,9 @@ impl Runtime {
     /// 手机 `RemoteDevicePC` 的 P2P 建链通常包含 2 次连续试探（间隔约 2.2s），在第 1 次与第 2 次之间仍处于
     /// `CONNECTING` 状态并可能拆掉桌面端提前打开的反向通道；此处通过尾随静默窗口合并连续试探，并在出流前
     /// 被对端拆链时执行有界退避重连，避免前沿防抖吞掉手机最后一次 `52020`。
-    pub(crate) fn takeover_lan_mirror_cast_after_p2p_intercept(
+    pub(in crate::runtime) fn takeover_lan_mirror_cast_after_p2p_intercept(
         self: &std::sync::Arc<Self>,
+        source: &std::sync::Arc<InterconnectEngine>,
         peer: PeerIdentity,
     ) {
         use crate::host::device_profile::DeviceMode;
@@ -365,15 +383,23 @@ impl Runtime {
         const POLL_STEP: Duration = Duration::from_millis(30);
         const MAX_TOTAL_ATTEMPTS: usize = 4;
 
+        // 回退事件与后续重试绑定同一个引擎。副身份只允许反向 WLAN，不读取主身份的切网授权。
         let Some(generation) = self.transport.current_generation() else {
             return;
         };
-        let Some(engine_stop) = self.engine.stop_token() else {
+        let Some(engine) = self.business_engine(Business::Mirror) else {
             return;
         };
-        if self.device_mode() != DeviceMode::XiaomiPc
+        let Some(engine_stop) = engine.stop_token() else {
+            return;
+        };
+        if !std::sync::Arc::ptr_eq(source, &engine)
+            || self.business_mode(Business::Mirror) != Some(DeviceMode::XiaomiPc)
+            || generation.stop.is_stopped()
             || self.check_native_mirror_run(&engine_stop).is_err()
-            || self.sdk_host.allow_p2p_upgrade(MIRROR_CAST_FULL_SERVICE_NAME, true)
+            || (std::sync::Arc::ptr_eq(source, &self.engine)
+                && self.sdk_host.allow_p2p_upgrade(MIRROR_CAST_FULL_SERVICE_NAME, true))
+            || !has_authenticated_wlan_peer(&engine, &peer)
         {
             return;
         }
@@ -477,17 +503,6 @@ impl Runtime {
                                 .map(|entry| (entry.last_intercept_at, entry.intercept_seq))
                         })
                     };
-                    let has_wlan_peer = || {
-                        runtime
-                            .engine
-                            .snapshot()
-                            .message_center_peers
-                            .into_iter()
-                            .any(|entry| {
-                                entry.medium == MediumKind::Wlan
-                                    && entry.peer.short_id == peer.short_id
-                            })
-                    };
                     let begin_next_op = || {
                         let mut t = vec![short_id.as_str()];
                         if let Some(ip) = peer_ip.as_deref() {
@@ -551,6 +566,13 @@ impl Runtime {
                             return;
                         }
 
+                        if generation.stop.is_stopped() || !has_authenticated_wlan_peer(&engine, &peer) {
+                            _guard.mark_settled();
+                            timer.finish(Some(Reason::Cancelled));
+                            runtime.plugin_host.cast.finish_operation(&current_op);
+                            runtime.changes.notify(crate::application_events::Domain::Mirror);
+                            return;
+                        }
                         let attempt_seq = read_state().map(|(_, seq)| seq).unwrap_or(worker_id);
                         if attempt_seq != last_attempt_seq {
                             last_attempt_seq = attempt_seq;
@@ -569,6 +591,7 @@ impl Runtime {
                         );
 
                         let retry_error = match runtime.open_native_mirror_cast_with_options(
+                            &engine,
                             &peer,
                             &current_op,
                             TAKEOVER_DELIVERY_TIMEOUT,
@@ -616,7 +639,7 @@ impl Runtime {
                         let latest_seq = read_state().map(|(_, seq)| seq).unwrap_or(attempt_seq);
                         let can_retry = total_attempts < MAX_TOTAL_ATTEMPTS
                             && (latest_seq > attempt_seq || retries_for_seq < 1)
-                            && has_wlan_peer();
+                            && has_authenticated_wlan_peer(&engine, &peer);
                         if !can_retry {
                             timer.finish(Some(Reason::Unavailable));
                             runtime.plugin_host.cast.finish_operation(&current_op);

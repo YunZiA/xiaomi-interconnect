@@ -63,6 +63,30 @@ fn arm64_appimage_restores_only_matching_architecture_and_format() {
 }
 
 #[test]
+fn rpm_install_rejects_staged_deb_and_regenerates_the_rpm_command() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let rpm = PlatformInstallMode::LinuxSystemRpm;
+    let restore_rpm = || restore(dir, "installed", "linux-amd64", &rpm);
+    let mut meta = stage(dir, "linux-amd64.deb");
+    meta.target.capability = InstallCapability::OpenDownloadedPackage;
+    persist(dir, &meta);
+    assert!(restore_rpm().is_none());
+
+    let mut meta = stage(dir, "linux-amd64.rpm");
+    meta.target.capability = InstallCapability::OpenDownloadedPackage;
+    meta.install_command_hint = Some("stale".into());
+    persist(dir, &meta);
+    assert!(matches!(
+        restore_rpm(),
+        Some(UpdaterPhase::ReadyToInstall {
+            install_command_hint: Some(command),
+            ..
+        }) if command.starts_with("sudo dnf install ")
+    ));
+}
+
+#[test]
 fn same_build_does_not_reuse_another_architecture_or_changed_digest() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path();

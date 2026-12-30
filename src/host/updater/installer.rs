@@ -31,9 +31,12 @@ pub enum PlatformInstallMode {
     /// Linux 用户态目录（如 `~/.local/opt/xiaomi-interconnect`），拉 `.tar.gz` 原子交换并重启。
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     LinuxUserTarball { install_dir: PathBuf },
-    /// Linux 系统包受管目录（如 `/opt/xiaomi-interconnect` `.deb`），拉 `.deb` 交由系统安装。
+    /// Linux 旧版系统安装没有格式标记，沿用 DEB 更新。
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     LinuxSystemDeb,
+    /// RPM 与 DEB 安装路径相同，按安装目录中的 RPM 标记区分。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    LinuxSystemRpm,
 }
 
 impl PlatformInstallMode {
@@ -44,9 +47,10 @@ impl PlatformInstallMode {
             | Self::WindowsPortableExe { .. }
             | Self::LinuxAppImage { .. }
             | Self::LinuxUserTarball { .. } => InstallCapability::InAppRestart,
-            Self::MacOsManualDmg | Self::WindowsManualZip | Self::LinuxSystemDeb => {
-                InstallCapability::OpenDownloadedPackage
-            }
+            Self::MacOsManualDmg
+            | Self::WindowsManualZip
+            | Self::LinuxSystemDeb
+            | Self::LinuxSystemRpm => InstallCapability::OpenDownloadedPackage,
         }
     }
 
@@ -60,6 +64,7 @@ impl PlatformInstallMode {
             Self::LinuxAppImage { .. } => &["appimage"],
             Self::LinuxUserTarball { .. } => &["tar.gz"],
             Self::LinuxSystemDeb => &["deb"],
+            Self::LinuxSystemRpm => &["rpm"],
         }
     }
 
@@ -85,14 +90,19 @@ impl PlatformInstallMode {
         })
     }
 
-    /// 为系统受管安装包生成可选终端安装命令提示（例如 Linux `.deb`）。
+    /// 只为格式匹配且路径能安全复制到终端的系统包提供安装命令。
     pub fn install_command_hint(&self, staged_path: &Path) -> Option<String> {
-        match self {
-            Self::LinuxSystemDeb if staged_path.extension().is_some_and(|e| e == "deb") => {
-                Some(format!("sudo dpkg -i \"{}\"", staged_path.display()))
-            }
-            _ => None,
+        let command = match (self, staged_path.extension()?.to_str()?) {
+            (Self::LinuxSystemDeb, "deb") => "sudo dpkg -i",
+            (Self::LinuxSystemRpm, "rpm") => "sudo dnf install",
+            _ => return None,
+        };
+        let path = staged_path.to_str()?;
+        if path.chars().any(char::is_control) {
+            return None;
         }
+        // 暂存目录可由用户指定。单引号内的路径不展开变量或命令替换。
+        Some(format!("{command} '{}'", path.replace('\'', "'\\''")))
     }
 }
 
@@ -180,33 +190,10 @@ pub fn detect_install_mode() -> PlatformInstallMode {
 
     #[cfg(target_os = "linux")]
     {
-        if let Some(appimage) = std::env::var_os("APPIMAGE").map(PathBuf::from) {
-            if appimage.is_file() && appimage.parent().is_some_and(is_dir_writable) {
-                return PlatformInstallMode::LinuxAppImage {
-                    appimage_path: appimage,
-                };
-            }
-        }
-        if let Some(exe) = current_exe {
-            if let Some(install_dir) = exe.parent().map(Path::to_path_buf) {
-                let raw = install_dir.to_string_lossy();
-                let is_system_dir = raw.starts_with("/opt/")
-                    || raw == "/opt"
-                    || raw.starts_with("/usr/")
-                    || raw.starts_with("/bin")
-                    || raw.starts_with("/sbin");
-                let looks_like_user_bundle =
-                    install_dir.join("uninstall.sh").is_file() || raw.contains("/.local/opt/");
-                if !is_system_dir
-                    && looks_like_user_bundle
-                    && is_dir_writable(&install_dir)
-                    && install_dir.parent().is_some_and(is_dir_writable)
-                {
-                    return PlatformInstallMode::LinuxUserTarball { install_dir };
-                }
-            }
-        }
-        PlatformInstallMode::LinuxSystemDeb
+        linux::detect_install_mode(
+            current_exe.as_deref(),
+            std::env::var_os("APPIMAGE").map(PathBuf::from),
+        )
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -246,7 +233,9 @@ pub fn prepare_apply_or_open(
     }
 
     match mode {
-        PlatformInstallMode::MacOsManualDmg | PlatformInstallMode::LinuxSystemDeb => {
+        PlatformInstallMode::MacOsManualDmg
+        | PlatformInstallMode::LinuxSystemDeb
+        | PlatformInstallMode::LinuxSystemRpm => {
             crate::host::file_manager::open_path(staged_path).context("调用系统打开安装包失败")?;
             Ok(ApplyAction::OpenedExternal(staged_path.to_path_buf()))
         }

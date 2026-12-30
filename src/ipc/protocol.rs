@@ -567,6 +567,11 @@ define_domain_rpc! {
         } [Operation::Cast, CommandName::MirrorOpenApp] => () {
             RpcResponse::Unit => ()
         },
+        UnlockPhone {
+            device: String,
+        } [Operation::Cast, CommandName::MirrorUnlockPhone] => () {
+            RpcResponse::Unit => ()
+        },
     }
 }
 
@@ -634,6 +639,8 @@ define_domain_rpc! {
             id: String,
             path: PathBuf,
             dir: String,
+            /// 旧客户端缺少身份代次时，拒绝该次上传，保留 IPC 连接。
+            identity_revision: Option<u64>,
         } [Operation::RemoteFile, CommandName::RemoteFileUpload] => String {
             RpcResponse::Text(remote) => remote
         },
@@ -827,6 +834,12 @@ define_domain_rpc! {
         } [Operation::Settings, CommandName::SettingsEnrolNewMacbook] => () {
             RpcResponse::Unit => ()
         },
+        /// 签发类型 21 主身份档案，不启用副接收端。
+        EnrolOtherPc {
+            account_generation: u64,
+        } [Operation::Settings, CommandName::SettingsEnrolOtherPc] => () {
+            RpcResponse::Unit => ()
+        },
         /// 仅在用户确认申请新证书后调用，后续开关只能复用已有档案。
         EnrolLanReceiver {
             account_generation: u64,
@@ -843,6 +856,13 @@ define_domain_rpc! {
             scope: [u8; 32],
         } [Operation::Settings, CommandName::SettingsCheckJoinCode] => bool {
             RpcResponse::Bool(current) => current
+        },
+        SetIdentityPlan {
+            account_generation: u64,
+            primary: DeviceMode,
+            plan: Option<crate::application_api::IdentityPlan>,
+        } [Operation::Settings, CommandName::SettingsSetIdentityPlan] => () {
+            RpcResponse::Unit => ()
         },
         SetDeviceMode {
             mode: DeviceMode,

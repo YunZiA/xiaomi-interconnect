@@ -13,7 +13,7 @@ use super::geometry::{
 use super::input::{ChromeAction, MirrorInputHandler};
 use super::renderer::{RenderOutcome, WgpuMirrorRenderer};
 use super::session_control::{query_protocol_video_aspect, MirrorWindowBackend};
-use super::{notify_mirror_window_closed_backend, LatestFrameMailbox};
+use super::{notify_mirror_window_closed_backend, LatestFrameMailbox, WgpuReadyResult};
 use crate::services::mirror::protocol::command_type;
 use dispatch2::DispatchQueue;
 use objc2::encode::{Encoding, RefEncode};
@@ -872,8 +872,9 @@ fn create_window_on_main(
     stop_flag: Arc<AtomicBool>,
     tick_gate: Arc<MainTickGate>,
     context: MirrorWindowBackend,
-) -> Option<MainThreadControllerHandle> {
-    let mtm = MainThreadMarker::new()?;
+) -> Result<MainThreadControllerHandle, String> {
+    let mtm = MainThreadMarker::new()
+        .ok_or_else(|| "macOS 投屏窗口必须在主线程创建".to_string())?;
     let (screen_w, screen_h) = current_screen_logical_size(mtm);
     let initial_backing_scale = current_screen_backing_scale(mtm);
     const DEFAULT_MACOS_TITLEBAR_PT: f32 = 28.0;
@@ -952,7 +953,8 @@ fn create_window_on_main(
     view.addTrackingArea(&tracking_area);
     window.setContentView(Some(&view));
 
-    let view_ptr = NonNull::new(Retained::as_ptr(&view) as *mut std::ffi::c_void)?;
+    let view_ptr = NonNull::new(Retained::as_ptr(&view) as *mut std::ffi::c_void)
+        .ok_or_else(|| "macOS 投屏视图句柄无效".to_string())?;
     let raw_display = RawDisplayHandle::AppKit(AppKitDisplayHandle::new());
     let raw_window = RawWindowHandle::AppKit(AppKitWindowHandle::new(view_ptr));
     let (phys_w, phys_h) =
@@ -966,7 +968,7 @@ fn create_window_on_main(
             Err(err) => {
                 warn!("初始化 macOS Metal 投屏渲染器失败: {err}");
                 window.close();
-                return None;
+                return Err(format!("初始化 macOS Metal 投屏渲染器失败: {err}"));
             }
         };
     // `WgpuMirrorRenderer::new` 首次 `surface.configure` 完成后，显式锁定层树内所有 `CAMetalLayer` 为 sRGB。
@@ -1004,7 +1006,7 @@ fn create_window_on_main(
     window.makeKeyAndOrderFront(None);
     sync_surface_size_on_main(&controller);
 
-    Some(MainThreadControllerHandle::from_rc(&controller))
+    Ok(MainThreadControllerHandle::from_rc(&controller))
 }
 
 /// 后台泵循环：先通过 `MainTickGate` 等待在途主线程渲染彻底完成，再按动画/空闲节拍等待帧信箱，
@@ -1042,16 +1044,17 @@ pub(super) fn run_platform_wgpu_window(
     mailbox: Arc<LatestFrameMailbox>,
     alive: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
-    ready_tx: mpsc::SyncSender<bool>,
+    ready_tx: mpsc::SyncSender<WgpuReadyResult>,
     context: MirrorWindowBackend,
 ) {
     // 严格守卫：无 AppKit 主事件循环时立即返回，禁止阻塞等待主队列。
     if !is_appkit_running() {
-        let _ = ready_tx.send(false);
+        let _ = ready_tx.send(Err("macOS 投屏窗口子进程必须在主线程启动".into()));
         return;
     }
 
-    let (init_tx, init_rx) = mpsc::sync_channel::<Option<MainThreadControllerHandle>>(1);
+    let (init_tx, init_rx) =
+        mpsc::sync_channel::<Result<MainThreadControllerHandle, String>>(1);
     let tick_gate = Arc::new(MainTickGate::new());
     let source_ip_main = source_ip.clone();
     let title_main = title;
@@ -1077,13 +1080,17 @@ pub(super) fn run_platform_wgpu_window(
     });
 
     let handle = match init_rx.recv_timeout(Duration::from_secs(2)) {
-        Ok(Some(handle)) => handle,
-        _ => {
-            let _ = ready_tx.send(false);
+        Ok(Ok(handle)) => handle,
+        Ok(Err(reason)) => {
+            let _ = ready_tx.send(Err(reason));
+            return;
+        }
+        Err(err) => {
+            let _ = ready_tx.send(Err(format!("等待 macOS 主队列创建投屏窗口超时或失败: {err}")));
             return;
         }
     };
-    let _ = ready_tx.send(true);
+    let _ = ready_tx.send(Ok(()));
 
     run_pump_loop_with_dispatcher(&mailbox, &alive, &stop_flag, &tick_gate, || {
         let gate_for_main = Arc::clone(&tick_gate);
@@ -1144,10 +1151,6 @@ mod tests {
             appkit_point_to_physical_px(100.0, 150.0, 500.0, 0.0),
             (100.0, 350.0)
         );
-    }
-
-    #[test]
-    fn logical_size_converts_to_physical_pixels_with_floor_clamp() {
         assert_eq!(logical_size_to_physical_px(390.0, 844.0, 2.0), (780, 1688));
         assert_eq!(logical_size_to_physical_px(0.0, 0.0, 2.0), (1, 1));
         assert_eq!(
@@ -1190,7 +1193,10 @@ mod tests {
             ready_tx,
             MirrorWindowBackend::default(),
         );
-        assert_eq!(ready_rx.recv_timeout(Duration::from_millis(200)), Ok(false));
+        assert!(matches!(
+            ready_rx.recv_timeout(Duration::from_millis(200)),
+            Ok(Err(_))
+        ));
     }
 
     #[test]

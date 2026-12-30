@@ -131,10 +131,7 @@ impl Render for UpdateModal {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.copy_text_with_toast(
                                         hint.clone(),
-                                        crate::i18n::tr(
-                                            "已复制 dpkg 安装命令",
-                                            "Install command copied",
-                                        ),
+                                        crate::i18n::tr("已复制安装命令", "Install command copied"),
                                         cx,
                                     );
                                 })),

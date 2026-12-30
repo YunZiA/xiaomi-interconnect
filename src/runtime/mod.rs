@@ -1,6 +1,6 @@
 //! 单进程运行时装配与生命周期管理。
 //!
-//! 本模块持有主引擎和可选的局域网接收引擎，两者由同一 [`Runtime`] 管理，
+//! 本模块持有主引擎和按业务分配的身份实例，由同一 [`Runtime`] 管理，
 //! 统一协调桌面宿主适配、身份提供、插件业务总线、剪贴板/历史存储及跨设备传输状态。
 pub mod sync_state;
 
@@ -43,6 +43,7 @@ mod history;
 mod host_adapter;
 mod driver_factory;
 mod identity_provider;
+mod identities;
 mod notifications;
 pub mod plugins;
 #[cfg(test)]
@@ -93,6 +94,7 @@ pub(crate) struct Runtime {
     pcmanager_lan_probe: Option<interconnect_core::sdk::LanFallbackProbeStatus>,
     engine: Arc<interconnect_core::sdk::InterconnectEngine>,
     lan_receiver: device_profile::lan_receiver::LanReceiver,
+    identities: identities::IdentityManager,
     settings: Arc<configuration::Configuration>,
     sdk_host: Arc<host_adapter::ApplicationHostAdapter>,
     identity_provider: Arc<identity_provider::ApplicationIdentityProvider>,
@@ -174,7 +176,7 @@ impl Runtime {
             clear_ephemeral_clipboard_content(&config.data_dir)?;
         }
         db.clean_expired(config.ttl_seconds)?;
-        let local_lyra_device_id = if config.device_mode == crate::host::device_profile::DeviceMode::MacBook {
+        let local_lyra_device_id = if config.device_mode.is_independent() {
             None
         } else {
             LinuxDeviceProfile::load_or_create(
@@ -298,22 +300,12 @@ impl Runtime {
         if let Some(ref lyra_id) = local_lyra_device_id {
             if !lyra_id.trim().is_empty() {
                 plugin_host.remote_file.set_local_device_id(lyra_id.trim());
+                plugin_host.set_notification_id(lyra_id.trim().to_owned());
             }
         }
-        let cross_device_flow_enabled = config.cross_device_flow_enabled;
-        let notification_relay_enabled = config.notification_relay_enabled;
-        let mirror_relay_enabled = config.mirror_relay_enabled;
-        file_transfer.set_inbound_enabled(cross_device_flow_enabled);
-        file_transfer.set_express_enabled(config.device_mode != crate::host::device_profile::DeviceMode::MacBook);
-        plugin_host.registry.set_enabled("miShareBasic", cross_device_flow_enabled)?;
-        plugin_host.registry.set_enabled("CrossFileShare", cross_device_flow_enabled)?;
-        plugin_host
-            .notify_trans
-            .set_relay_enabled(cross_device_flow_enabled && notification_relay_enabled);
-        plugin_host.registry.set_enabled("NotificationTrans", cross_device_flow_enabled && notification_relay_enabled)?;
-        plugin_host.set_mirror_relay_enabled(cross_device_flow_enabled && mirror_relay_enabled);
-        let clipboard_sync_enabled = config.clipboard_sync_enabled;
-        plugin_host.registry.set_enabled("universalClipboard", cross_device_flow_enabled && clipboard_sync_enabled)?;
+        file_transfer.set_inbound_enabled(config.cross_device_flow_enabled);
+        file_transfer.set_device_mode(config.device_mode);
+        service_registration::configure_identity(&plugin_host, &config)?;
         let settings = Arc::new(configuration::Configuration::new(config.clone()));
         let p2p_driver = crate::platform::wifi_p2p::PlatformWifiP2pDriver::default();
         #[cfg(all(target_os = "windows", not(test)))]
@@ -405,6 +397,7 @@ impl Runtime {
             p2p_policy,
             engine: engine.clone(),
             lan_receiver: Default::default(),
+            identities: Default::default(),
             plugin_host,
             notification_icons,
             device_images: crate::host::device_image_cache::DeviceImageCache::new(&config.data_dir),
@@ -458,7 +451,7 @@ impl Runtime {
                 generation: CriticalRwLock::new(None, "服务运行代次"),
             },
         });
-        if config.device_mode == crate::host::device_profile::DeviceMode::MacBook {
+        if config.device_mode.is_independent() {
             runtime.replace_plugin_identity();
         }
         runtime.register_native_clipboard()?;
@@ -537,15 +530,16 @@ impl Runtime {
         update: impl FnOnce(&mut AppConfig),
     ) -> anyhow::Result<AppConfig> {
         self.settings.update(update, |next| {
+            let switching = self.device_mode() != next.device_mode;
             if let Err(error) = self.sdk_host.update_config(next) {
                 self.engine.request_stop();
                 return Err(error);
             }
             let clipboard_enabled = next.cross_device_flow_enabled && next.clipboard_sync_enabled;
-            self.engine.set_service_enabled("universalClipboard", clipboard_enabled)?;
-            self.engine.set_service_enabled("miShareBasic", next.cross_device_flow_enabled)?;
-            self.engine.set_service_enabled("CrossFileShare", next.cross_device_flow_enabled)?;
-            crate::services::clipboard::topic_handler::set_enabled(&self.engine, clipboard_enabled)?;
+            if switching {
+                service_registration::configure_identity(&self.plugin_host, next)?;
+            }
+            self.sync_business_owners(next)?;
             if !clipboard_enabled {
                 if let Some(publisher) = self.engine.ble_advertisement_publisher() {
                     // 并发关闭可能先撤销广播句柄，此时旧 A2 随代次一起释放。
@@ -566,6 +560,9 @@ impl Runtime {
         }
         self.update_config(|config| config.device_name.clone_from(&device_name))?;
         self.plugin_host.set_local_device_name(&device_name);
+        if let Some(name) = self.business_device_name(crate::host::device_profile::Business::Mirror) {
+            self.plugin_host.mirror_cast.set_local_device_name(&name);
+        }
         {
             let _lifecycle = self.transport.lifecycle.lock()?;
             self.refresh_lan_receiver();
@@ -626,10 +623,12 @@ impl Runtime {
 
     pub(crate) fn notification_relay_enabled(&self) -> bool {
         self.settings.read().is_ok_and(|config| config.notification_relay_enabled)
+            && self.business_mode(crate::host::device_profile::Business::Notification).is_some()
     }
 
     pub(crate) fn mirror_relay_enabled(&self) -> bool {
         self.settings.read().is_ok_and(|config| config.mirror_relay_enabled)
+            && self.business_mode(crate::host::device_profile::Business::Mirror).is_some()
     }
 
     pub(crate) fn effective_notification_relay_enabled(&self) -> bool {
@@ -643,14 +642,6 @@ impl Runtime {
     fn sync_flow_switches_to_services(&self) {
         let master = self.cross_device_flow_enabled();
         self.file_transfer.set_inbound_enabled(master);
-        self.plugin_host
-            .notify_trans
-            .set_relay_enabled(master && self.notification_relay_enabled());
-        if let Err(error) = self.engine.set_service_enabled("NotificationTrans", master && self.notification_relay_enabled()) {
-            tracing::warn!(%error, "更新通知 RPC 服务开关失败");
-        }
-        self.plugin_host
-            .set_mirror_relay_enabled(master && self.mirror_relay_enabled());
     }
 
     /// 终止全部活跃的投屏/应用流转会话并恢复手机扬声器外放。
@@ -719,7 +710,7 @@ impl Runtime {
 
     pub(crate) fn set_spoof_as_pad(self: &Arc<Self>, enabled: bool) -> anyhow::Result<()> {
         use crate::host::device_profile::DeviceMode;
-        // 旧界面只认识平板开关。回写已关闭状态时不能把 MacBook 意外切回电脑。
+        // 旧界面只认识平板开关。回写已关闭状态时不能把独立身份意外切回小米电脑。
         if !enabled && !self.spoof_as_pad() {
             return Ok(());
         }
@@ -786,12 +777,6 @@ mod native_mode_tests {
         assert!(runtime.engine.topics().is_enabled(&interconnect_core::sdk::TopicKey::Static(u32::from(crate::services::clipboard::topic_wire::UNIVERSAL_CLIPBOARD_TOPIC_ID)))
             == (runtime.cross_device_flow_enabled() && runtime.clipboard_sync_enabled()));
         assert!(runtime.p2p_client().is_err(), "未启动时不能凭空装配独立的业务代次");
-        let response = runtime.dispatch_daemon_value("clipboard.set_screen_locked", serde_json::json!({"locked": true}));
-        assert!(!response.ok);
-        assert_eq!(
-            response.error.as_ref().map(|e| e.code),
-            Some("unsupported_method")
-        );
         assert!(!runtime.is_screen_locked());
         runtime.set_screen_locked(true);
         assert!(runtime.is_screen_locked());

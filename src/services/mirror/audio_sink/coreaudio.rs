@@ -538,35 +538,10 @@ mod tests {
     }
 
     #[test]
-    fn coreaudio_aac_decoder_initializes_and_decodes_when_ffmpeg_available() {
+    fn coreaudio_aac_decoder_initializes_and_decodes_minimal_adts_frame() {
         let mut dec = CoreAudioAacDecoder::new().expect("CoreAudio AAC 解码器应可在 macOS 初始化");
-
-        let Ok(output) = std::process::Command::new("ffmpeg")
-            .args([
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=440:sample_rate=48000:duration=0.1",
-                "-ac",
-                "2",
-                "-c:a",
-                "aac",
-                "-f",
-                "adts",
-                "pipe:1",
-            ])
-            .output()
-        else {
-            return;
-        };
-        if !output.status.success() || output.stdout.is_empty() {
-            return;
-        }
-
         let mut pcm = Vec::new();
-        let rate = dec.decode_adts_packet(&output.stdout, &mut pcm);
+        let rate = dec.decode_adts_packet(super::super::avcodec::MINIMAL_ADTS_48K_STEREO_AAC, &mut pcm);
         assert_eq!(rate, Some(48_000));
         assert!(!pcm.is_empty(), "应解码出非空立体声 S16LE PCM 数据");
         assert_eq!(pcm.len() % 4, 0, "立体声 S16LE 应按 4 字节对齐");

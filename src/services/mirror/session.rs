@@ -1,4 +1,4 @@
-//! 投屏会话生命周期与接收器接口。媒体流、窗口回退和 RTSP 数据循环分属独立模块。
+//! 投屏会话生命周期与接收器接口。媒体流、WGPU 窗口和 RTSP 数据循环分属独立模块。
 
 use std::collections::HashMap;
 use std::io::{Read, Write};

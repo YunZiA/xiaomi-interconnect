@@ -164,7 +164,7 @@ mod tests {
         assert!(direct.p2p_query_response_for_service(true, true, None, "", true).is_none());
         let reply = direct.p2p_query_response_for_named_service(SERVICE, true, true, None, "", true)
             .unwrap().server_query.unwrap();
-        assert!(reply.can_be_client && reply.can_be_server == Some(false));
+        assert!(reply.can_be_client_enabled() && !reply.can_be_server);
         for other in ["fixture:cast", "fixture:miShareBasic", "pcmanager:miLyraShareTransfer"] {
             assert_eq!(direct.allowed_outbound_p2p_roles(other, false), (false, false));
             assert!(direct.p2p_query_response_for_named_service(other, true, true, None, "", false).is_none());
@@ -196,7 +196,7 @@ mod tests {
         let direct = base.for_explicit_direct_send(SERVICE, 7).unwrap();
         let frame = direct.build_p2p_upgrade_query_frame_for_service(SERVICE, true).unwrap();
         let roles = frame.server_query.unwrap();
-        assert!(roles.can_be_client && roles.can_be_server == Some(true));
+        assert!(roles.can_be_client_enabled() && roles.can_be_server);
         assert_eq!(direct.select_outbound_paths_for_service(SERVICE, false, true, true, true, false),
             [ConnectionPath::ConcurrentStaGoScc, ConnectionPath::LegacySwitchToPhoneGo]);
         driver.unsafe_action.store(true, Ordering::Release);
@@ -216,7 +216,7 @@ mod tests {
             let base = policy(driver, WifiDirectMode::ConcurrentOnly, false, P2pPreference::Auto);
             let attempt = base.concurrent_before_lan(SERVICE).unwrap();
             let query = attempt.build_p2p_upgrade_query_frame_for_service(SERVICE, true).unwrap().server_query.unwrap();
-            assert_eq!((query.can_be_client, query.can_be_server), (client, Some(server)));
+            assert_eq!((query.can_be_client_enabled(), query.can_be_server), (client, server));
             assert!(!attempt.allow_client_join_for_service("fixture:other", false));
             assert!(!base.p2p_upgrade_allowed(true));
             assert!(!base.has_lan_alternative());

@@ -9,7 +9,8 @@ use interconnect_core::driver_api::wifi_p2p::{
 };
 use interconnect_core::sdk::{host_adapter::HostAdapter, P2pPolicy, P2pPreference};
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 struct DummyGuard(Arc<AtomicBool>);
 impl P2pJoinGuard for DummyGuard {}
@@ -19,11 +20,60 @@ impl Drop for DummyGuard {
     }
 }
 
+struct SwitchableModeHost {
+    mode: Mutex<WifiDirectMode>,
+}
+
+impl SwitchableModeHost {
+    fn new(mode: WifiDirectMode) -> Arc<Self> {
+        Arc::new(Self {
+            mode: Mutex::new(mode),
+        })
+    }
+}
+
+impl HostAdapter for SwitchableModeHost {
+    fn snapshot(&self) -> interconnect_core::sdk::host_adapter::HostSnapshot {
+        unreachable!()
+    }
+    fn hardware_descriptor(&self) -> interconnect_core::sdk::HardwareDescriptor {
+        unreachable!()
+    }
+    fn local_interfaces(&self) -> Vec<interconnect_core::sdk::host_adapter::LocalInterfaceInfo> {
+        Vec::new()
+    }
+    fn local_network_identity(&self) -> interconnect_core::sdk::host_adapter::LocalNetworkIdentity {
+        Default::default()
+    }
+    fn wifi_direct_mode(&self) -> WifiDirectMode {
+        *self.mode.lock().unwrap()
+    }
+}
+
 struct MockStage2Driver {
+    fingerprint: &'static str,
     host_ok: bool,
     drop_primary_after_host: bool,
+    drop_primary_on_cleanup: bool,
     hosted_once: AtomicBool,
+    host_calls: AtomicUsize,
     guard_dropped: Arc<AtomicBool>,
+    revoke_host: Option<Arc<SwitchableModeHost>>,
+}
+
+impl MockStage2Driver {
+    fn new(guard_dropped: Arc<AtomicBool>) -> Self {
+        Self {
+            fingerprint: "fixture-selftest-fp",
+            host_ok: true,
+            drop_primary_after_host: false,
+            drop_primary_on_cleanup: false,
+            hosted_once: AtomicBool::new(false),
+            host_calls: AtomicUsize::new(0),
+            guard_dropped,
+            revoke_host: None,
+        }
+    }
 }
 
 impl WifiP2pDriver for MockStage2Driver {
@@ -41,7 +91,7 @@ impl WifiP2pDriver for MockStage2Driver {
             bus_type: WifiBusType::Pcie,
             driver_version: Some("23.50.0.1".into()),
             os_version: Some("Windows 11".into()),
-            adapter_fingerprint: "fixture-selftest-fp".into(),
+            adapter_fingerprint: self.fingerprint.into(),
             sta_go: CapabilityState::Advertised,
             sta_gc: CapabilityState::Unsupported,
             same_channel: CapabilityState::Advertised,
@@ -58,8 +108,8 @@ impl WifiP2pDriver for MockStage2Driver {
     }
 
     fn snapshot_primary_network(&self) -> Option<PrimaryNetworkSnapshot> {
-        let disrupted =
-            self.drop_primary_after_host && self.hosted_once.load(Ordering::Acquire);
+        let disrupted = (self.drop_primary_after_host && self.hosted_once.load(Ordering::Acquire))
+            || (self.drop_primary_on_cleanup && self.guard_dropped.load(Ordering::Acquire));
         Some(PrimaryNetworkSnapshot {
             connected: !disrupted,
             interface: NetworkInterfaceId("wlan0".into()),
@@ -97,10 +147,14 @@ impl WifiP2pDriver for MockStage2Driver {
         stop: StopToken,
     ) -> anyhow::Result<P2pHostedGroup> {
         stop.check()?;
+        self.host_calls.fetch_add(1, Ordering::Release);
         if !self.host_ok {
             anyhow::bail!("模拟虚拟 GO 建组失败");
         }
         self.hosted_once.store(true, Ordering::Release);
+        if let Some(host) = &self.revoke_host {
+            *host.mode.lock().unwrap() = WifiDirectMode::LanOnly;
+        }
         Ok(P2pHostedGroup {
             ssid: "DIRECT-fixture".into(),
             passphrase: "fixture-pass".into(),
@@ -116,12 +170,7 @@ impl WifiP2pDriver for MockStage2Driver {
 #[test]
 fn stage2_without_authenticated_phone_caps_at_local_go_verified_and_cleans_up() {
     let guard_dropped = Arc::new(AtomicBool::new(false));
-    let driver = Arc::new(MockStage2Driver {
-        host_ok: true,
-        drop_primary_after_host: false,
-        hosted_once: AtomicBool::new(false),
-        guard_dropped: Arc::clone(&guard_dropped),
-    });
+    let driver = Arc::new(MockStage2Driver::new(Arc::clone(&guard_dropped)));
     let policy = P2pPolicy::new(driver.clone(), P2pPreference::Auto);
     let fw = FirewallProfileSnapshot::default();
     let report = run_stage2_controlled_probe_with_binder(
@@ -152,13 +201,7 @@ fn stage2_without_authenticated_phone_caps_at_local_go_verified_and_cleans_up() 
 
 #[test]
 fn stage2_with_authenticated_phone_promotes_to_verified() {
-    let guard_dropped = Arc::new(AtomicBool::new(false));
-    let driver = Arc::new(MockStage2Driver {
-        host_ok: true,
-        drop_primary_after_host: false,
-        hosted_once: AtomicBool::new(false),
-        guard_dropped: Arc::clone(&guard_dropped),
-    });
+    let driver = Arc::new(MockStage2Driver::new(Arc::new(AtomicBool::new(false))));
     let policy = P2pPolicy::new(driver.clone(), P2pPreference::Auto);
     let fw = FirewallProfileSnapshot::default();
     let report = run_stage2_controlled_probe_with_binder(
@@ -184,12 +227,9 @@ fn stage2_with_authenticated_phone_promotes_to_verified() {
 #[test]
 fn stage2_primary_disconnect_marks_adapter_unstable_and_counts_interruption() {
     let guard_dropped = Arc::new(AtomicBool::new(false));
-    let driver = Arc::new(MockStage2Driver {
-        host_ok: true,
-        drop_primary_after_host: true,
-        hosted_once: AtomicBool::new(false),
-        guard_dropped: Arc::clone(&guard_dropped),
-    });
+    let mut mock = MockStage2Driver::new(Arc::clone(&guard_dropped));
+    mock.drop_primary_after_host = true;
+    let driver = Arc::new(mock);
     let policy = P2pPolicy::new(driver.clone(), P2pPreference::Auto);
     let fw = FirewallProfileSnapshot::default();
     let report = run_stage2_controlled_probe_with_binder(
@@ -215,13 +255,7 @@ fn stage2_primary_disconnect_marks_adapter_unstable_and_counts_interruption() {
 
 #[test]
 fn stage2_preserves_existing_verified_grade_and_skips_phone_probe_without_warning() {
-    let guard_dropped = Arc::new(AtomicBool::new(false));
-    let driver = Arc::new(MockStage2Driver {
-        host_ok: true,
-        drop_primary_after_host: false,
-        hosted_once: AtomicBool::new(false),
-        guard_dropped: Arc::clone(&guard_dropped),
-    });
+    let driver = Arc::new(MockStage2Driver::new(Arc::new(AtomicBool::new(false))));
     let policy = P2pPolicy::new(driver.clone(), P2pPreference::Auto);
     policy.record_concurrent_session_verified(P2pAction::HostAutonomousGo);
     let fw = FirewallProfileSnapshot::default();
@@ -247,13 +281,7 @@ fn stage2_preserves_existing_verified_grade_and_skips_phone_probe_without_warnin
 
 #[test]
 fn stage2_honors_cancellation_token_immediately() {
-    let guard_dropped = Arc::new(AtomicBool::new(false));
-    let driver = Arc::new(MockStage2Driver {
-        host_ok: true,
-        drop_primary_after_host: false,
-        hosted_once: AtomicBool::new(false),
-        guard_dropped,
-    });
+    let driver = Arc::new(MockStage2Driver::new(Arc::new(AtomicBool::new(false))));
     let policy = P2pPolicy::new(driver.clone(), P2pPreference::Auto);
     let fw = FirewallProfileSnapshot::default();
     let stop = StopToken::default();
@@ -269,12 +297,7 @@ fn stage2_honors_cancellation_token_immediately() {
 #[test]
 fn stage2_real_udp_bind_fails_without_localhost_fallback_on_unassigned_virtual_ip() {
     let guard_dropped = Arc::new(AtomicBool::new(false));
-    let driver = Arc::new(MockStage2Driver {
-        host_ok: true,
-        drop_primary_after_host: false,
-        hosted_once: AtomicBool::new(false),
-        guard_dropped: Arc::clone(&guard_dropped),
-    });
+    let driver = Arc::new(MockStage2Driver::new(Arc::clone(&guard_dropped)));
     let policy = P2pPolicy::new(driver.clone(), P2pPreference::Auto);
     let fw = FirewallProfileSnapshot::default();
     // 真实 UdpSocket::bind 绑定未挂载在本机的 192.168.137.1，绝不可回退 127.0.0.1 假通过。
@@ -291,82 +314,10 @@ fn stage2_real_udp_bind_fails_without_localhost_fallback_on_unassigned_virtual_i
 
 #[test]
 fn stage2_cleanup_primary_loss_marks_unstable_instead_of_false_pass() {
-    struct CleanupBreakDriver {
-        guard_dropped: Arc<AtomicBool>,
-    }
-    impl WifiP2pDriver for CleanupBreakDriver {
-        fn capabilities(&self) -> P2pCapabilities {
-            P2pCapabilities {
-                join_legacy_ap: true,
-                discover_group: true,
-                host_autonomous_go: true,
-            }
-        }
-        fn concurrency_capabilities(&self) -> WifiConcurrencyCapabilities {
-            WifiConcurrencyCapabilities {
-                vendor: WifiVendor::Intel,
-                bus_type: WifiBusType::Pcie,
-                driver_version: Some("23.50.0.1".into()),
-                os_version: Some("Windows 11".into()),
-                adapter_fingerprint: "fixture-cleanup-break-fp".into(),
-                sta_go: CapabilityState::Advertised,
-                ..Default::default()
-            }
-        }
-        fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
-            Some(WifiInterfaceInfo {
-                state: WifiConnectionState::Connected,
-                frequency_mhz: 5745,
-                ..Default::default()
-            })
-        }
-        fn snapshot_primary_network(&self) -> Option<PrimaryNetworkSnapshot> {
-            let broken = self.guard_dropped.load(Ordering::Acquire);
-            Some(PrimaryNetworkSnapshot {
-                connected: !broken,
-                interface: NetworkInterfaceId("wlan0".into()),
-                network_fingerprint: [0x44; 32],
-                local_addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))],
-                default_route: (!broken).then(|| RouteInfo {
-                    interface: NetworkInterfaceId("wlan0".into()),
-                    gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
-                    metric: 20,
-                }),
-                frequency_mhz: Some(5745),
-                connectivity: if broken {
-                    ConnectivityState::Disconnected
-                } else {
-                    ConnectivityState::Online
-                },
-            })
-        }
-        fn join_group(
-            &self,
-            _: &P2pJoinConfig,
-            _: StopToken,
-        ) -> anyhow::Result<P2pAssociation> {
-            anyhow::bail!("unused")
-        }
-        fn host_group(
-            &self,
-            _: &P2pHostConfig,
-            _: StopToken,
-        ) -> anyhow::Result<P2pHostedGroup> {
-            Ok(P2pHostedGroup {
-                ssid: "DIRECT-fixture".into(),
-                passphrase: "fixture-pass".into(),
-                local_addr: Ipv4Addr::new(192, 0, 2, 1),
-                interface: NetworkInterfaceId("p2p-virt0".into()),
-                channel_or_freq: 5745,
-                mac_addr: String::new(),
-                guard: Box::new(DummyGuard(Arc::clone(&self.guard_dropped))),
-            })
-        }
-    }
-
-    let driver = Arc::new(CleanupBreakDriver {
-        guard_dropped: Arc::new(AtomicBool::new(false)),
-    });
+    let mut mock = MockStage2Driver::new(Arc::new(AtomicBool::new(false)));
+    mock.fingerprint = "fixture-cleanup-break-fp";
+    mock.drop_primary_on_cleanup = true;
+    let driver = Arc::new(mock);
     let policy = P2pPolicy::new(driver.clone(), P2pPreference::Auto);
     let report = run_stage2_controlled_probe_with_binder(
         driver.as_ref(),
@@ -423,84 +374,11 @@ fn self_test_manager_generation_prevents_stale_finish_from_clobbering_new_run() 
 
 #[test]
 fn stage2_lan_only_mode_skips_virtual_go_without_fault_or_interruption() {
-    use std::sync::atomic::AtomicUsize;
-
-    struct CountingGoDriver {
-        host_calls: AtomicUsize,
-    }
-    struct NoopGuard;
-    impl P2pJoinGuard for NoopGuard {}
-    impl WifiP2pDriver for CountingGoDriver {
-        fn capabilities(&self) -> P2pCapabilities {
-            P2pCapabilities {
-                join_legacy_ap: true,
-                discover_group: true,
-                host_autonomous_go: true,
-            }
-        }
-        fn concurrency_capabilities(&self) -> WifiConcurrencyCapabilities {
-            WifiConcurrencyCapabilities {
-                adapter_fingerprint: "fixture-lan-only-selftest".into(),
-                sta_go: CapabilityState::Advertised,
-                ..Default::default()
-            }
-        }
-        fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
-            None
-        }
-        fn join_group(
-            &self,
-            _: &P2pJoinConfig,
-            _: StopToken,
-        ) -> anyhow::Result<P2pAssociation> {
-            anyhow::bail!("unused")
-        }
-        fn host_group(
-            &self,
-            _: &P2pHostConfig,
-            _: StopToken,
-        ) -> anyhow::Result<P2pHostedGroup> {
-            self.host_calls.fetch_add(1, Ordering::Release);
-            Ok(P2pHostedGroup {
-                ssid: "DIRECT-fixture".into(),
-                passphrase: "fixture-pass".into(),
-                local_addr: Ipv4Addr::new(192, 0, 2, 1),
-                interface: NetworkInterfaceId("p2p-virt0".into()),
-                channel_or_freq: 5745,
-                mac_addr: String::new(),
-                guard: Box::new(NoopGuard),
-            })
-        }
-    }
-
-    struct LanOnlyHost;
-    impl HostAdapter for LanOnlyHost {
-        fn snapshot(&self) -> interconnect_core::sdk::host_adapter::HostSnapshot {
-            unreachable!()
-        }
-        fn hardware_descriptor(&self) -> interconnect_core::sdk::HardwareDescriptor {
-            unreachable!()
-        }
-        fn local_interfaces(
-            &self,
-        ) -> Vec<interconnect_core::sdk::host_adapter::LocalInterfaceInfo> {
-            Vec::new()
-        }
-        fn local_network_identity(
-            &self,
-        ) -> interconnect_core::sdk::host_adapter::LocalNetworkIdentity {
-            Default::default()
-        }
-        fn wifi_direct_mode(&self) -> WifiDirectMode {
-            WifiDirectMode::LanOnly
-        }
-    }
-
-    let driver = Arc::new(CountingGoDriver {
-        host_calls: AtomicUsize::new(0),
-    });
+    let mut mock = MockStage2Driver::new(Arc::new(AtomicBool::new(false)));
+    mock.fingerprint = "fixture-lan-only-selftest";
+    let driver = Arc::new(mock);
     let policy = P2pPolicy::new(driver.clone(), P2pPreference::Auto)
-        .with_host(Arc::new(LanOnlyHost));
+        .with_host(SwitchableModeHost::new(WifiDirectMode::LanOnly));
     let report = run_stage2_controlled_probe_with_binder(
         driver.as_ref(),
         &policy,
@@ -529,112 +407,12 @@ fn stage2_lan_only_mode_skips_virtual_go_without_fault_or_interruption() {
 
 #[test]
 fn stage2_mid_run_switch_to_lan_only_revokes_cleanly_without_counting_interruption_or_unstable() {
-    use std::sync::Mutex;
-
-    struct SwitchableModeHost {
-        mode: Mutex<WifiDirectMode>,
-    }
-    impl HostAdapter for SwitchableModeHost {
-        fn snapshot(&self) -> interconnect_core::sdk::host_adapter::HostSnapshot {
-            unreachable!()
-        }
-        fn hardware_descriptor(&self) -> interconnect_core::sdk::HardwareDescriptor {
-            unreachable!()
-        }
-        fn local_interfaces(
-            &self,
-        ) -> Vec<interconnect_core::sdk::host_adapter::LocalInterfaceInfo> {
-            Vec::new()
-        }
-        fn local_network_identity(
-            &self,
-        ) -> interconnect_core::sdk::host_adapter::LocalNetworkIdentity {
-            Default::default()
-        }
-        fn wifi_direct_mode(&self) -> WifiDirectMode {
-            *self.mode.lock().unwrap()
-        }
-    }
-
-    struct DropFlagGuard(Arc<AtomicBool>);
-    impl P2pJoinGuard for DropFlagGuard {}
-    impl Drop for DropFlagGuard {
-        fn drop(&mut self) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
-
-    struct ModeRevokingGoDriver {
-        host: Arc<SwitchableModeHost>,
-        hosted_dropped: Arc<AtomicBool>,
-    }
-    impl WifiP2pDriver for ModeRevokingGoDriver {
-        fn capabilities(&self) -> P2pCapabilities {
-            P2pCapabilities {
-                join_legacy_ap: true,
-                discover_group: true,
-                host_autonomous_go: true,
-            }
-        }
-        fn concurrency_capabilities(&self) -> WifiConcurrencyCapabilities {
-            WifiConcurrencyCapabilities {
-                adapter_fingerprint: "fixture-midrun-lanonly".into(),
-                sta_go: CapabilityState::Advertised,
-                ..Default::default()
-            }
-        }
-        fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
-            None
-        }
-        fn snapshot_primary_network(&self) -> Option<PrimaryNetworkSnapshot> {
-            Some(PrimaryNetworkSnapshot {
-                connected: true,
-                interface: NetworkInterfaceId("wlan0".into()),
-                network_fingerprint: [0x66; 32],
-                local_addresses: vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10))],
-                default_route: Some(RouteInfo {
-                    interface: NetworkInterfaceId("wlan0".into()),
-                    gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
-                    metric: 20,
-                }),
-                frequency_mhz: Some(5745),
-                connectivity: ConnectivityState::Online,
-            })
-        }
-        fn join_group(
-            &self,
-            _: &P2pJoinConfig,
-            _: StopToken,
-        ) -> anyhow::Result<P2pAssociation> {
-            anyhow::bail!("unused")
-        }
-        fn host_group(
-            &self,
-            _: &P2pHostConfig,
-            _: StopToken,
-        ) -> anyhow::Result<P2pHostedGroup> {
-            // 模拟建组完成后用户在设置中将直连模式切换为 LanOnly（触发 PermissionRevoked）。
-            *self.host.mode.lock().unwrap() = WifiDirectMode::LanOnly;
-            Ok(P2pHostedGroup {
-                ssid: "DIRECT-fixture".into(),
-                passphrase: "fixture-pass".into(),
-                local_addr: Ipv4Addr::new(192, 0, 2, 1),
-                interface: NetworkInterfaceId("p2p-virt0".into()),
-                channel_or_freq: 5745,
-                mac_addr: String::new(),
-                guard: Box::new(DropFlagGuard(Arc::clone(&self.hosted_dropped))),
-            })
-        }
-    }
-
-    let host = Arc::new(SwitchableModeHost {
-        mode: Mutex::new(WifiDirectMode::ConcurrentOnly),
-    });
+    let host = SwitchableModeHost::new(WifiDirectMode::ConcurrentOnly);
     let dropped = Arc::new(AtomicBool::new(false));
-    let driver = Arc::new(ModeRevokingGoDriver {
-        host: Arc::clone(&host),
-        hosted_dropped: Arc::clone(&dropped),
-    });
+    let mut mock = MockStage2Driver::new(Arc::clone(&dropped));
+    mock.fingerprint = "fixture-midrun-lanonly";
+    mock.revoke_host = Some(Arc::clone(&host));
+    let driver = Arc::new(mock);
     let policy = P2pPolicy::new(driver.clone(), P2pPreference::Auto).with_host(host);
     let report = run_stage2_controlled_probe_with_binder(
         driver.as_ref(),

@@ -142,12 +142,8 @@ fn active_macbook_keeps_service_switches_and_protocol_roles_independent() {
         assert_eq!(share.app_id.as_deref(), Some("com.xiaomi.hyperConnect"));
         assert_eq!((share.platform_type, share.default_wire_trust, share.wire_timeout_ms), (5, 48, 15_000));
         assert_eq!(share.outbound_open_timeout, std::time::Duration::from_secs(15));
-        assert!(!share.further_confirm && share.allow_p2p_upgrade && share.accept_p2p_upgrade_fallback);
-        assert!(share.lan_fallback_probe_wire_service.is_none());
-        assert_eq!(
-            share.lan_fallback_wire_service.as_deref(),
-            Some("com.miui.mishare.connectivity:miLyraShareTransfer")
-        );
+        assert!(!share.further_confirm && share.allow_p2p_upgrade && !share.accept_p2p_upgrade_fallback);
+        assert!(share.lan_fallback_probe_wire_service.is_none() && share.lan_fallback_wire_service.is_none());
         assert_eq!(registry.wlan_profile("miShareBasic"), Some(share));
         assert_eq!(registry.wlan_profile("DistributedFile").unwrap().platform_type, 2);
     }
@@ -384,12 +380,14 @@ fn advertised_business_services_match_registry_profiles_and_no_p2p_invariants() 
         assert!(!profile.allow_p2p_upgrade);
     }
 
-    // 身份在 XiaomiPc (4) <-> MacBook (14) <-> XiaomiPc (4) 之间切换后，
-    // 类型 4 证书文件、mitrustservice 身份门禁与 cast 同网 52020 回落不变量保持不变。
+    // 身份在 XiaomiPc (4) <-> MacBook (14) <-> XiaomiPad (2) <-> XiaomiPc (4) 之间切换后，
+    // 类型 4 证书文件、mitrustservice 跨端解锁服务（仅电脑/MacBook 启用且仍忽略 MRM）与 cast 同网 52020 回落不变量保持不变。
     assert!(registry.is_enabled(crate::services::trust_service::SERVICE));
     runtime.set_device_mode(DeviceMode::MacBook).unwrap();
-    assert!(!registry.is_enabled(crate::services::trust_service::SERVICE));
+    assert!(registry.is_enabled(crate::services::trust_service::SERVICE));
     assert!(registry.is_enabled(crate::services::upgrade_continuity::SERVICE));
+    runtime.set_device_mode(DeviceMode::XiaomiPad).unwrap();
+    assert!(!registry.is_enabled(crate::services::trust_service::SERVICE));
     runtime.set_device_mode(DeviceMode::XiaomiPc).unwrap();
     assert!(registry.is_enabled(crate::services::trust_service::SERVICE));
     assert_eq!(std::fs::read(&pc_identity_path).unwrap(), pc_identity_bytes);

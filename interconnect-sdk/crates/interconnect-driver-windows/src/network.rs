@@ -1,19 +1,26 @@
 //! 平台原生网络接口观察与个人热点 Wi-Fi 入网，不解释 NetBus 介质或业务。
 
+mod ssid;
+
+pub use ssid::preferred_lan_ssid;
+pub(crate) use ssid::{connected_profile_for_adapter, invalidate_ssid_cache};
+
+use crate::wlan_acm::{
+    query_interface_state, should_retry_scan_miss, wait_cancellable, AcmFailureKind,
+    AcmWaitOutcome, AcmWatcher, SCAN_MISS_RETRY_DELAY,
+};
 use anyhow::{bail, Context};
 use interconnect_core::driver_api::network::{
     windows_hotspot_profile_xml, LocalInterfaceInfo, NetworkInterfaceInfo, WifiJoinRequest,
     WifiSecurity,
 };
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use windows::core::{GUID, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
 use windows::Win32::NetworkManagement::WiFi::{
     dot11_BSS_type_infrastructure, wlan_connection_mode_profile, wlan_interface_state_connected,
-    wlan_intf_opcode_current_connection, WlanCloseHandle, WlanConnect, WlanEnumInterfaces,
-    WlanFreeMemory, WlanOpenHandle, WlanQueryInterface, WlanSetProfile,
-    WLAN_CONNECTION_ATTRIBUTES, WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST,
-    WLAN_PROFILE_USER,
+    WlanCloseHandle, WlanConnect, WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle,
+    WlanSetProfile, WLAN_CONNECTION_PARAMETERS, WLAN_INTERFACE_INFO_LIST, WLAN_PROFILE_USER,
 };
 
 /// 枚举本机可用的非回环、非链路本地 IPv4 网络接口，不识别上层线路介质。
@@ -55,14 +62,6 @@ pub fn network_interfaces() -> anyhow::Result<Vec<NetworkInterfaceInfo>> {
             point_to_point: false,
         })
         .collect())
-}
-
-/// 返回当前首选无线局域网 SSID；无活跃连接或查询失败时返回 `None`。
-pub fn preferred_lan_ssid() -> Option<String> {
-    let guard = WlanHandleGuard::open().ok()?;
-    let guid = guard.first_interface_guid().ok()?;
-    let (state, ssid) = current_connection_ssid(guard.handle, &guid)?;
-    (state == wlan_interface_state_connected && !ssid.is_empty()).then_some(ssid)
 }
 
 struct WlanHandleGuard {
@@ -110,40 +109,6 @@ impl Drop for WlanHandleGuard {
     }
 }
 
-fn current_connection_ssid(
-    handle: HANDLE,
-    guid: &GUID,
-) -> Option<(windows::Win32::NetworkManagement::WiFi::WLAN_INTERFACE_STATE, String)> {
-    let mut size = 0u32;
-    let mut data_ptr: *mut std::ffi::c_void = std::ptr::null_mut();
-    // SAFETY: `handle` 与 `guid` 在调用期间有效，`size` 与 `data_ptr` 为有效栈变量输出指针；成功分配的 `data_ptr` 在下方释放。
-    let code = unsafe {
-        WlanQueryInterface(
-            handle,
-            guid,
-            wlan_intf_opcode_current_connection,
-            None,
-            &mut size,
-            &mut data_ptr,
-            None,
-        )
-    };
-    if code != ERROR_SUCCESS.0 || data_ptr.is_null() {
-        return None;
-    }
-    // SAFETY: 已确认 `WlanQueryInterface` 返回 `ERROR_SUCCESS` 且 `data_ptr` 非空，对应操作码返回有效对齐的 `WLAN_CONNECTION_ATTRIBUTES`。
-    let res = unsafe {
-        let attrs = &*(data_ptr as *const WLAN_CONNECTION_ATTRIBUTES);
-        let raw_ssid = &attrs.wlanAssociationAttributes.dot11Ssid;
-        let len = (raw_ssid.uSSIDLength as usize).min(raw_ssid.ucSSID.len());
-        let ssid = String::from_utf8_lossy(&raw_ssid.ucSSID[..len]).into_owned();
-        (attrs.isState, ssid)
-    };
-    // SAFETY: `data_ptr` 由本次 `WlanQueryInterface` 分配，此前借用已结束，此处仅释放一次。
-    unsafe { WlanFreeMemory(data_ptr as *const _) };
-    Some(res)
-}
-
 /// 通过 Windows `wlanapi.dll` 连接手机个人热点 Wi-Fi。
 pub fn connect_wifi_network(
     request: &WifiJoinRequest,
@@ -158,10 +123,10 @@ pub fn connect_wifi_network(
     }
     let guard = WlanHandleGuard::open()?;
     let guid = guard.first_interface_guid()?;
-    if let Some((state, current)) = current_connection_ssid(guard.handle, &guid) {
-        if state == wlan_interface_state_connected && current == ssid {
-            return Ok(());
-        }
+    if query_interface_state(guard.handle, &guid) == Some(wlan_interface_state_connected)
+        && connected_profile_for_adapter(&guid).is_some_and(|profile| profile.ssid == ssid)
+    {
+        return Ok(());
     }
 
     let profile_name = ssid.to_owned();
@@ -195,6 +160,10 @@ pub fn connect_wifi_network(
         }
     }
 
+    // 必须在 `WlanConnect` 前注册 ACM 监视器，且确保 `watcher` 在 `guard`（`WlanCloseHandle`）之前析构。
+    let deadline = Instant::now() + request.timeout;
+    let watcher = AcmWatcher::register(guard.handle, guid)?;
+
     let profile_wide = HSTRING::from(&profile_name);
     let params = WLAN_CONNECTION_PARAMETERS {
         wlanConnectionMode: wlan_connection_mode_profile,
@@ -204,23 +173,48 @@ pub fn connect_wifi_network(
         dot11BssType: dot11_BSS_type_infrastructure,
         dwFlags: 0,
     };
-    // SAFETY: `guard.handle`、`guid` 与 `params`（含指向 `profile_wide` 的 `PCWSTR`）在 `WlanConnect` 同步返回前均有效。
-    let code = unsafe { WlanConnect(guard.handle, &guid, &params, None) };
-    if code != ERROR_SUCCESS.0 {
-        bail!("请求 Windows 连接热点 Wi-Fi 失败（code={code}）");
-    }
 
-    let deadline = Instant::now() + request.timeout;
-    while Instant::now() < deadline {
+    loop {
         if is_cancelled() {
             bail!("连接热点 Wi-Fi 已取消");
         }
-        if let Some((state, current)) = current_connection_ssid(guard.handle, &guid) {
-            if state == wlan_interface_state_connected && current == ssid {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("等待连接热点 Wi-Fi「{ssid}」超时，请在系统 Wi-Fi 列表中手动连接");
+        }
+        watcher.drain_pending();
+        // SAFETY: `guard.handle`、`guid` 与 `params`（含指向 `profile_wide` 的 `PCWSTR`）在 `WlanConnect` 同步返回前均有效。
+        let code = unsafe { WlanConnect(guard.handle, &guid, &params, None) };
+        if code != ERROR_SUCCESS.0 {
+            bail!("请求 Windows 连接热点 Wi-Fi 失败（code={code}）");
+        }
+
+        match watcher.wait_for_target(ssid, &profile_name, remaining, is_cancelled) {
+            AcmWaitOutcome::Connected => {
+                invalidate_ssid_cache();
                 return Ok(());
             }
+            AcmWaitOutcome::Stopped => bail!("连接热点 Wi-Fi 已取消"),
+            AcmWaitOutcome::Failed { kind, reason_code } => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if should_retry_scan_miss(kind, left, SCAN_MISS_RETRY_DELAY) {
+                    if !wait_cancellable(SCAN_MISS_RETRY_DELAY, is_cancelled) {
+                        bail!("连接热点 Wi-Fi 已取消");
+                    }
+                    continue;
+                }
+                match kind {
+                    AcmFailureKind::AuthFailed => {
+                        bail!("连接热点 Wi-Fi「{ssid}」认证失败（reason={reason_code:?}），请检查热点密码或安全类型")
+                    }
+                    AcmFailureKind::ScanMiss => {
+                        bail!("未发现热点 Wi-Fi「{ssid}」（reason={reason_code:?}），请确认手机热点已开启")
+                    }
+                    AcmFailureKind::ConnectTimeout | AcmFailureKind::Ignored => {
+                        bail!("等待连接热点 Wi-Fi「{ssid}」超时（reason={reason_code:?}），请在系统 Wi-Fi 列表中手动连接")
+                    }
+                }
+            }
         }
-        std::thread::sleep(Duration::from_millis(250));
     }
-    bail!("等待连接热点 Wi-Fi「{ssid}」超时，请在系统 Wi-Fi 列表中手动连接")
 }

@@ -405,14 +405,24 @@ pub struct LogiConnUpgradeFrame {
 pub struct LogiConnServerQueryFrame {
     #[prost(message, optional, tag = "1")]
     pub client_config: Option<ConnectMediumClientConfig>,
+    /// 是否允许本机创建 Wi-Fi Direct 网络。官方字段 2 使用缺省值 `false`。
     #[prost(bool, tag = "2")]
-    pub can_be_client: bool,
+    pub can_be_server: bool,
+    /// 是否允许本机加入对端创建的网络。官方字段 3 缺省为 `true`。
+    /// `Option` 用来保留字段是否出现，读取时必须调用 [`Self::can_be_client_enabled`]。
     #[prost(bool, optional, tag = "3")]
-    pub can_be_server: Option<bool>,
+    pub can_be_client: Option<bool>,
     #[prost(uint32, tag = "4")]
     pub role_select_type: u32,
     #[prost(message, optional, tag = "5")]
     pub p2p_role_pair: Option<LogiConnQueryP2pRolePairFrame>,
+}
+
+impl LogiConnServerQueryFrame {
+    /// 按官方 SDK 的 proto2 缺省规则读取客户端入组能力。
+    pub fn can_be_client_enabled(&self) -> bool {
+        self.can_be_client.unwrap_or(true)
+    }
 }
 
 #[derive(Clone, PartialEq, Message)]

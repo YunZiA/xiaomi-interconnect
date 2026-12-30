@@ -24,6 +24,11 @@ use crate::gpui_app::components::{
 use crate::gpui_app::theme::ThemePalette;
 use crate::i18n::{current_locale, tr, Locale};
 
+/// 无线网卡兼容性自检的统一中英文标题，供「设备互联」与「诊断」双入口与弹窗共享。
+pub(super) fn wifi_self_test_title() -> &'static str {
+    tr("无线网卡兼容性自检", "Wi-Fi Compatibility Self-Test")
+}
+
 /// 控制中心持有的无线网卡兼容性自检弹窗瞬态；自检报告正文仍以 `RuntimeStore` 快照为唯一数据源。
 pub(super) struct WifiSelfTestPanel {
     pub(super) open: bool,
@@ -157,7 +162,7 @@ impl ControlCenterModal {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let (grade_label, grade_color, _) = self.wifi_self_test_grade_display(p2p, palette);
-        let label = tr("无线网卡兼容性自检", "Wi-Fi Compatibility Self-Test");
+        let label = wifi_self_test_title();
         div()
             .id("diag-wifi-selftest-entry")
             .debug_selector(|| "diag-wifi-selftest-entry".into())
@@ -270,7 +275,7 @@ impl ControlCenterModal {
                                     .text_size(px(17.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(palette.text_primary)
-                                    .child(tr("无线网卡兼容性自检", "Wi-Fi Compatibility Self-Test")),
+                                    .child(wifi_self_test_title()),
                             )
                             .child(
                                 div()
@@ -512,7 +517,7 @@ impl ControlCenterModal {
         .justify_center()
         .child(ui_modal_dialog(
             "diag-wifi-selftest-modal-a11y",
-            tr("无线网卡兼容性自检", "Wi-Fi Compatibility Self-Test"),
+            wifi_self_test_title(),
             dialog,
         ))
     }

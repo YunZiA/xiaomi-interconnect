@@ -9,12 +9,14 @@ use crate::services::clipboard::history::OutboundClipboardHistory;
 
 fn prepare_receiver(fixture: &Fixture, runtime: &Arc<Runtime>) -> ShortDeviceId {
     let generation = runtime.account_session_generation();
-    let attempt = Preparation::begin(runtime, ACCOUNT, generation, IndependentIdentity::LanReceiver).unwrap();
-    let paths = BootstrapPaths::for_data_dir(&attempt.pending);
+    // 直接写入已签发的待发布档案，不在调用正式申请流程前短暂持有申请锁。
+    // 这样夹具只模拟“云端签发已完成”的状态，不把文件锁生命周期引入回环测试。
+    let pending = root(&fixture.root, ACCOUNT).join("pending");
+    std::fs::create_dir_all(&pending).unwrap();
+    let paths = BootstrapPaths::for_data_dir(&pending);
     let (profile, identity) = fixture.authority.identity_with_device_type(ACCOUNT, DEVICE_TYPE);
     profile.save(&paths.profile).unwrap();
     identity.save(&paths.identity).unwrap();
-    drop(attempt);
     let owner = runtime.clone();
     crate::host::async_rt::block_on(async move { owner.enrol_lan_receiver(generation).await }).unwrap();
     ShortDeviceId::from_cert_did(&identity.did).unwrap()
@@ -133,7 +135,7 @@ fn lan_receiver_stop_timeout_blocks_replacement_until_cleanup_finishes() {
     let previous = runtime.lan_receiver.engine().unwrap();
     let stop = previous.stop_token().unwrap();
 
-    // 占住旧代次的提交锁，让 SDK 的实际清理线程等待，直到两次启停请求都已返回。
+    // 占住旧代次的提交锁，模拟旧接收端仍在清理，主身份切换也不能提前接管同一档案。
     std::thread::scope(|scope| {
         let (entered, ready) = mpsc::channel();
         let (release, resume) = mpsc::channel();
@@ -154,6 +156,8 @@ fn lan_receiver_stop_timeout_blocks_replacement_until_cleanup_finishes() {
         assert!(runtime.set_lan_receiver(generation, true).is_err());
         assert!(runtime.lan_receiver.engine().is_none());
         assert_eq!(runtime.device_profile_state().lan_receiver, LanReceiverState::Failed);
+        assert!(runtime.set_device_mode(DeviceMode::OtherPc).is_err());
+        assert_eq!(runtime.device_mode(), DeviceMode::XiaomiPc);
         assert!(runtime.lan_receiver.is_local(&id.to_string()));
         assert!(!primary.is_stopped());
         release.send(()).unwrap();

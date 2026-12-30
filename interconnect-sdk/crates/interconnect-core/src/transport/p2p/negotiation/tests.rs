@@ -204,6 +204,54 @@ fn auto_keeps_wlan_for_clipboard_but_allows_mishare_p2p_on_lan() {
 }
 
 #[test]
+fn diagnostics_skip_frequency_probes_but_direct_negotiation_measures_the_channel() {
+    #[derive(Default)]
+    struct CountingDriver(AtomicUsize);
+
+    impl WifiP2pDriver for CountingDriver {
+        fn capabilities(&self) -> P2pCapabilities {
+            P2pCapabilities {
+                join_legacy_ap: true,
+                ..Default::default()
+            }
+        }
+
+        fn passive_wifi_info(&self) -> Option<WifiInterfaceInfo> {
+            Some(WifiInterfaceInfo {
+                state: WifiConnectionState::Connected,
+                mac_addr: "示例地址".into(),
+                ..Default::default()
+            })
+        }
+
+        fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Some(WifiInterfaceInfo {
+                frequency_mhz: 5955,
+                ..self.passive_wifi_info()?
+            })
+        }
+
+        fn join_group(&self, _: &P2pJoinConfig, _: StopToken) -> anyhow::Result<P2pAssociation> {
+            unreachable!()
+        }
+    }
+
+    let driver = Arc::new(CountingDriver::default());
+    let policy = P2pPolicy::new(driver.clone(), P2pPreference::Auto);
+    for _ in 0..3 {
+        let (wifi, _) = policy.wifi_diagnostics();
+        assert_eq!(wifi.mac_addr, "示例地址");
+        assert_eq!(wifi.frequency_mhz, 0);
+        assert!(policy.p2p_advertise_medium());
+    }
+    assert_eq!(driver.0.load(Ordering::Relaxed), 0);
+    let query = policy.build_p2p_upgrade_query_frame().server_query.unwrap();
+    assert_eq!(query.client_config.unwrap().frequency, 5955);
+    assert_eq!(driver.0.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn different_instances_keep_preference_and_lan_observation_independent() {
     let first = P2pPolicy::new(
         Arc::new(MockDriver(WifiConnectionState::Unknown)),
@@ -433,11 +481,35 @@ mod native_config_tests {
                 frequency: 5805,
                 ..Default::default()
             }),
-            can_be_client: true,
-            can_be_server: Some(true),
+            can_be_server: true,
+            can_be_client: Some(true),
             role_select_type: 1,
             p2p_role_pair: Some(LogiConnQueryP2pRolePairFrame::decode(&roles[..]).unwrap()),
         }
+    }
+
+    #[test]
+    fn server_query_uses_official_role_tags_and_client_default() {
+        let client_only = LogiConnServerQueryFrame {
+            can_be_client: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(client_only.encode_to_vec(), [0x18, 0x01]);
+
+        let server_only = LogiConnServerQueryFrame {
+            can_be_server: true,
+            ..Default::default()
+        };
+        assert_eq!(server_only.encode_to_vec(), [0x10, 0x01]);
+
+        let decoded_server_only = LogiConnServerQueryFrame::decode(&[0x10, 0x01][..]).unwrap();
+        assert!(decoded_server_only.can_be_server);
+        assert!(decoded_server_only.can_be_client.is_none());
+        assert!(decoded_server_only.can_be_client_enabled());
+
+        let decoded_client_disabled =
+            LogiConnServerQueryFrame::decode(&[0x18, 0x00][..]).unwrap();
+        assert!(!decoded_client_disabled.can_be_client_enabled());
     }
 
     #[test]
@@ -451,8 +523,8 @@ mod native_config_tests {
         );
         let query = reply.server_query.unwrap();
         assert_eq!(reply.frame_type, 2);
-        assert!(query.can_be_client);
-        assert_eq!(query.can_be_server, Some(false));
+        assert!(query.can_be_client_enabled());
+        assert!(!query.can_be_server);
         assert_eq!(query.role_select_type, 1);
         assert_eq!(query.client_config.unwrap().frequency, 5805);
         // 网卡字段 5/7 保持 0，链路模式字段 6/8 为 1，不得混入评分或频率。
@@ -483,8 +555,8 @@ mod native_config_tests {
     #[test]
     fn p2p_reply_preserves_legacy_role_selection_without_inventing_pairs() {
         let query = LogiConnServerQueryFrame {
-            can_be_client: true,
-            can_be_server: Some(true),
+            can_be_server: true,
+            can_be_client: Some(true),
             ..Default::default()
         };
         for peer in [None, Some(&query)] {
@@ -629,8 +701,8 @@ mod native_config_tests {
             .expect("仅支持 GO 建组时应构造 server-only 查询帧")
             .server_query
             .unwrap();
-        assert!(!query.can_be_client);
-        assert_eq!(query.can_be_server, Some(true));
+        assert!(!query.can_be_client_enabled());
+        assert!(query.can_be_server);
         let role = &query.p2p_role_pair.unwrap().role_pairs[0];
         assert!(!role.can_be_client);
         assert!(role.can_be_server);

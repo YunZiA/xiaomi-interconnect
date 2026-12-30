@@ -399,3 +399,25 @@ fn compatible_socket_negotiates_smaller_mtu_and_fragments_stream_packets_within_
         .unwrap();
     server_thread.join().unwrap();
 }
+
+/// 规范 §2 的电脑兼容样本：偏移 7 为 TLV 总长 21，偏移 14..=15 为证书类型 4。
+#[test]
+fn golden_channel_user_info_system_data_wire_layout() {
+    let client = ChannelRpcClient::new();
+    let encoded = client.connection_private_data("com.milink.service", 1, 2);
+    let decoded = ChannelUserInfo::decode(encoded.as_slice()).expect("decode ChannelUserInfo");
+
+    let sys = &decoded.system_data;
+    assert_eq!(sys.len(), 29, "SystemData 必须恒为 8 字节头 + 21 字节体 = 29 字节");
+    assert_eq!(&sys[0..=1], &[0x01, 0x00], "SystemData header version 必须为 1");
+    assert_eq!(&sys[2..=3], &[0xFF, 0xFF], "SystemData magic 必须为 0xFFFF");
+    assert_eq!(
+        &sys[4..=7],
+        &[0x00, 0x00, 0x00, 0x15],
+        "偏移 4..=7 必须是 TLV 载荷总长 0x15 (21)，严禁错改成 0x04"
+    );
+    assert_eq!(&sys[8..=9], &[0x00, 0x03], "TLV Tag 必须为 0x0003 (DeviceType)");
+    assert_eq!(&sys[14..=15], &[0x00, 0x04], "偏移 14..=15 必须是 PC 设备类型 0x0004");
+    assert_eq!(sys[18], 0xFF, "偏移 18 能力掩码必须为 0xFF");
+    assert_eq!(&sys[21..=28], &[0x06, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01]);
+}

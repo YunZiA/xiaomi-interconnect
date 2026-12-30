@@ -43,7 +43,9 @@ impl RecentAttempts {
 }
 
 #[derive(Default)]
-pub(super) struct ReceiverAttempts {
+pub(super) struct ReceiverAttempts(Vec<IdentityAttempts>);
+
+struct IdentityAttempts {
     engine: std::sync::Weak<interconnect_core::sdk::InterconnectEngine>,
     attempts: RecentAttempts,
 }
@@ -52,14 +54,21 @@ impl crate::runtime::Runtime {
     /// 主身份和局域网接收端分别建立同账号会话。只使用本轮发现的移动端地址，
     /// 不将主身份的持久化路由、认证别名或蓝牙记录复制到接收端。
     pub(super) fn connect_lan_receiver(&self, state: &mut ReceiverAttempts) {
-        use interconnect_core::sdk::host_adapter::HostAdapter;
-        let Some(engine) = self.lan_receiver.engine() else { return };
-        let owner = std::sync::Arc::downgrade(&engine);
-        if !state.engine.ptr_eq(&owner) {
-            state.engine = owner;
-            state.attempts = RecentAttempts::default();
+        let mut engines = self.identities.active_engines();
+        engines.extend(self.lan_receiver.engine());
+        let mut previous = std::mem::take(&mut state.0);
+        for engine in engines {
+            let owner = std::sync::Arc::downgrade(&engine);
+            let mut attempts = previous.iter().position(|s| s.engine.ptr_eq(&owner))
+                .map(|index| previous.swap_remove(index).attempts)
+                .unwrap_or_default();
+            self.connect_identity_peers(&engine, &mut attempts);
+            state.0.push(IdentityAttempts { engine: owner, attempts });
         }
-        let attempts = &mut state.attempts;
+    }
+
+    fn connect_identity_peers(&self, engine: &interconnect_core::sdk::InterconnectEngine, attempts: &mut RecentAttempts) {
+        use interconnect_core::sdk::host_adapter::HostAdapter;
         let snapshot = engine.snapshot();
         if !snapshot.wlan_connect_ready || self.p2p_policy.is_p2p_handshaking() { return; }
         let Some(account) = self.sdk_host.snapshot().account else { return };

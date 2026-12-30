@@ -140,12 +140,6 @@ pub struct MirrorCastPeerSession {
     /// 仅记录当前逻辑线路已退出且不再被任何屏幕引用的非零会话标识。
     #[serde(skip)]
     pub(super) retired_sessions: VecDeque<u64>,
-    /// 最近处理的官方 `StatusEvent` 会话号，避免同一鉴权响应重复触发验证动作。
-    #[serde(skip)]
-    pub(super) last_trust_status_session: Option<u64>,
-    /// 当前锁屏周期是否已发送 `VerifyAction`，收到未锁屏状态或重置信令租约时复位。
-    #[serde(skip)]
-    pub(super) trust_verify_pending_for_lock: bool,
     /// 当前是否将镜像音频流转到电脑端播放（`true` = 电脑发声，`false` = 手机扬声器发声）。
     #[serde(default = "default_audio_to_sink_true")]
     pub audio_to_sink: bool,
@@ -174,8 +168,6 @@ impl Default for MirrorCastPeerSession {
             used_offers: Vec::new(),
             signaling_lease: None,
             retired_sessions: VecDeque::new(),
-            last_trust_status_session: None,
-            trust_verify_pending_for_lock: false,
             audio_to_sink: true,
             volume_value: None,
         }
@@ -270,8 +262,6 @@ impl MirrorCastPeerSession {
         self.auth_by_session.clear();
         self.used_offers.clear();
         self.retired_sessions.clear();
-        self.last_trust_status_session = None;
-        self.trust_verify_pending_for_lock = false;
         self.screens.clear();
         self.relays = Default::default();
     }

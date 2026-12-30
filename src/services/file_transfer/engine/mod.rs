@@ -13,6 +13,7 @@ mod outbound_kcp;
 mod outbound_native;
 mod outbound_negotiated;
 
+use crate::host::device_profile::DeviceMode;
 use crate::host::lock_policy::{CacheMutex, CriticalMutex, CriticalRwLock, LatchMutex};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -179,8 +180,10 @@ pub struct FileTransferEngine {
     pub(super) pc_thumbnails: CacheMutex<HashMap<String, Vec<u8>>>,
     /// 是否允许接收外部 MiShare 入站连接（受跨设备流转总开关控制）。
     inbound_enabled: std::sync::atomic::AtomicBool,
-    /// 允许旧版 Express 兼容入口。关闭时仍可在已认证的 WLAN 通道内协商一次性数据连接。
-    pub(super) express_enabled: std::sync::atomic::AtomicBool,
+    /// 仅记录主身份的设备类型。副身份共享任务引擎，但使用独立的收发处理器。
+    device_type: std::sync::atomic::AtomicU32,
+    /// 主身份的收发权限必须一起切换。副身份的权限随其 SDK 注册表一起撤销。
+    primary_routing: std::sync::atomic::AtomicU8,
     /// 与投屏与主网保护共用的闭环速率与入站反压协调器。
     rate_coordinator: LatchMutex<Option<Arc<interconnect_core::sdk::TransferRateCoordinator>>>,
 }
@@ -274,7 +277,8 @@ impl FileTransferEngine {
             pc_tasks: CriticalMutex::new(super::pc_http::PcTaskRegistry::new(), "PC 互传任务表"),
             pc_thumbnails: CacheMutex::new_default("PC 互传缩略图缓存"),
             inbound_enabled: std::sync::atomic::AtomicBool::new(true),
-            express_enabled: std::sync::atomic::AtomicBool::new(true),
+            device_type: std::sync::atomic::AtomicU32::new(DeviceMode::XiaomiPc.device_type()),
+            primary_routing: std::sync::atomic::AtomicU8::new(Self::SEND | Self::RECEIVE),
             rate_coordinator: LatchMutex::new(None),
         }
     }
@@ -294,9 +298,42 @@ impl FileTransferEngine {
         self.rate_coordinator.with(|slot| slot.clone())
     }
 
-    /// 只控制兼容入口，保留认证后的 KCP 文件流。
+    /// 身份切换由宿主在旧代次停机后提交，一次更新全部兼容入口的准入策略。
+    pub(crate) fn set_device_mode(&self, mode: DeviceMode) {
+        self.device_type.store(mode.device_type(), std::sync::atomic::Ordering::Release);
+    }
+
+    const SEND: u8 = 1;
+    const RECEIVE: u8 = 2;
+
+    /// 仅限制主身份的 SDK 和旧协议入口。共享接收总开关仍同时作用于两个身份。
+    pub(crate) fn set_primary_routing(&self, send: bool, receive: bool) {
+        let routing = (if send { Self::SEND } else { 0 })
+            | (if receive { Self::RECEIVE } else { 0 });
+        self.primary_routing.store(routing, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) fn primary_send_enabled(&self) -> bool {
+        self.primary_routing.load(std::sync::atomic::Ordering::Acquire) & Self::SEND != 0
+    }
+
+    pub(super) fn primary_receive_enabled(&self) -> bool {
+        self.primary_routing.load(std::sync::atomic::Ordering::Acquire) & Self::RECEIVE != 0
+    }
+
+    pub(super) fn same_account_wlan_only(&self) -> bool {
+        self.device_type.load(std::sync::atomic::Ordering::Acquire) == DeviceMode::OtherPc.device_type()
+    }
+
+    pub(super) fn express_enabled(&self) -> bool {
+        let kind = self.device_type.load(std::sync::atomic::Ordering::Acquire);
+        kind == DeviceMode::XiaomiPc.device_type() || kind == DeviceMode::XiaomiPad.device_type()
+    }
+
+    /// 测试对端可模拟旧版 Express 握手或已认证 WLAN 内的一次性端口协商。
+    #[cfg(test)]
     pub(crate) fn set_express_enabled(&self, enabled: bool) {
-        self.express_enabled.store(enabled, std::sync::atomic::Ordering::Release);
+        self.set_device_mode(if enabled { DeviceMode::XiaomiPc } else { DeviceMode::MacBook });
     }
 
     /// 设置是否允许接收 MiShare 入站文件传输。

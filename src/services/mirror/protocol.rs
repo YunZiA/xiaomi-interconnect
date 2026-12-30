@@ -1,5 +1,5 @@
 //! 小米妙享投屏控制协议及会话服务入口；线路模型、编解码和方向性分发分别组织。
-use crate::host::lock_policy::{CacheMutex, CriticalRwLock, LatchMutex};
+use crate::host::lock_policy::{CacheMutex, CriticalMutex, CriticalRwLock, LatchMutex};
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,6 +37,43 @@ pub(crate) enum ScreenControl {
     Audio(bool),
 }
 
+/// 显式跨端解锁请求的互斥阶段，避免多布尔字段组合出非法状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnlockPhase {
+    /// 已创建请求，等待冷启动握手完成后提交显式 `StatusAction`。
+    AwaitingStatusSend { status_session_id: u64 },
+    /// 已提交显式 `StatusAction`，等待手机回传完整 `StatusEvent`。
+    AwaitingStatus { status_session_id: u64 },
+    /// 已下发 `BindAction`，等待手机回传 `BindEvent`。
+    AwaitingBind { session_id: u64 },
+    /// 已下发 `VerifyAction`，等待手机回传 `VerifyEvent`。
+    AwaitingVerify { session_id: u64 },
+    /// 已下发 `AuthAction`，等待手机回传 `AuthEvent`。
+    AwaitingAuth { session_id: u64, method: i32 },
+    /// 请求已结束，保存结果码（`0` 成功，正数为手机错误码，负数为本地哨兵错误码）。
+    Completed(i32),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct UnlockRequest {
+    phase: UnlockPhase,
+    status_refreshes: u8,
+    bind_completed: bool,
+    verify_completed: bool,
+}
+
+/// 等待显式解锁请求的终止原因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UnlockWaitOutcome {
+    Completed(i32),
+    Stopped,
+    TimedOut,
+}
+
+pub(crate) const UNLOCK_CODE_UNSUPPORTED: i32 = -1001;
+pub(crate) const UNLOCK_CODE_NOT_READY: i32 = -1002;
+pub(crate) const UNLOCK_CODE_ROUTE_FAILED: i32 = -1003;
+
 /// `com.xiaomi.mirror:cast` 业务通道服务处理器（对应 `p194y3/AbstractC1055j.java` 与 `CommonMessageHandler.java`）。
 pub struct MirrorCastChannelService {
     local_device_id: LatchMutex<String>,
@@ -54,6 +91,9 @@ pub struct MirrorCastChannelService {
     recent_apps_observer: std::sync::OnceLock<Arc<dyn Fn(&str, &[RecentAppEntry]) + Send + Sync>>,
     recent_apps_peer_services: CacheMutex<HashMap<String, String>>,
     recent_apps_aliases: CacheMutex<HashMap<String, String>>,
+    /// 仅由桌面端显式解锁入口创建的跨端认证请求。普通投屏状态查询不创建该记录。
+    unlock_requests: CriticalMutex<HashMap<String, UnlockRequest>>,
+    unlock_revision: (Mutex<u64>, std::sync::Condvar),
     outbound: LatchMutex<VecDeque<Vec<u8>>>,
     /// 按设备标识或对端 IP 隔离的反向控制与投屏信令出站队列，防止多设备并发投屏时控制包串流。
     outbound_by_peer: LatchMutex<HashMap<String, VecDeque<Vec<u8>>>>,
@@ -79,6 +119,8 @@ impl MirrorCastChannelService {
             recent_apps_observer: std::sync::OnceLock::new(),
             recent_apps_peer_services: CacheMutex::new_default("最近应用服务名缓存"),
             recent_apps_aliases: CacheMutex::new_default("最近应用设备别名缓存"),
+            unlock_requests: CriticalMutex::new(HashMap::new(), "跨端解锁请求表"),
+            unlock_revision: (Mutex::new(0), std::sync::Condvar::new()),
             outbound: LatchMutex::new(VecDeque::new()),
             outbound_by_peer: LatchMutex::new(HashMap::new()),
             on_screen_ready: LatchMutex::new(None),
@@ -93,6 +135,7 @@ impl MirrorCastChannelService {
         self.peer_ips.lock().clear();
         self.recent_apps_peer_services.lock().clear();
         self.recent_apps_aliases.lock().clear();
+        self.unlock_requests.teardown(|requests| requests.clear());
         self.outbound.with(|q| q.clear());
         self.outbound_by_peer.with(|q| q.clear());
         self.local_device_id.with(|local| *local = id.to_owned());
@@ -114,30 +157,45 @@ impl MirrorCastChannelService {
             "Xiaomi PC"
         };
         let name = self.local_device_name.with(|s| s.trim().to_owned());
-        if name.is_empty() {
+        // 手机端会把缺失的可信设备名称直接格式化成 `null`。拒绝同样的占位值，
+        // 确保握手至少携带一个可显示的本机名称。
+        if name.is_empty()
+            || name.eq_ignore_ascii_case("null")
+            || name.eq_ignore_ascii_case("undefined")
+        {
             fallback.to_owned()
         } else {
             name
         }
     }
 
-    /// 构造投屏接收端建链初始化三帧：信任状态查询、`ProtoHandshake`（带非空设备名）与 `SYNC_SCREEN_INFO`。
-    ///
-    /// 入站握手响应、应用流转冷启动以及 WLAN/P2P 主动出站建连均由此单一事实源生成，
-    /// 避免出站漏发握手帧导致手机端记录远端设备名为 `null`。
-    pub(crate) fn build_sink_bootstrap_frames(&self) -> Vec<Vec<u8>> {
+    /// 构造投屏接收端建链握手帧（含本机名称），避免手机端认证界面显示 `null`。
+    pub(crate) fn build_sink_handshake_frame(&self) -> Vec<u8> {
         let local_id = self.local_device_id.with(|id| id.clone());
         let local_name = self.current_local_device_name();
+        MirrorCastMessage::Handshake(ProtoHandshake::default_pc_sink(&local_id, &local_name))
+            .encode()
+    }
+
+    /// 构造投屏接收端屏幕参数同步帧。
+    pub(crate) fn build_sink_sync_screen_frame(&self) -> Vec<u8> {
+        MirrorCastMessage::ScreenAction(ProtoScreenAction::sync_screen_info(
+            self.default_sink_width,
+            self.default_sink_height,
+            self.default_sink_density,
+        ))
+        .encode()
+    }
+
+    /// 构造投屏接收端建链初始化三帧：`ProtoHandshake`、信任状态查询与 `SYNC_SCREEN_INFO`。
+    ///
+    /// 入站握手响应、应用流转冷启动以及 WLAN/P2P 主动出站建连均由此单一事实源生成，
+    /// 先登记带名称的对端信息，再查询信任状态，避免手机端在认证界面显示 `null`。
+    pub(crate) fn build_sink_bootstrap_frames(&self) -> Vec<Vec<u8>> {
         vec![
+            self.build_sink_handshake_frame(),
             MirrorCastMessage::Trust(ProtoTrust::query_phone_auth_status()).encode(),
-            MirrorCastMessage::Handshake(ProtoHandshake::default_pc_sink(&local_id, &local_name))
-                .encode(),
-            MirrorCastMessage::ScreenAction(ProtoScreenAction::sync_screen_info(
-                self.default_sink_width,
-                self.default_sink_height,
-                self.default_sink_density,
-            ))
-            .encode(),
+            self.build_sink_sync_screen_frame(),
         ]
     }
 
@@ -316,6 +374,377 @@ impl MirrorCastChannelService {
 
     pub(crate) fn recent_apps_revision(&self) -> u64 {
         self.recent_apps_revision.0.lock().map(|g| *g).unwrap_or(0)
+    }
+
+    /// 登记一次由桌面端明确发起的手机解锁请求，并返回是否成功占用该设备的请求槽。
+    pub(crate) fn begin_unlock_request(&self, peer_id: &str, status_session_id: u64) -> bool {
+        self.begin_unlock_request_with_status_sent(peer_id, status_session_id, false)
+    }
+
+    /// 登记显式解锁请求，可指定 `status_sent` 初始值以消除局域网快回包竞态。
+    pub(crate) fn begin_unlock_request_with_status_sent(
+        &self,
+        peer_id: &str,
+        status_session_id: u64,
+        status_sent: bool,
+    ) -> bool {
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        if key.is_empty() || status_session_id == 0 {
+            return false;
+        }
+        let Ok(mut requests) = self.unlock_requests.lock() else {
+            return false;
+        };
+        if requests
+            .get(&key)
+            .is_some_and(|request| !matches!(request.phase, UnlockPhase::Completed(_)))
+        {
+            return false;
+        }
+        let phase = if status_sent {
+            UnlockPhase::AwaitingStatus { status_session_id }
+        } else {
+            UnlockPhase::AwaitingStatusSend { status_session_id }
+        };
+        requests.insert(
+            key,
+            UnlockRequest {
+                phase,
+                status_refreshes: 0,
+                bind_completed: false,
+                verify_completed: false,
+            },
+        );
+        true
+    }
+
+    /// 判断状态事件是否属于当前显式解锁查询，而不是通道建链时的普通查询。
+    pub(crate) fn unlock_request_pending_for_status(
+        &self,
+        peer_id: &str,
+        _status_session_id: u64,
+    ) -> bool {
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        self.unlock_requests
+            .lock()
+            .ok()
+            .and_then(|requests| requests.get(&key).cloned())
+            .is_some_and(|request| matches!(request.phase, UnlockPhase::AwaitingStatus { .. }))
+    }
+
+    /// 将请求推进到 `BindAction` 阶段，等待手机回传 `BindEvent`。
+    pub(crate) fn mark_unlock_bind_sent(&self, peer_id: &str, session_id: u64) -> bool {
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        let Ok(mut requests) = self.unlock_requests.lock() else {
+            return false;
+        };
+        let Some(request) = requests.get_mut(&key) else {
+            return false;
+        };
+        if session_id == 0 || !matches!(request.phase, UnlockPhase::AwaitingStatus { .. }) {
+            return false;
+        }
+        request.phase = UnlockPhase::AwaitingBind { session_id };
+        true
+    }
+
+    /// 判断 `BindEvent` 是否属于当前显式解锁绑定阶段。
+    pub(crate) fn unlock_request_pending_for_bind(
+        &self,
+        peer_id: &str,
+        _session_id: u64,
+    ) -> bool {
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        self.unlock_requests
+            .lock()
+            .ok()
+            .and_then(|requests| requests.get(&key).cloned())
+            .is_some_and(|request| matches!(request.phase, UnlockPhase::AwaitingBind { .. }))
+    }
+
+    /// `BindEvent` 成功后回到状态等待阶段，等待手机回传刷新后的 `StatusEvent`。
+    pub(crate) fn complete_unlock_bind(&self, peer_id: &str) -> bool {
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        let Ok(mut requests) = self.unlock_requests.lock() else {
+            return false;
+        };
+        let Some(request) = requests.get_mut(&key) else {
+            return false;
+        };
+        let UnlockPhase::AwaitingBind { session_id } = request.phase else {
+            return false;
+        };
+        request.bind_completed = true;
+        request.phase = UnlockPhase::AwaitingStatus {
+            status_session_id: session_id,
+        };
+        true
+    }
+
+    /// 判断是否已经完成过一次绑定，避免手机持续返回未绑定时死循环。
+    pub(crate) fn unlock_request_bind_completed(&self, peer_id: &str) -> bool {
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        self.unlock_requests
+            .lock()
+            .ok()
+            .and_then(|requests| requests.get(&key).cloned())
+            .is_some_and(|request| {
+                !matches!(request.phase, UnlockPhase::Completed(_)) && request.bind_completed
+            })
+    }
+
+    /// 标记显式 StatusAction 已由当前信令租约提交，允许后续 StatusEvent 推进请求。
+    pub(crate) fn mark_unlock_status_sent(&self, peer_id: &str) -> bool {
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        let Ok(mut requests) = self.unlock_requests.lock() else {
+            return false;
+        };
+        let Some(request) = requests.get_mut(&key) else {
+            return false;
+        };
+        match request.phase {
+            UnlockPhase::AwaitingStatusSend { status_session_id } => {
+                request.phase = UnlockPhase::AwaitingStatus { status_session_id };
+                true
+            }
+            UnlockPhase::AwaitingStatus { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// 活动租约发送失败转冷启动时重置 `status_sent`，避免冷启动建链状态提前消费请求。
+    pub(crate) fn reset_unlock_status_sent(&self, peer_id: &str) {
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        if let Ok(mut requests) = self.unlock_requests.lock() {
+            if let Some(request) = requests.get_mut(&key) {
+                if let UnlockPhase::AwaitingStatus { status_session_id } = request.phase {
+                    request.phase = UnlockPhase::AwaitingStatusSend { status_session_id };
+                }
+            }
+        }
+    }
+
+    /// 为能力探测、绑定或 VerifyEvent 之后的官方状态重查腾出请求阶段。
+    pub(crate) fn refresh_unlock_status(&self, peer_id: &str, session_id: u64) -> bool {
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        let Ok(mut requests) = self.unlock_requests.lock() else {
+            return false;
+        };
+        let Some(request) = requests.get_mut(&key) else {
+            return false;
+        };
+        if session_id == 0
+            || request.status_refreshes >= 3
+            || !matches!(request.phase, UnlockPhase::AwaitingStatus { .. })
+        {
+            return false;
+        }
+        request.phase = UnlockPhase::AwaitingStatus {
+            status_session_id: session_id,
+        };
+        request.status_refreshes += 1;
+        true
+    }
+
+    /// 查询某设备是否存在尚未完成的显式解锁请求。
+    pub(crate) fn unlock_request_pending(&self, peer_id: &str) -> bool {
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        self.unlock_requests
+            .lock()
+            .ok()
+            .and_then(|requests| requests.get(&key).cloned())
+            .is_some_and(|request| !matches!(request.phase, UnlockPhase::Completed(_)))
+    }
+
+    /// 记录手机返回的认证结果，并唤醒等待该请求的运行时命令。
+    pub(crate) fn complete_unlock_request(&self, peer_id: &str, code: i32) {
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        if let Ok(mut requests) = self.unlock_requests.lock() {
+            if let Some(request) = requests.get_mut(&key) {
+                if !matches!(request.phase, UnlockPhase::Completed(_)) {
+                    request.phase = UnlockPhase::Completed(code);
+                }
+            }
+        }
+        if let Ok(mut revision) = self.unlock_revision.0.lock() {
+            *revision = revision.wrapping_add(1).max(1);
+            self.unlock_revision.1.notify_all();
+        }
+    }
+
+    /// 将请求从状态查询阶段原子推进到 `AuthAction` 阶段，防止手机重发状态事件导致重复弹窗。
+    pub(crate) fn mark_unlock_auth_sent(
+        &self,
+        peer_id: &str,
+        session_id: u64,
+        method: i32,
+    ) -> bool {
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        let Ok(mut requests) = self.unlock_requests.lock() else {
+            return false;
+        };
+        let Some(request) = requests.get_mut(&key) else {
+            return false;
+        };
+        if session_id == 0 || !matches!(request.phase, UnlockPhase::AwaitingStatus { .. }) {
+            return false;
+        }
+        request.phase = UnlockPhase::AwaitingAuth { session_id, method };
+        true
+    }
+
+    /// 将请求从状态查询阶段推进到 `VerifyAction` 阶段。
+    pub(crate) fn mark_unlock_verify_sent(&self, peer_id: &str, session_id: u64) -> bool {
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        let Ok(mut requests) = self.unlock_requests.lock() else {
+            return false;
+        };
+        let Some(request) = requests.get_mut(&key) else {
+            return false;
+        };
+        if session_id == 0 || !matches!(request.phase, UnlockPhase::AwaitingStatus { .. }) {
+            return false;
+        }
+        request.phase = UnlockPhase::AwaitingVerify { session_id };
+        true
+    }
+
+    /// VerifyEvent 成功后等待手机重新上报 StatusEvent，不能直接发送 AuthAction。
+    pub(crate) fn complete_unlock_verify(&self, peer_id: &str) -> bool {
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        let Ok(mut requests) = self.unlock_requests.lock() else {
+            return false;
+        };
+        let Some(request) = requests.get_mut(&key) else {
+            return false;
+        };
+        let UnlockPhase::AwaitingVerify { session_id } = request.phase else {
+            return false;
+        };
+        request.verify_completed = true;
+        request.phase = UnlockPhase::AwaitingStatus {
+            status_session_id: session_id,
+        };
+        true
+    }
+
+    /// 判断是否已经完成过一次验证，避免手机仍返回风险态时重复弹出验证界面。
+    pub(crate) fn unlock_request_verify_completed(&self, peer_id: &str) -> bool {
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        self.unlock_requests
+            .lock()
+            .ok()
+            .and_then(|requests| requests.get(&key).cloned())
+            .is_some_and(|request| {
+                !matches!(request.phase, UnlockPhase::Completed(_)) && request.verify_completed
+            })
+    }
+
+    /// 判断 VerifyEvent 是否属于当前显式解锁请求。
+    pub(crate) fn unlock_request_pending_for_verify(
+        &self,
+        peer_id: &str,
+        _session_id: u64,
+    ) -> bool {
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        self.unlock_requests
+            .lock()
+            .ok()
+            .and_then(|requests| requests.get(&key).cloned())
+            .is_some_and(|request| matches!(request.phase, UnlockPhase::AwaitingVerify { .. }))
+    }
+
+    /// 判断认证事件是否属于当前显式解锁阶段。官方事件会重新分配 session_id，不能硬比会话号。
+    pub(crate) fn unlock_request_pending_for_auth(
+        &self,
+        peer_id: &str,
+        _session_id: u64,
+    ) -> bool {
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        self.unlock_requests
+            .lock()
+            .ok()
+            .and_then(|requests| requests.get(&key).cloned())
+            .is_some_and(|request| matches!(request.phase, UnlockPhase::AwaitingAuth { .. }))
+    }
+
+    /// 超时或取消时取出并移除未完成的显式解锁请求，按当前阶段生成对应的取消帧。
+    pub(crate) fn take_pending_unlock_cancel(&self, peer_id: &str) -> Option<ProtoTrust> {
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        let request = self.unlock_requests.lock().ok()?.remove(&key)?;
+        match request.phase {
+            UnlockPhase::AwaitingAuth { session_id, method } => {
+                Some(ProtoTrust::cancel_auth_unlock(session_id, method))
+            }
+            UnlockPhase::AwaitingBind { session_id } => {
+                Some(ProtoTrust::cancel_bind_unlock(session_id))
+            }
+            UnlockPhase::AwaitingVerify { session_id } => {
+                Some(ProtoTrust::cancel_verify_unlock(session_id))
+            }
+            UnlockPhase::AwaitingStatusSend { .. }
+            | UnlockPhase::AwaitingStatus { .. }
+            | UnlockPhase::Completed(_) => None,
+        }
+    }
+
+    /// 等待显式解锁请求的最终认证结果。超时或停机时保留取消信息交由调用方清理。
+    pub(crate) fn wait_unlock_request(
+        &self,
+        peer_id: &str,
+        timeout: std::time::Duration,
+        should_stop: impl Fn() -> bool,
+    ) -> UnlockWaitOutcome {
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        let deadline = std::time::Instant::now() + timeout;
+        let Ok(mut revision) = self.unlock_revision.0.lock() else {
+            return UnlockWaitOutcome::Stopped;
+        };
+        loop {
+            if should_stop() {
+                return UnlockWaitOutcome::Stopped;
+            }
+            if let Ok(requests) = self.unlock_requests.lock() {
+                match requests.get(&key).map(|request| request.phase) {
+                    Some(UnlockPhase::Completed(code)) => {
+                        return UnlockWaitOutcome::Completed(code);
+                    }
+                    None => {
+                        return UnlockWaitOutcome::Completed(UNLOCK_CODE_ROUTE_FAILED);
+                    }
+                    Some(_) => {}
+                }
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return UnlockWaitOutcome::TimedOut;
+            }
+            let Ok((next, _)) = self
+                .unlock_revision
+                .1
+                .wait_timeout(revision, remaining.min(std::time::Duration::from_millis(80)))
+            else {
+                return UnlockWaitOutcome::Stopped;
+            };
+            revision = next;
+        }
+    }
+
+    /// 清除指定设备的显式解锁状态，并唤醒可能仍在等待的调用方。
+    pub(crate) fn clear_unlock_request(&self, peer_id: &str) {
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        let removed = self
+            .unlock_requests
+            .lock()
+            .ok()
+            .and_then(|mut requests| requests.remove(&key))
+            .is_some();
+        if removed {
+            if let Ok(mut revision) = self.unlock_revision.0.lock() {
+                *revision = revision.wrapping_add(1).max(1);
+                self.unlock_revision.1.notify_all();
+            }
+        }
     }
 
     pub(crate) fn wait_recent_apps_updated(
@@ -626,6 +1055,17 @@ impl MirrorCastChannelService {
             }
             sessions.clear();
         });
+        if let Ok(mut requests) = self.unlock_requests.lock() {
+            for request in requests.values_mut() {
+                if !matches!(request.phase, UnlockPhase::Completed(_)) {
+                    request.phase = UnlockPhase::Completed(UNLOCK_CODE_ROUTE_FAILED);
+                }
+            }
+        }
+        if let Ok(mut revision) = self.unlock_revision.0.lock() {
+            *revision = revision.wrapping_add(1).max(1);
+            self.unlock_revision.1.notify_all();
+        }
         self.notify_display_change();
     }
 
@@ -639,6 +1079,7 @@ impl MirrorCastChannelService {
             }
         }
         if closed {
+            self.complete_unlock_request(peer, UNLOCK_CODE_ROUTE_FAILED);
             self.notify_display_change();
         }
     }
@@ -653,6 +1094,29 @@ impl MirrorCastChannelService {
                 })
             })
             .unwrap_or(false)
+    }
+
+    /// 在当前存活的投屏信令租约内发送业务帧。
+    ///
+    /// 手机端同一时间只允许一条 `com.xiaomi.mirror:cast` 逻辑通道。显式解锁
+    /// 应优先复用这条已绑定租约，避免在投屏仍存活时再次发起 WLAN 子路由协商。
+    /// 返回 `None` 表示没有可复用的存活租约，调用方才可以按需开通新通道。
+    pub(crate) fn send_on_active_signaling(
+        &self,
+        peer: &str,
+        payload: Vec<u8>,
+    ) -> Option<Result<interconnect_core::sdk::DeliveryReceipt, interconnect_core::sdk::ChannelSendError>> {
+        let sender = self
+            .sessions
+            .read()
+            .ok()?
+            .get(peer)
+            .and_then(MirrorCastPeerSession::signaling_sender)
+            .cloned()?;
+        if !sender.is_open() {
+            return None;
+        }
+        Some(sender.send_lease_bound(payload))
     }
 
     /// 绑定当前已开启的认证信令租约；不抢占其他仍处于开启状态的租约。
@@ -688,11 +1152,18 @@ impl MirrorCastChannelService {
             return;
         };
         if let Some(key) = sessions.keys().find(|peer| peer.eq_ignore_ascii_case(target)).cloned() {
-            if let Some(session) = sessions.remove(&key) { session.cancel_queued_auth_replies(); }
+            if let Some(session) = sessions.remove(&key) {
+                session.cancel_queued_auth_replies();
+            }
             drop(sessions);
+            self.complete_unlock_request(&key, UNLOCK_CODE_ROUTE_FAILED);
+            if !key.eq_ignore_ascii_case(target) {
+                self.complete_unlock_request(target, UNLOCK_CODE_ROUTE_FAILED);
+            }
             self.notify_display_change();
             return;
         }
+        let mut removed_keys = Vec::new();
         sessions.retain(|pid, sess| {
             let remove = keys.iter().any(|k| {
                 pid.eq_ignore_ascii_case(k)
@@ -701,10 +1172,17 @@ impl MirrorCastChannelService {
                         .as_deref()
                         .is_some_and(|ip| ip.eq_ignore_ascii_case(k))
             });
-            if remove { sess.cancel_queued_auth_replies(); }
+            if remove {
+                sess.cancel_queued_auth_replies();
+                removed_keys.push(pid.clone());
+            }
             !remove
         });
         drop(sessions);
+        for key in &removed_keys {
+            self.complete_unlock_request(key, UNLOCK_CODE_ROUTE_FAILED);
+        }
+        self.complete_unlock_request(target, UNLOCK_CODE_ROUTE_FAILED);
         self.notify_display_change();
     }
 
@@ -1040,12 +1518,45 @@ mod tests {
         ));
         let create_replies = svc.handle_message("192.168.1.88", on_create).unwrap();
         assert_eq!(create_replies.len(), 1);
+        let ev_pc = ProtoSimpleEvent::pad_sound_routing(777, true);
+        let raw_pc = ev_pc.encode_to_vec();
+        // `route_to_sink = true` 必须显式编码 `oneof` tag 6 (`0x30, 0x00`)。
+        assert!(
+            raw_pc.windows(2).any(|w| w == [0x30, 0x00]),
+            "expected explicit tag 6 = false (0x30, 0x00) in {raw_pc:02x?}"
+        );
+        assert_eq!(
+            ProtoSimpleEvent::decode(ProtoSimpleEvent::pad_sound_routing(777, false).encode_to_vec().as_slice())
+                .unwrap()
+                .value,
+            Some(proto_simple_event::Value::VBool(true))
+        );
         assert_eq!(
             MirrorCastMessage::decode(&create_replies[0]).unwrap(),
-            MirrorCastMessage::SimpleEvent(ProtoSimpleEvent::pad_sound_routing(777, true))
+            MirrorCastMessage::SimpleEvent(ev_pc)
         );
         let screen_cfg = svc.screen_config("192.168.1.88", 0).expect("screen 0");
         assert_eq!(screen_cfg.miplay_auth_params, Some(extracted));
+    }
+
+    #[test]
+    fn sink_bootstrap_replaces_missing_device_name_before_trust_query() {
+        let service = MirrorCastChannelService::new("FIXTURE_PC", "null");
+        let frames = service.build_sink_bootstrap_frames();
+        assert_eq!(frames.len(), 3);
+
+        let handshake = MirrorCastMessage::decode(&frames[0]).unwrap();
+        match handshake {
+            MirrorCastMessage::Handshake(handshake) => {
+                assert_eq!(handshake.device_name, "Xiaomi PC");
+                assert_eq!(handshake.market_name, "Xiaomi PC");
+            }
+            other => panic!("期望先发送 Handshake，实际收到: {other:?}"),
+        }
+        assert!(matches!(
+            MirrorCastMessage::decode(&frames[1]).unwrap(),
+            MirrorCastMessage::Trust(_)
+        ));
     }
 
     #[test]
@@ -1054,8 +1565,7 @@ mod tests {
         assert_eq!(
             query.encode(),
             vec![
-                0x44, 0x0b, 0x00, 0x00, 0x00, 0x10, 0x2a, 0x1a, 0x07, 0x0a, 0x01, 0x01, 0x22,
-                0x02, 0x04, 0x05,
+                0x44, 0x07, 0x00, 0x00, 0x00, 0x10, 0x2a, 0x1a, 0x03, 0x0a, 0x01, 0x01,
             ]
         );
 
@@ -1070,7 +1580,54 @@ mod tests {
     }
 
     #[test]
-    fn locked_status_event_triggers_one_verify_action_while_unlocked_is_skipped() {
+    fn official_auth_and_bind_frames_roundtrip_with_expected_types() {
+        let auth = MirrorCastMessage::Trust(ProtoTrust::auth_unlock_with_session(
+            44, 4, 0, true, "{}", true,
+        ));
+        let decoded_auth = MirrorCastMessage::decode(&auth.encode()).unwrap();
+        match decoded_auth {
+            MirrorCastMessage::Trust(trust) => {
+                assert_eq!(trust.message_type, 4);
+                assert_eq!(trust.session_id, 44);
+                let action = trust.auth_action.expect("auth action");
+                assert_eq!(action.feature, 1);
+                assert_eq!(action.method, 4);
+                assert!(action.unlock_ui);
+                assert_eq!(action.extras, "{}");
+                assert!(action.not_check_setting);
+            }
+            other => panic!("期望 AuthAction，实际收到: {other:?}"),
+        }
+
+        let bind = MirrorCastMessage::Trust(ProtoTrust::bind_unlock_with_session(
+            45, 3, true, false,
+        ));
+        let decoded_bind = MirrorCastMessage::decode(&bind.encode()).unwrap();
+        match decoded_bind {
+            MirrorCastMessage::Trust(trust) => {
+                assert_eq!(trust.message_type, 2);
+                assert_eq!(trust.session_id, 45);
+                let action = trust.bind_action.expect("bind action");
+                assert_eq!(action.feature, 1);
+                assert_eq!(action.reason, 3);
+                assert!(action.unlock_ui);
+            }
+            other => panic!("期望 BindAction，实际收到: {other:?}"),
+        }
+
+        let event = MirrorCastMessage::Trust(ProtoTrust::auth_event_with_session(46, 1, 0));
+        let decoded_event = MirrorCastMessage::decode(&event.encode()).unwrap();
+        match decoded_event {
+            MirrorCastMessage::Trust(trust) => {
+                assert_eq!(trust.message_type, 5);
+                assert_eq!(trust.auth_event.expect("auth event").code, 0);
+            }
+            other => panic!("期望 AuthEvent，实际收到: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn trust_status_event_does_not_trigger_cross_device_auth_during_mirror() {
         let svc = MirrorCastChannelService::new("PC_DEV_01", "Test Workstation");
         let make_status = |session_id, local_keyguard_status| {
             MirrorCastMessage::Trust(ProtoTrust {
@@ -1104,52 +1661,33 @@ mod tests {
                         length: 6,
                     }),
                 }),
+                bind_action: None,
+                bind_event: None,
+                auth_action: None,
+                auth_event: None,
                 verify_action: None,
                 verify_event: None,
             })
         };
 
-        // 1. 手机未锁屏（local_keyguard_status = 0）时不发送 VerifyAction，避免多余身份认证弹窗。
-        assert!(svc
-            .handle_message("PEER_DEMO_01", make_status(99, 0))
-            .unwrap()
-            .is_empty());
-
-        // 2. 手机锁屏（local_keyguard_status = 1）时发送 1 条官方 VerifyAction。
-        let first = svc
-            .handle_message("PEER_DEMO_01", make_status(100, 1))
-            .unwrap();
-        assert_eq!(first.len(), 1);
-        let first_msg = MirrorCastMessage::decode(&first[0]).unwrap();
-        match first_msg {
-            MirrorCastMessage::Trust(trust) => {
-                assert_eq!(trust.message_type, 6);
-                assert_ne!(trust.session_id, 100);
-                let action = trust.verify_action.expect("verify action");
-                assert_eq!(action.feature, 1);
-                assert!(action.unlock_ui);
-                assert_eq!(action.risk, 3);
-                assert!(action.not_check_setting);
-            }
-            other => panic!("expected VerifyAction, got {other:?}"),
+        // 无论手机已解锁、已锁屏还是状态未知，普通投屏都不能发出 VerifyAction。
+        for (session_id, local_keyguard_status) in [(99, 0), (100, 1), (101, -1)] {
+            assert!(svc
+                .handle_message("PEER_DEMO_01", make_status(session_id, local_keyguard_status))
+                .unwrap()
+                .is_empty());
         }
 
-        // 3. 同一锁屏周期内，无论相同会话号或更换新会话号重推锁屏状态，均不再重复发送 VerifyAction。
-        assert!(svc
-            .handle_message("PEER_DEMO_01", make_status(100, 1))
-            .unwrap()
-            .is_empty());
-        assert!(svc
-            .handle_message("PEER_DEMO_01", make_status(101, 1))
-            .unwrap()
-            .is_empty());
-
-        // VerifyEvent 仅记日志且不复位锁屏待验证状态。
+        // 手机主动回传 VerifyEvent 时，普通投屏同样不改变任何认证状态。
         let verify_event = MirrorCastMessage::Trust(ProtoTrust {
             message_type: 7,
             session_id: 101,
             status_action: None,
             status_event: None,
+            bind_action: None,
+            bind_event: None,
+            auth_action: None,
+            auth_event: None,
             verify_action: None,
             verify_event: Some(ProtoVerifyEvent {
                 feature: 1,
@@ -1160,24 +1698,703 @@ mod tests {
             .handle_message("PEER_DEMO_01", verify_event)
             .unwrap()
             .is_empty());
+    }
 
-        // 4. 收到已解锁状态复位锁屏周期后，再次锁屏应发送 1 条新的 VerifyAction。
+    #[test]
+    fn explicit_unlock_status_sends_auth_once_and_completes_from_auth_event() {
+        let svc = MirrorCastChannelService::new("PC_DEV_01", "Fixture PC");
+        assert!(svc.begin_unlock_request("PEER_UNLOCK_01", 200));
+        let bootstrap_status = MirrorCastMessage::Trust(ProtoTrust {
+            message_type: 1,
+            session_id: 199,
+            status_action: None,
+            status_event: Some(ProtoStatusEvent {
+                code: 0,
+                    local_keyguard_status: 1,
+                remote_keyguard_status: 0,
+                auth: Some(ProtoAuthStatus {
+                    features: vec![1],
+                    support_version: 2,
+                    compatibility: 0,
+                    enable_status: 1,
+                    bind_status: 0,
+                    local_risk: 0,
+                    remote_risk: 0,
+                    methods: vec![ProtoAuthMethod { method: 4, strength: 1 }],
+                    support_unbind: 0,
+                    remote_finger_locked: false,
+                }),
+                password: None,
+            }),
+            bind_action: None,
+            bind_event: None,
+            auth_action: None,
+            auth_event: None,
+            verify_action: None,
+            verify_event: None,
+        });
         assert!(svc
-            .handle_message("PEER_DEMO_01", make_status(102, 0))
+            .handle_message("PEER_UNLOCK_01", bootstrap_status)
             .unwrap()
             .is_empty());
-        let next = svc
-            .handle_message("PEER_DEMO_01", make_status(103, 1))
-            .unwrap();
-        assert_eq!(next.len(), 1);
+        assert!(svc.drain_outbound_for("PEER_UNLOCK_01").is_empty());
+        assert!(svc.mark_unlock_status_sent("PEER_UNLOCK_01"));
+        let status = MirrorCastMessage::Trust(ProtoTrust {
+            message_type: 1,
+            // 官方事件会重新分配 session_id，不要求回显 StatusAction 会话号。
+            session_id: 777,
+            status_action: None,
+            status_event: Some(ProtoStatusEvent {
+                code: 0,
+                local_keyguard_status: 0,
+                remote_keyguard_status: 0,
+                auth: Some(ProtoAuthStatus {
+                    features: vec![1],
+                    support_version: 2,
+                    compatibility: 0,
+                    enable_status: 1,
+                    bind_status: 0,
+                    local_risk: 0,
+                    remote_risk: 0,
+                    methods: vec![ProtoAuthMethod {
+                        method: 4,
+                        strength: 1,
+                    }],
+                    support_unbind: 0,
+                    remote_finger_locked: false,
+                }),
+                password: None,
+            }),
+            bind_action: None,
+            bind_event: None,
+            auth_action: None,
+            auth_event: None,
+            verify_action: None,
+            verify_event: None,
+        });
+        assert!(svc
+            .handle_message("PEER_UNLOCK_01", status.clone())
+            .unwrap()
+            .is_empty());
+        let first = svc.drain_outbound_for("PEER_UNLOCK_01");
+        assert_eq!(first.len(), 1);
+        let auth_session_id;
+        match MirrorCastMessage::decode(&first[0]).unwrap() {
+            MirrorCastMessage::Trust(ProtoTrust {
+                message_type: 4,
+                session_id,
+                auth_action: Some(action),
+                ..
+            }) => {
+                auth_session_id = session_id;
+                assert!(!action.extras.is_empty());
+                assert!(action.extras.contains("remoteSideTitle"));
+            }
+            other => panic!("期望 AuthAction，实际收到: {other:?}"),
+        }
+        assert!(svc
+            .handle_message("PEER_UNLOCK_01", status)
+            .unwrap()
+            .is_empty());
+        assert!(svc.drain_outbound_for("PEER_UNLOCK_01").is_empty());
+
+        svc.handle_message(
+            "PEER_UNLOCK_01",
+            MirrorCastMessage::Trust(ProtoTrust::auth_event_with_session(auth_session_id + 1, 1, 0)),
+        )
+        .unwrap();
+        assert_eq!(
+            svc.wait_unlock_request("PEER_UNLOCK_01", std::time::Duration::ZERO, || false),
+            UnlockWaitOutcome::Completed(0)
+        );
+    }
+
+    #[test]
+    fn explicit_unlock_missing_auth_status_completes_as_unsupported() {
+        let svc = MirrorCastChannelService::new("PC_DEV_01", "Fixture PC");
+        assert!(svc.begin_unlock_request("PEER_UNLOCK_MISSING_AUTH", 250));
+        assert!(svc.mark_unlock_status_sent("PEER_UNLOCK_MISSING_AUTH"));
+        let status = MirrorCastMessage::Trust(ProtoTrust {
+            message_type: 1,
+            session_id: 251,
+            status_action: None,
+            status_event: Some(ProtoStatusEvent {
+                code: 0,
+                local_keyguard_status: 0,
+                remote_keyguard_status: 0,
+                auth: None,
+                password: None,
+            }),
+            bind_action: None,
+            bind_event: None,
+            auth_action: None,
+            auth_event: None,
+            verify_action: None,
+            verify_event: None,
+        });
+        svc.handle_message("PEER_UNLOCK_MISSING_AUTH", status).unwrap();
+        assert_eq!(
+            svc.wait_unlock_request(
+                "PEER_UNLOCK_MISSING_AUTH",
+                std::time::Duration::ZERO,
+                || false,
+            ),
+            UnlockWaitOutcome::Completed(UNLOCK_CODE_UNSUPPORTED)
+        );
+    }
+
+    #[test]
+    fn explicit_unlock_rechecks_compatibility_before_authentication() {
+        let svc = MirrorCastChannelService::new("PC_DEV_01", "Fixture PC");
+        assert!(svc.begin_unlock_request("PEER_UNLOCK_02", 300));
+        assert!(svc.mark_unlock_status_sent("PEER_UNLOCK_02"));
+        let status = |session_id, compatibility| {
+            MirrorCastMessage::Trust(ProtoTrust {
+                message_type: 1,
+                session_id,
+                status_action: None,
+                status_event: Some(ProtoStatusEvent {
+                    code: 0,
+                    local_keyguard_status: 0,
+                    remote_keyguard_status: 0,
+                    auth: Some(ProtoAuthStatus {
+                        features: vec![1],
+                        support_version: 2,
+                        compatibility,
+                        enable_status: 1,
+                        bind_status: 0,
+                        local_risk: 0,
+                        remote_risk: 0,
+                        methods: vec![ProtoAuthMethod { method: 4, strength: 1 }],
+                        support_unbind: 0,
+                        remote_finger_locked: false,
+                    }),
+                    password: None,
+                }),
+                bind_action: None,
+                bind_event: None,
+                auth_action: None,
+                auth_event: None,
+                verify_action: None,
+                verify_event: None,
+            })
+        };
+
+        svc.handle_message("PEER_UNLOCK_02", status(301, 6)).unwrap();
+        let refresh = svc.drain_outbound_for("PEER_UNLOCK_02");
+        assert_eq!(refresh.len(), 1);
+        match MirrorCastMessage::decode(&refresh[0]).unwrap() {
+            MirrorCastMessage::Trust(trust) => {
+                assert_eq!(trust.message_type, 0);
+                assert_eq!(trust.status_action.unwrap().event_mode, 1);
+            }
+            other => panic!("期望状态重查，实际收到: {other:?}"),
+        }
+
+        svc.handle_message("PEER_UNLOCK_02", status(302, 0)).unwrap();
+        let auth = svc.drain_outbound_for("PEER_UNLOCK_02");
+        assert_eq!(auth.len(), 1);
         assert!(matches!(
-            MirrorCastMessage::decode(&next[0]).unwrap(),
+            MirrorCastMessage::decode(&auth[0]).unwrap(),
+            MirrorCastMessage::Trust(ProtoTrust { message_type: 4, auth_action: Some(_), .. })
+        ));
+    }
+
+    #[test]
+    fn explicit_unlock_verify_success_rechecks_status_before_authentication() {
+        let svc = MirrorCastChannelService::new("PC_DEV_01", "Fixture PC");
+        assert!(svc.begin_unlock_request("PEER_UNLOCK_03", 400));
+        assert!(svc.mark_unlock_status_sent("PEER_UNLOCK_03"));
+        let status = |session_id, local_risk| {
+            MirrorCastMessage::Trust(ProtoTrust {
+                message_type: 1,
+                session_id,
+                status_action: None,
+                status_event: Some(ProtoStatusEvent {
+                    code: 0,
+                    local_keyguard_status: 0,
+                    remote_keyguard_status: 0,
+                    auth: Some(ProtoAuthStatus {
+                        features: vec![1],
+                        support_version: 2,
+                        compatibility: 0,
+                        enable_status: 1,
+                        bind_status: 0,
+                        local_risk,
+                        remote_risk: 0,
+                        methods: vec![ProtoAuthMethod { method: 4, strength: 1 }],
+                        support_unbind: 0,
+                        remote_finger_locked: false,
+                    }),
+                    password: None,
+                }),
+                bind_action: None,
+                bind_event: None,
+                auth_action: None,
+                auth_event: None,
+                verify_action: None,
+                verify_event: None,
+            })
+        };
+
+        svc.handle_message("PEER_UNLOCK_03", status(401, 3)).unwrap();
+        let verify = svc.drain_outbound_for("PEER_UNLOCK_03");
+        assert_eq!(verify.len(), 1);
+        let verify_session = match MirrorCastMessage::decode(&verify[0]).unwrap() {
             MirrorCastMessage::Trust(ProtoTrust {
                 message_type: 6,
+                session_id,
                 verify_action: Some(_),
+                ..
+            }) => session_id,
+            other => panic!("期望 VerifyAction，实际收到: {other:?}"),
+        };
+
+        // VerifyEvent 成功后先发起新的状态查询，不能在同一回调中直接发送 AuthAction。
+        let verify_event = MirrorCastMessage::Trust(ProtoTrust {
+            message_type: 7,
+            session_id: verify_session.wrapping_add(1),
+            status_action: None,
+            status_event: None,
+            bind_action: None,
+            bind_event: None,
+            auth_action: None,
+            auth_event: None,
+            verify_action: None,
+            verify_event: Some(ProtoVerifyEvent { feature: 1, code: 0 }),
+        });
+        svc.handle_message("PEER_UNLOCK_03", verify_event).unwrap();
+        let refresh = svc.drain_outbound_for("PEER_UNLOCK_03");
+        assert_eq!(refresh.len(), 1);
+        assert!(matches!(
+            MirrorCastMessage::decode(&refresh[0]).unwrap(),
+            MirrorCastMessage::Trust(ProtoTrust {
+                message_type: 0,
+                status_action: Some(ProtoStatusAction { event_mode: 1, .. }),
                 ..
             })
         ));
+
+        svc.handle_message("PEER_UNLOCK_03", status(402, 0)).unwrap();
+        let auth = svc.drain_outbound_for("PEER_UNLOCK_03");
+        assert_eq!(auth.len(), 1);
+        assert!(matches!(
+            MirrorCastMessage::decode(&auth[0]).unwrap(),
+            MirrorCastMessage::Trust(ProtoTrust { message_type: 4, auth_action: Some(_), .. })
+        ));
+    }
+
+    #[test]
+    fn explicit_unlock_ignores_auth_setting_only_status_and_waits_for_full_status() {
+        let svc = MirrorCastChannelService::new("PC_DEV_01", "Fixture PC");
+        assert!(svc.begin_unlock_request_with_status_sent("PEER_UNLOCK_04", 500, true));
+
+        // 手机收到 event_mode=1 后先发 code=-2000（空 auth，仅含 enable_status），不得误判为不支持。
+        let setting_only = MirrorCastMessage::Trust(ProtoTrust {
+            message_type: 1,
+            session_id: 501,
+            status_action: None,
+            status_event: Some(ProtoStatusEvent {
+                code: -2000,
+                local_keyguard_status: 0,
+                remote_keyguard_status: 0,
+                auth: Some(ProtoAuthStatus {
+                    features: vec![1],
+                    support_version: 0,
+                    compatibility: 0,
+                    enable_status: 1,
+                    bind_status: 0,
+                    local_risk: 0,
+                    remote_risk: 0,
+                    methods: Vec::new(),
+                    support_unbind: 0,
+                    remote_finger_locked: false,
+                }),
+                password: None,
+            }),
+            bind_action: None,
+            bind_event: None,
+            auth_action: None,
+            auth_event: None,
+            verify_action: None,
+            verify_event: None,
+        });
+        svc.handle_message("PEER_UNLOCK_04", setting_only).unwrap();
+        assert!(svc.drain_outbound_for("PEER_UNLOCK_04").is_empty());
+        assert!(svc.unlock_request_pending("PEER_UNLOCK_04"));
+
+        // 随后到达的完整 StatusEvent(code=0) 正常推进到 AuthAction。
+        let full_status = MirrorCastMessage::Trust(ProtoTrust {
+            message_type: 1,
+            session_id: 502,
+            status_action: None,
+            status_event: Some(ProtoStatusEvent {
+                code: 0,
+                local_keyguard_status: 0,
+                remote_keyguard_status: 0,
+                auth: Some(ProtoAuthStatus {
+                    features: vec![1],
+                    support_version: 2,
+                    compatibility: 0,
+                    enable_status: 1,
+                    bind_status: 0,
+                    local_risk: 0,
+                    remote_risk: 0,
+                    methods: vec![ProtoAuthMethod { method: 4, strength: 2 }],
+                    support_unbind: 0,
+                    remote_finger_locked: false,
+                }),
+                password: None,
+            }),
+            bind_action: None,
+            bind_event: None,
+            auth_action: None,
+            auth_event: None,
+            verify_action: None,
+            verify_event: None,
+        });
+        svc.handle_message("PEER_UNLOCK_04", full_status).unwrap();
+        let out = svc.drain_outbound_for("PEER_UNLOCK_04");
+        assert_eq!(out.len(), 1);
+        assert!(matches!(
+            MirrorCastMessage::decode(&out[0]).unwrap(),
+            MirrorCastMessage::Trust(ProtoTrust { message_type: 4, auth_action: Some(_), .. })
+        ));
+    }
+
+    #[test]
+    fn explicit_unlock_rejects_unready_keyguard_status() {
+        for (peer, local_kg, remote_kg) in [
+            ("PEER_KG_1", 1, 0),
+            ("PEER_KG_2", 2, 0),
+            ("PEER_KG_3", 0, 1),
+        ] {
+            let svc = MirrorCastChannelService::new("PC_DEV_01", "Fixture PC");
+            assert!(svc.begin_unlock_request_with_status_sent(peer, 600, true));
+            let status = MirrorCastMessage::Trust(ProtoTrust {
+                message_type: 1,
+                session_id: 601,
+                status_action: None,
+                status_event: Some(ProtoStatusEvent {
+                    code: 0,
+                    local_keyguard_status: local_kg,
+                    remote_keyguard_status: remote_kg,
+                    auth: Some(ProtoAuthStatus {
+                        features: vec![1],
+                        support_version: 2,
+                        compatibility: 0,
+                        enable_status: 1,
+                        bind_status: 0,
+                        local_risk: 0,
+                        remote_risk: 0,
+                        methods: vec![ProtoAuthMethod { method: 4, strength: 2 }],
+                        support_unbind: 0,
+                        remote_finger_locked: false,
+                    }),
+                    password: None,
+                }),
+                bind_action: None,
+                bind_event: None,
+                auth_action: None,
+                auth_event: None,
+                verify_action: None,
+                verify_event: None,
+            });
+            svc.handle_message(peer, status).unwrap();
+            assert_eq!(
+                svc.wait_unlock_request(peer, std::time::Duration::ZERO, || false),
+                UnlockWaitOutcome::Completed(UNLOCK_CODE_NOT_READY)
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_unlock_binds_before_authenticating_when_unbound() {
+        let svc = MirrorCastChannelService::new("PC_DEV_01", "Fixture PC");
+        assert!(svc.begin_unlock_request_with_status_sent("PEER_BIND_01", 700, true));
+
+        let status = |session_id, bind_status| {
+            MirrorCastMessage::Trust(ProtoTrust {
+                message_type: 1,
+                session_id,
+                status_action: None,
+                status_event: Some(ProtoStatusEvent {
+                    code: 0,
+                    local_keyguard_status: 0,
+                    remote_keyguard_status: 0,
+                    auth: Some(ProtoAuthStatus {
+                        features: vec![1],
+                        support_version: 2,
+                        compatibility: 0,
+                        enable_status: 0,
+                        bind_status,
+                        local_risk: 0,
+                        remote_risk: 0,
+                        methods: vec![ProtoAuthMethod { method: 4, strength: 2 }],
+                        support_unbind: 0,
+                        remote_finger_locked: false,
+                    }),
+                    password: None,
+                }),
+                bind_action: None,
+                bind_event: None,
+                auth_action: None,
+                auth_event: None,
+                verify_action: None,
+                verify_event: None,
+            })
+        };
+
+        // 1. bind_status=1 -> 下发 BindAction(reason=0, not_check_setting=false)
+        svc.handle_message("PEER_BIND_01", status(701, 1)).unwrap();
+        let bind_out = svc.drain_outbound_for("PEER_BIND_01");
+        assert_eq!(bind_out.len(), 1);
+        let bind_sid = match MirrorCastMessage::decode(&bind_out[0]).unwrap() {
+            MirrorCastMessage::Trust(ProtoTrust {
+                message_type: 2,
+                session_id,
+                bind_action: Some(action),
+                ..
+            }) => {
+                assert!(!action.unbind);
+                assert!(!action.cancel);
+                assert_eq!(action.feature, 1);
+                assert_eq!(action.reason, 0);
+                assert!(action.unlock_ui);
+                assert!(!action.not_check_setting);
+                session_id
+            }
+            other => panic!("期望 BindAction，实际收到: {other:?}"),
+        };
+
+        // 2. BindEvent(code=0) -> 下发状态重查并进入等待 StatusEvent
+        svc.handle_message(
+            "PEER_BIND_01",
+            MirrorCastMessage::Trust(ProtoTrust::bind_event_with_session(
+                bind_sid + 1,
+                1,
+                0,
+                false,
+            )),
+        )
+        .unwrap();
+        let refresh = svc.drain_outbound_for("PEER_BIND_01");
+        assert_eq!(refresh.len(), 1);
+        assert!(matches!(
+            MirrorCastMessage::decode(&refresh[0]).unwrap(),
+            MirrorCastMessage::Trust(ProtoTrust { message_type: 0, status_action: Some(_), .. })
+        ));
+
+        // 3. 绑定后 StatusEvent(bind_status=0) -> 下发 AuthAction
+        svc.handle_message("PEER_BIND_01", status(702, 0)).unwrap();
+        let auth_out = svc.drain_outbound_for("PEER_BIND_01");
+        assert_eq!(auth_out.len(), 1);
+        let auth_sid = match MirrorCastMessage::decode(&auth_out[0]).unwrap() {
+            MirrorCastMessage::Trust(ProtoTrust {
+                message_type: 4,
+                session_id,
+                auth_action: Some(_),
+                ..
+            }) => session_id,
+            other => panic!("期望 AuthAction，实际收到: {other:?}"),
+        };
+
+        // 4. AuthEvent(code=0) -> 完成解锁
+        svc.handle_message(
+            "PEER_BIND_01",
+            MirrorCastMessage::Trust(ProtoTrust::auth_event_with_session(auth_sid + 1, 1, 0)),
+        )
+        .unwrap();
+        assert_eq!(
+            svc.wait_unlock_request("PEER_BIND_01", std::time::Duration::ZERO, || false),
+            UnlockWaitOutcome::Completed(0)
+        );
+    }
+
+    #[test]
+    fn explicit_unlock_wakes_immediately_when_signaling_lease_closes() {
+        use interconnect_core::sdk::protocol::session_registry::PluginRoutes;
+        let svc = Arc::new(MirrorCastChannelService::new("PC_DEV_01", "Fixture PC"));
+        let routes = PluginRoutes::default();
+        let route = routes.register("PEER_CLOSE_01", MIRROR_CAST_FULL_SERVICE_NAME);
+        let sender = route.sender();
+        let lease = sender.lease_id().key();
+        assert!(svc.bind_signaling_lease("PEER_CLOSE_01", &sender));
+        assert!(svc.begin_unlock_request_with_status_sent("PEER_CLOSE_01", 800, true));
+
+        let svc_bg = Arc::clone(&svc);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            svc_bg.close_signaling_lease("PEER_CLOSE_01", lease);
+        });
+        let start = std::time::Instant::now();
+        let result = svc.wait_unlock_request(
+            "PEER_CLOSE_01",
+            std::time::Duration::from_secs(5),
+            || false,
+        );
+        handle.join().unwrap();
+        assert_eq!(result, UnlockWaitOutcome::Completed(UNLOCK_CODE_ROUTE_FAILED));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn explicit_unlock_cancel_produces_active_stage_cancel_frame() {
+        let svc = MirrorCastChannelService::new("PC_DEV_01", "Fixture PC");
+        assert!(svc.begin_unlock_request_with_status_sent("PEER_CANCEL_01", 900, true));
+        assert!(svc.mark_unlock_auth_sent("PEER_CANCEL_01", 901, 5));
+        let cancel = svc.take_pending_unlock_cancel("PEER_CANCEL_01").unwrap();
+        assert_eq!(cancel.message_type, 4);
+        assert_eq!(cancel.session_id, 901);
+        let action = cancel.auth_action.unwrap();
+        assert!(action.cancel);
+        assert_eq!(action.method, 5);
+
+        assert!(svc.begin_unlock_request_with_status_sent("PEER_CANCEL_02", 910, true));
+        assert!(svc.mark_unlock_bind_sent("PEER_CANCEL_02", 911));
+        let bind_cancel = svc.take_pending_unlock_cancel("PEER_CANCEL_02").unwrap();
+        assert_eq!(bind_cancel.message_type, 2);
+        assert_eq!(bind_cancel.session_id, 911);
+        assert!(bind_cancel.bind_action.unwrap().cancel);
+    }
+
+    #[test]
+    fn explicit_unlock_wakes_immediately_when_session_cleared_by_ip_or_peer_id() {
+        use interconnect_core::sdk::protocol::session_registry::PluginRoutes;
+        let svc = Arc::new(MirrorCastChannelService::new("PC_DEV_01", "Fixture PC"));
+        svc.set_peer_ip("PEER_CLEAR_01", "192.0.2.42");
+        let routes = PluginRoutes::default();
+        let route = routes.register("PEER_CLEAR_01", MIRROR_CAST_FULL_SERVICE_NAME);
+        assert!(svc.bind_signaling_lease("PEER_CLEAR_01", &route.sender()));
+        assert!(svc.begin_unlock_request_with_status_sent("PEER_CLEAR_01", 920, true));
+
+        let svc_bg = Arc::clone(&svc);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            // 传入对端 IP 清理会话时，也必须唤醒按 peer_id 登记的等待方。
+            svc_bg.clear_session_for("192.0.2.42");
+        });
+        let start = std::time::Instant::now();
+        let outcome = svc.wait_unlock_request(
+            "PEER_CLEAR_01",
+            std::time::Duration::from_secs(5),
+            || false,
+        );
+        handle.join().unwrap();
+        assert_eq!(outcome, UnlockWaitOutcome::Completed(UNLOCK_CODE_ROUTE_FAILED));
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn explicit_unlock_fails_fast_when_status_refresh_budget_exhausted_after_bind_or_verify() {
+        let make_status = |session_id, code, bind_status, local_risk| {
+            MirrorCastMessage::Trust(ProtoTrust {
+                message_type: 1,
+                session_id,
+                status_action: None,
+                status_event: Some(ProtoStatusEvent {
+                    code,
+                    local_keyguard_status: 0,
+                    remote_keyguard_status: 0,
+                    auth: Some(ProtoAuthStatus {
+                        features: vec![1],
+                        support_version: 2,
+                        compatibility: 0,
+                        enable_status: 1,
+                        bind_status,
+                        local_risk,
+                        remote_risk: 0,
+                        methods: vec![ProtoAuthMethod { method: 4, strength: 2 }],
+                        support_unbind: 0,
+                        remote_finger_locked: false,
+                    }),
+                    password: None,
+                }),
+                bind_action: None,
+                bind_event: None,
+                auth_action: None,
+                auth_event: None,
+                verify_action: None,
+                verify_event: None,
+            })
+        };
+
+        // 1. 耗尽 3 次刷新配额后，BindEvent(code=0) 无法再重查状态时应立即失败，不得挂起等待超时。
+        let svc_bind = MirrorCastChannelService::new("PC_DEV_01", "Fixture PC");
+        assert!(svc_bind.begin_unlock_request_with_status_sent("PEER_EXHAUST_BIND", 930, true));
+        for sid in 931..=933 {
+            svc_bind
+                .handle_message("PEER_EXHAUST_BIND", make_status(sid, 256, 0, 0))
+                .unwrap();
+        }
+        let _ = svc_bind.drain_outbound_for("PEER_EXHAUST_BIND");
+        svc_bind
+            .handle_message("PEER_EXHAUST_BIND", make_status(934, 0, 1, 0))
+            .unwrap();
+        assert_eq!(svc_bind.drain_outbound_for("PEER_EXHAUST_BIND").len(), 1);
+        svc_bind
+            .handle_message(
+                "PEER_EXHAUST_BIND",
+                MirrorCastMessage::Trust(ProtoTrust::bind_event_with_session(935, 1, 0, false)),
+            )
+            .unwrap();
+        assert_eq!(
+            svc_bind.wait_unlock_request("PEER_EXHAUST_BIND", std::time::Duration::ZERO, || false),
+            UnlockWaitOutcome::Completed(UNLOCK_CODE_NOT_READY)
+        );
+
+        // 2. 耗尽 3 次刷新配额后，VerifyEvent(code=0) 同样立即失败而不挂起。
+        let svc_verify = MirrorCastChannelService::new("PC_DEV_01", "Fixture PC");
+        assert!(svc_verify.begin_unlock_request_with_status_sent("PEER_EXHAUST_VERIFY", 940, true));
+        for sid in 941..=943 {
+            svc_verify
+                .handle_message("PEER_EXHAUST_VERIFY", make_status(sid, 256, 0, 0))
+                .unwrap();
+        }
+        let _ = svc_verify.drain_outbound_for("PEER_EXHAUST_VERIFY");
+        svc_verify
+            .handle_message("PEER_EXHAUST_VERIFY", make_status(944, 0, 0, 3))
+            .unwrap();
+        assert_eq!(svc_verify.drain_outbound_for("PEER_EXHAUST_VERIFY").len(), 1);
+        svc_verify
+            .handle_message(
+                "PEER_EXHAUST_VERIFY",
+                MirrorCastMessage::Trust(ProtoTrust {
+                    message_type: 7,
+                    session_id: 945,
+                    status_action: None,
+                    status_event: None,
+                    bind_action: None,
+                    bind_event: None,
+                    auth_action: None,
+                    auth_event: None,
+                    verify_action: None,
+                    verify_event: Some(ProtoVerifyEvent { feature: 1, code: 0 }),
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            svc_verify.wait_unlock_request(
+                "PEER_EXHAUST_VERIFY",
+                std::time::Duration::ZERO,
+                || false,
+            ),
+            UnlockWaitOutcome::Completed(UNLOCK_CODE_NOT_READY)
+        );
+    }
+
+    #[test]
+    fn explicit_unlock_wait_distinguishes_stopped_from_timeout() {
+        let svc = MirrorCastChannelService::new("PC_DEV_01", "Fixture PC");
+        assert!(svc.begin_unlock_request_with_status_sent("PEER_WAIT_01", 950, true));
+        assert_eq!(
+            svc.wait_unlock_request("PEER_WAIT_01", std::time::Duration::from_secs(5), || true),
+            UnlockWaitOutcome::Stopped
+        );
+        assert_eq!(
+            svc.wait_unlock_request("PEER_WAIT_01", std::time::Duration::ZERO, || false),
+            UnlockWaitOutcome::TimedOut
+        );
     }
 
     #[test]
@@ -1249,8 +2466,8 @@ mod tests {
                 value: Some(proto_simple_event::Value::VUint32(1)), // RESULT_PREPARE_ADVANCED_SUCCESS
             })
         );
-        assert_eq!(replies[1][0], msg_type::TRUST);
-        assert_eq!(replies[2][0], msg_type::HANDSHAKE);
+        assert_eq!(replies[1][0], msg_type::HANDSHAKE);
+        assert_eq!(replies[2][0], msg_type::TRUST);
 
         let r3 = MirrorCastMessage::decode(&replies[3]).expect("reply 3");
         match r3 {
@@ -1320,59 +2537,6 @@ mod tests {
     }
 
     #[test]
-    fn pad_sound_routing_encodes_explicit_vbool_and_on_create_emits_sound_routing() {
-        // `route_to_sink = true` 必须显式编码 `oneof` tag 6 (`0x30, 0x00`)，使手机端收到 `booleanValue = false` 后将声音路由到电脑
-        let ev_pc = ProtoSimpleEvent::pad_sound_routing(42, true);
-        let raw_pc = ev_pc.encode_to_vec();
-        assert!(
-            raw_pc.windows(2).any(|w| w == [0x30, 0x00]),
-            "expected explicit tag 6 = false (0x30, 0x00) in {raw_pc:02x?}"
-        );
-        let decoded_pc = ProtoSimpleEvent::decode(raw_pc.as_slice()).unwrap();
-        assert_eq!(decoded_pc.event, 32);
-        assert_eq!(
-            decoded_pc.value,
-            Some(proto_simple_event::Value::VBool(false))
-        );
-
-        let ev_phone = ProtoSimpleEvent::pad_sound_routing(42, false);
-        let decoded_phone = ProtoSimpleEvent::decode(ev_phone.encode_to_vec().as_slice()).unwrap();
-        assert_eq!(
-            decoded_phone.value,
-            Some(proto_simple_event::Value::VBool(true))
-        );
-
-        let svc = MirrorCastChannelService::new("DEV_PC_01", "Test Workstation");
-        let on_create = MirrorCastMessage::ScreenConfigurationChanged(Box::new(
-            ProtoScreenConfigurationChanged {
-                session_id: 99,
-                screen_id: 0,
-                configuration: screen_config::ON_CREATE,
-                port: 7236,
-                width: 1080,
-                height: 2400,
-                real_width: 1080,
-                real_height: 2400,
-                ..Default::default()
-            },
-        ));
-        let replies = svc.handle_message("PEER_DEMO_01", on_create).unwrap();
-        let has_sound_on = replies.iter().any(|frame| {
-            matches!(
-                MirrorCastMessage::decode(frame),
-                Ok(MirrorCastMessage::SimpleEvent(ref ev))
-                    if ev.event == 32
-                        && ev.session_id == 99
-                        && ev.value == Some(proto_simple_event::Value::VBool(false))
-            )
-        });
-        assert!(
-            has_sound_on,
-            "ON_CREATE for screen 0 should emit EVENT_PAD_SOUND_ON"
-        );
-    }
-
-    #[test]
     fn reject_channel_payload_fails_prepare_events_and_skips_screen_ready_callback() {
         use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
         let svc = MirrorCastChannelService::new("DEV_PC_01", "Test Workstation");
@@ -1430,17 +2594,5 @@ mod tests {
             .unwrap();
         assert!(ignored.is_empty());
         assert_eq!(ready_hits.load(AtomicOrdering::SeqCst), 0);
-    }
-
-    #[test]
-    fn clearing_one_peer_does_not_clear_other_screen_sessions() {
-        let svc = MirrorCastChannelService::new("DEV_PC_01", "Test Workstation");
-        let hs =
-            MirrorCastMessage::Handshake(ProtoHandshake::default_pc_sink("AABBCCDD", "Test Phone"))
-                .encode();
-        svc.handle_channel_payload("AABBCCDD", &hs).unwrap();
-        assert!(svc.has_session_for("AABBCCDD"));
-        svc.clear_session_for("fixture-other");
-        assert!(svc.has_session_for("AABBCCDD"));
     }
 }

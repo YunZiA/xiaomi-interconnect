@@ -244,21 +244,6 @@ mod tests {
         assert!(matches!(receiver.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
     }
 
-    #[test]
-    fn confirmation_handler_is_owned_by_transfer_engine() {
-        let root = std::env::temp_dir().join(format!("confirm-fixture-{}", uuid::Uuid::new_v4()));
-        let first =
-            super::super::FileTransferEngine::new(root.join("a/downloads"), &root.join("a"));
-        let second =
-            super::super::FileTransferEngine::new(root.join("b/downloads"), &root.join("b"));
-        first.install_confirmation_handler(Arc::new(|request| {
-            request.reply.unwrap().decide(true);
-        }));
-        assert!(first.prompt_mishare_inbound_confirmation("fixture", 1, "peer"));
-        assert!(!second.prompt_mishare_inbound_confirmation("fixture", 1, "peer"));
-        let _ = std::fs::remove_dir_all(root);
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn inbound_prompt_allows_reply_on_the_same_runtime() {
         // 测试入口本身不占用工作线程，必须和真实 TCP 监听器一样在派生任务里等待。
@@ -332,6 +317,20 @@ mod tests {
         ));
         assert!(pumps > 0);
         assert!(!retained.into_inner().unwrap().unwrap().decide(true));
+
+        // 回调自身在超时后才尝试放行同样必须被拒绝。
+        let slow_handler = |request: ReceivePrompt| {
+            std::thread::sleep(Duration::from_millis(30));
+            assert!(!request.reply.unwrap().decide(true));
+        };
+        assert!(!confirm(
+            Some(&slow_handler),
+            "fixture",
+            1,
+            "peer",
+            Duration::from_millis(5),
+            || true
+        ));
     }
 
     #[test]
@@ -349,22 +348,6 @@ mod tests {
             "peer",
             Duration::from_secs(1),
             || open.load(Ordering::Acquire),
-        ));
-    }
-
-    #[test]
-    fn a_late_yes_is_rejected_even_when_the_handler_has_not_returned() {
-        let handler = |request: ReceivePrompt| {
-            std::thread::sleep(Duration::from_millis(30));
-            assert!(!request.reply.unwrap().decide(true));
-        };
-        assert!(!confirm(
-            Some(&handler),
-            "fixture",
-            1,
-            "peer",
-            Duration::from_millis(5),
-            || true
         ));
     }
 

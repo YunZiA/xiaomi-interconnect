@@ -24,6 +24,8 @@
 | **12** | [**应用接口与业务订阅**](12_application_api.md) | 强类型命令、分页读取、任务合并、投屏会话与兼容入口 | `AppClient` / `Domain` / `AppError` | **已接入 GPUI，跨端业务待真机回归** |
 | **13** | [**MacBook 身份与验收**](13_macbook_identity.md) | 身份隔离、签发授权、投屏反控、WLAN 互传与原网恢复 | `DeviceMode` / `miLyraShareTransfer` | **类型 14 同网投屏反控、同网及热点双向互传通过，类型 4 无热点蓝牙发送通过。类型 14 无热点 P2P 仍未通过** |
 | **14** | [**日志与诊断**](14_logging_and_diagnostics.md) | 异步落盘、跨进程追踪、等级和备份管理、无线网卡并发能力画像、两阶段自检与脱敏导出 | `tracing` / `DiagnosticsApi` | **本地多进程、GPUI 与两阶段网卡自检离线回归覆盖；多品牌真机自检待验证** |
+| **15** | [**其他电脑主身份**](15_other_pc_identity.md) | 类型 21 主副角色切换、局域网互传、剪贴板与远程文件 | `OtherPc` / `universalClipboard` / `DistributedFile` | **本地认证回环通过，主身份待真机验证** |
+| **16** | [**多身份与业务分配**](16_identity_routing.md) | 主副组合、服务归属、实例隔离和旧配置恢复 | `IdentityPlan` / `Business` / `IdentityManager` | **六种组合通过本地回归，待真机验证** |
 
 ---
 

@@ -364,18 +364,15 @@ async fn typed_rename_preserves_files_and_relocates_nested_mount_entries() {
     assert_eq!(hit.parent_path, "/sdcard/新版/sub");
     assert_eq!(hit.local_cache_path.as_deref().map(std::path::Path::new), Some(renamed.as_path()));
     assert_eq!(api.category(id, super::RemoteFileCategory::Archive).unwrap().len(), 1);
-    // JSON v1 写命令 remote_file.rename 已裁剪，返回 unsupported_method 且不改动文件。
-    let v1_response = backend.client.test_runtime().dispatch_daemon_value(
-        "remote_file.rename",
-        serde_json::json!({
-            "device_id": id,
-            "src_path": hit.path,
-            "dst_path": "/sdcard/新版/sub/final.zip"
-        }),
+    assert_eq!(
+        api.rename(
+            "missing-peer".into(),
+            "/sdcard/example.txt".into(),
+            "/sdcard/renamed.txt".into(),
+        )
+        .await,
+        Err(super::AppError::from_code("remote_file_rename_failed"))
     );
-    assert!(!v1_response.ok);
-    assert_eq!(v1_response.error.unwrap().code, "unsupported_method");
-    assert!(renamed.exists());
 
     // 通过强类型 AppClient 完成最终重命名并验证索引持久化。
     api.rename(
@@ -390,33 +387,6 @@ async fn typed_rename_preserves_files_and_relocates_nested_mount_entries() {
     let reloaded = crate::services::remote_file::RemoteFileService::new("fixture-local", &backend.directory);
     assert_eq!(reloaded.search_files(id, "final.zip").len(), 1);
     assert!(reloaded.search_files(id, "新 文件.zip").is_empty());
-}
-
-#[tokio::test]
-async fn typed_rename_reports_missing_mount_and_v1_rejects_write_method() {
-    let backend = TestBackend::new();
-    let client = &backend.client;
-    assert_eq!(
-        client
-            .remote_file()
-            .rename(
-                "fixture-peer".into(),
-                "/sdcard/example.txt".into(),
-                "/sdcard/renamed.txt".into(),
-            )
-            .await,
-        Err(super::AppError::from_code("remote_file_rename_failed"))
-    );
-    let v1_response = client.test_runtime().dispatch_daemon_value(
-        "remote_file.rename",
-        serde_json::json!({
-            "device_id": "fixture-peer",
-            "src_path": "/sdcard/example.txt",
-            "dst_path": "/sdcard/renamed.txt"
-        }),
-    );
-    assert!(!v1_response.ok);
-    assert_eq!(v1_response.error.unwrap().code, "unsupported_method");
 }
 
 #[test]

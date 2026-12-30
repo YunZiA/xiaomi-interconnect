@@ -1157,6 +1157,62 @@ pub struct ProtoStatusEvent {
     pub password: Option<ProtoPasswordStatus>,
 }
 
+/// 官方 `Duo_Screen_BindAction` 请求，用于建立或恢复跨端解锁信任关系。
+#[derive(Clone, PartialEq, Eq, Message, Serialize, Deserialize)]
+pub struct ProtoBindAction {
+    #[prost(bool, tag = "1")]
+    pub unbind: bool,
+    #[prost(bool, tag = "2")]
+    pub cancel: bool,
+    #[prost(uint32, tag = "3")]
+    pub feature: u32,
+    #[prost(int32, tag = "4")]
+    pub reason: i32,
+    #[prost(bool, tag = "5")]
+    pub unlock_ui: bool,
+    #[prost(bool, tag = "6")]
+    pub not_check_setting: bool,
+}
+
+/// 官方 `Duo_Screen_BindEvent` 结果事件。
+#[derive(Clone, PartialEq, Eq, Message, Serialize, Deserialize)]
+pub struct ProtoBindEvent {
+    #[prost(bool, tag = "1")]
+    pub unbind: bool,
+    #[prost(int32, tag = "2")]
+    pub code: i32,
+    #[prost(uint32, tag = "3")]
+    pub feature: u32,
+}
+
+/// 官方 `Duo_Screen_AuthAction` 请求，用于显式发起跨端解锁认证。
+#[derive(Clone, PartialEq, Eq, Message, Serialize, Deserialize)]
+pub struct ProtoAuthAction {
+    #[prost(uint32, tag = "1")]
+    pub feature: u32,
+    #[prost(bool, tag = "2")]
+    pub cancel: bool,
+    #[prost(int32, tag = "3")]
+    pub method: i32,
+    #[prost(uint32, tag = "4")]
+    pub min_strength: u32,
+    #[prost(bool, tag = "5")]
+    pub unlock_ui: bool,
+    #[prost(string, tag = "6")]
+    pub extras: String,
+    #[prost(bool, tag = "7")]
+    pub not_check_setting: bool,
+}
+
+/// 官方 `Duo_Screen_AuthEvent` 结果事件。
+#[derive(Clone, PartialEq, Eq, Message, Serialize, Deserialize)]
+pub struct ProtoAuthEvent {
+    #[prost(uint32, tag = "1")]
+    pub feature: u32,
+    #[prost(int32, tag = "2")]
+    pub code: i32,
+}
+
 /// 官方 `Duo_Screen_VerifyAction` 请求。
 #[derive(Clone, PartialEq, Eq, Message, Serialize, Deserialize)]
 pub struct ProtoVerifyAction {
@@ -1192,6 +1248,14 @@ pub struct ProtoTrust {
     pub status_action: Option<ProtoStatusAction>,
     #[prost(message, optional, tag = "4")]
     pub status_event: Option<ProtoStatusEvent>,
+    #[prost(message, optional, tag = "5")]
+    pub bind_action: Option<ProtoBindAction>,
+    #[prost(message, optional, tag = "6")]
+    pub bind_event: Option<ProtoBindEvent>,
+    #[prost(message, optional, tag = "7")]
+    pub auth_action: Option<ProtoAuthAction>,
+    #[prost(message, optional, tag = "8")]
+    pub auth_event: Option<ProtoAuthEvent>,
     #[prost(message, optional, tag = "9")]
     pub verify_action: Option<ProtoVerifyAction>,
     #[prost(message, optional, tag = "10")]
@@ -1213,10 +1277,44 @@ impl ProtoTrust {
                 auth_features: vec![1],
                 password_features: Vec::new(),
                 event_mode: 0,
-                auth_methods: vec![4, 5],
+                // 官方状态查询不指定认证方式，手机端据本地设置返回可用方法。
+                auth_methods: Vec::new(),
                 capabilities: 0,
             }),
             status_event: None,
+            bind_action: None,
+            bind_event: None,
+            auth_action: None,
+            auth_event: None,
+            verify_action: None,
+            verify_event: None,
+        }
+    }
+
+    /// 构造显式解锁入口使用的状态查询。该查询只会在用户点击解锁按钮后发送，
+    /// 与普通投屏的被动状态读取分开，避免投屏建链触发手机认证界面。
+    pub fn query_phone_unlock_status() -> Self {
+        Self::query_phone_unlock_status_with_session(next_trust_session_id())
+    }
+
+    /// 使用指定会话号构造显式解锁状态查询，便于协议回归测试。
+    pub fn query_phone_unlock_status_with_session(session_id: u64) -> Self {
+        Self {
+            message_type: 0,
+            session_id: session_id.max(2),
+            status_action: Some(ProtoStatusAction {
+                auth_features: vec![1],
+                password_features: Vec::new(),
+                event_mode: 1,
+                // 官方状态查询不指定认证方式，手机端据本地设置返回可用方法。
+                auth_methods: Vec::new(),
+                capabilities: 1,
+            }),
+            status_event: None,
+            bind_action: None,
+            bind_event: None,
+            auth_action: None,
+            auth_event: None,
             verify_action: None,
             verify_event: None,
         }
@@ -1234,6 +1332,10 @@ impl ProtoTrust {
             session_id: session_id.max(2),
             status_action: None,
             status_event: None,
+            bind_action: None,
+            bind_event: None,
+            auth_action: None,
+            auth_event: None,
             verify_action: Some(ProtoVerifyAction {
                 feature: 1,
                 cancel: false,
@@ -1241,6 +1343,198 @@ impl ProtoTrust {
                 risk,
                 not_check_setting: true,
             }),
+            verify_event: None,
+        }
+    }
+
+    /// 构造显式跨端解锁认证请求。`method = 4` 表示密码，`method = 5` 表示指纹优先。
+    pub fn auth_unlock(
+        method: i32,
+        min_strength: u32,
+        unlock_ui: bool,
+        extras: impl Into<String>,
+        not_check_setting: bool,
+    ) -> Self {
+        Self::auth_unlock_with_session(
+            next_trust_session_id(),
+            method,
+            min_strength,
+            unlock_ui,
+            extras,
+            not_check_setting,
+        )
+    }
+
+    /// 使用指定会话号构造显式跨端解锁认证请求。
+    pub fn auth_unlock_with_session(
+        session_id: u64,
+        method: i32,
+        min_strength: u32,
+        unlock_ui: bool,
+        extras: impl Into<String>,
+        not_check_setting: bool,
+    ) -> Self {
+        Self {
+            message_type: 4,
+            session_id: session_id.max(2),
+            status_action: None,
+            status_event: None,
+            bind_action: None,
+            bind_event: None,
+            auth_action: Some(ProtoAuthAction {
+                feature: 1,
+                cancel: false,
+                method,
+                min_strength,
+                unlock_ui,
+                extras: extras.into(),
+                not_check_setting,
+            }),
+            auth_event: None,
+            verify_action: None,
+            verify_event: None,
+        }
+    }
+
+    /// 构造取消当前跨端解锁认证的请求。
+    pub fn cancel_auth_unlock(session_id: u64, method: i32) -> Self {
+        Self {
+            message_type: 4,
+            session_id: session_id.max(2),
+            status_action: None,
+            status_event: None,
+            bind_action: None,
+            bind_event: None,
+            auth_action: Some(ProtoAuthAction {
+                feature: 1,
+                cancel: true,
+                method,
+                min_strength: 0,
+                unlock_ui: false,
+                extras: String::new(),
+                not_check_setting: false,
+            }),
+            auth_event: None,
+            verify_action: None,
+            verify_event: None,
+        }
+    }
+
+    /// 构造跨端解锁认证结果事件，通常由手机端回传。
+    pub fn auth_event_with_session(session_id: u64, feature: u32, code: i32) -> Self {
+        Self {
+            message_type: 5,
+            session_id: session_id.max(2),
+            status_action: None,
+            status_event: None,
+            bind_action: None,
+            bind_event: None,
+            auth_action: None,
+            auth_event: Some(ProtoAuthEvent { feature, code }),
+            verify_action: None,
+            verify_event: None,
+        }
+    }
+
+    /// 构造取消当前跨端解锁验证的请求。
+    pub fn cancel_verify_unlock(session_id: u64) -> Self {
+        Self {
+            message_type: 6,
+            session_id: session_id.max(2),
+            status_action: None,
+            status_event: None,
+            bind_action: None,
+            bind_event: None,
+            auth_action: None,
+            auth_event: None,
+            verify_action: Some(ProtoVerifyAction {
+                feature: 1,
+                cancel: true,
+                unlock_ui: false,
+                risk: 0,
+                not_check_setting: false,
+            }),
+            verify_event: None,
+        }
+    }
+
+    /// 构造建立跨端解锁信任关系的请求。
+    pub fn bind_unlock(reason: i32, unlock_ui: bool, not_check_setting: bool) -> Self {
+        Self::bind_unlock_with_session(
+            next_trust_session_id(),
+            reason,
+            unlock_ui,
+            not_check_setting,
+        )
+    }
+
+    /// 构造取消当前跨端解锁绑定的请求。
+    pub fn cancel_bind_unlock(session_id: u64) -> Self {
+        Self {
+            message_type: 2,
+            session_id: session_id.max(2),
+            status_action: None,
+            status_event: None,
+            bind_action: Some(ProtoBindAction {
+                unbind: false,
+                cancel: true,
+                feature: 1,
+                reason: 0,
+                unlock_ui: false,
+                not_check_setting: false,
+            }),
+            bind_event: None,
+            auth_action: None,
+            auth_event: None,
+            verify_action: None,
+            verify_event: None,
+        }
+    }
+
+    /// 构造建立跨端解锁信任关系的请求。
+    pub fn bind_unlock_with_session(
+        session_id: u64,
+        reason: i32,
+        unlock_ui: bool,
+        not_check_setting: bool,
+    ) -> Self {
+        Self {
+            message_type: 2,
+            session_id: session_id.max(2),
+            status_action: None,
+            status_event: None,
+            bind_action: Some(ProtoBindAction {
+                unbind: false,
+                cancel: false,
+                feature: 1,
+                reason,
+                unlock_ui,
+                not_check_setting,
+            }),
+            bind_event: None,
+            auth_action: None,
+            auth_event: None,
+            verify_action: None,
+            verify_event: None,
+        }
+    }
+
+    /// 构造跨端解锁信任关系的结果事件，通常由手机端回传。
+    pub fn bind_event_with_session(session_id: u64, feature: u32, code: i32, unbind: bool) -> Self {
+        Self {
+            message_type: 3,
+            session_id: session_id.max(2),
+            status_action: None,
+            status_event: None,
+            bind_action: None,
+            bind_event: Some(ProtoBindEvent {
+                unbind,
+                code,
+                feature,
+            }),
+            auth_action: None,
+            auth_event: None,
+            verify_action: None,
             verify_event: None,
         }
     }

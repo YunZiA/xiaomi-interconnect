@@ -491,6 +491,33 @@ fn category_view_shows_upload_target_dir_and_resets_to_root(cx: &mut TestAppCont
 }
 
 #[gpui::test]
+fn remote_upload_picker_is_revoked_even_when_the_final_owner_is_unchanged(cx: &mut TestAppContext) {
+    use crate::application_api::events::Domain;
+
+    let backend = TestBackend::new();
+    let (page, cx) = open_page(&backend, cx);
+    let file = tempfile::NamedTempFile::new().unwrap();
+    page.update(cx, |page, cx| {
+        page.pick_and_upload_remote_file("example-phone".into(), cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.did_prompt_for_paths());
+    page.update(cx, |page, cx| {
+        page.update_snapshot(Domain::Settings, cx, |snapshot| {
+            snapshot.device_profile.identity_revision += 2;
+        });
+    });
+    cx.run_until_parked();
+    page.update(cx, |page, cx| page.set_busy_message(Some("新任务".into()), cx));
+    cx.simulate_path_prompt_response(|_| Some(vec![file.path().to_owned()]));
+    cx.run_until_parked();
+    page.update(cx, |page, cx| {
+        assert!(page.last_upload_report.is_none());
+        assert_eq!(page.busy_message(cx).as_deref(), Some("新任务"));
+    });
+}
+
+#[gpui::test]
 fn upload_batch_report_handles_all_failed_and_partial_failure_with_retry(cx: &mut TestAppContext) {
     let backend = TestBackend::new();
     backend.client.system().shutdown();

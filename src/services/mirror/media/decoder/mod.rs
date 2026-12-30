@@ -2,7 +2,7 @@
 
 use crate::services::mirror::rtp_receiver::VideoCodec;
 use tracing::info;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use tracing::warn;
 mod ffmpeg;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -17,7 +17,7 @@ use ffmpeg::FfmpegYuvPipeDecoder;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use libav::LinuxAvCodecDecoder;
 #[cfg(target_os = "windows")]
-use media_foundation::WindowsMfDecoder;
+use media_foundation::{MfDecodeStatus, WindowsMfDecoder};
 #[cfg(target_os = "macos")]
 use videotoolbox::{VideoToolboxDecodeStatus, VideoToolboxDecoder};
 
@@ -77,6 +77,28 @@ impl MirrorVideoDecoder {
         None
     }
 
+    /// 检测本机是否具备指定编码的原生内存解码能力（不含 `ffmpeg` 管道降级）。
+    /// 用于 RTSP M3 能力宣告，避免在缺少原生 HEVC 解码器时协商 HEVC 后落入低画质管道或启动失败。
+    pub fn supports_native(codec: VideoCodec) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            VideoToolboxDecoder::supports(codec)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            LinuxAvCodecDecoder::supports(codec)
+        }
+        #[cfg(target_os = "windows")]
+        {
+            WindowsMfDecoder::supports(codec)
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+        {
+            let _ = codec;
+            false
+        }
+    }
+
     pub fn decode_annex_b(&mut self, annex_b: &[u8], out: &mut Vec<DecodedYuvFrame>) -> bool {
         self.decode_annex_b_opts(annex_b, true, out)
     }
@@ -126,7 +148,26 @@ impl MirrorVideoDecoder {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::LibAvCodec(dec) => dec.decode_opts(annex_b, emit_yuv, out),
             #[cfg(target_os = "windows")]
-            Self::MediaFoundation(dec) => dec.decode_opts(annex_b, emit_yuv, out),
+            Self::MediaFoundation(dec) => match dec.decode_opts_status(annex_b, emit_yuv, out) {
+                MfDecodeStatus::Ok => true,
+                MfDecodeStatus::FrameError => false,
+                MfDecodeStatus::SessionFailed => {
+                    let codec = dec.codec();
+                    let Some(pipe) = FfmpegYuvPipeDecoder::new(codec) else {
+                        warn!(
+                            ?codec,
+                            "Windows Media Foundation 输出协商或解码会话失败且无可用 ffmpeg 回退解码器"
+                        );
+                        return false;
+                    };
+                    warn!(
+                        ?codec,
+                        "Windows Media Foundation 会话失败，回退至 ffmpeg pipe 解码器并重放当前访问单元"
+                    );
+                    *self = Self::FfmpegPipe(pipe);
+                    self.decode_annex_b_opts(annex_b, emit_yuv, out)
+                }
+            },
             Self::FfmpegPipe(dec) => dec.decode(annex_b, out),
         }
     }
@@ -226,36 +267,14 @@ mod tests {
         assert!(!decoder.decode_annex_b_opts(&sps_only, true, &mut frames));
         assert!(matches!(decoder, MirrorVideoDecoder::VideoToolbox(_)));
 
-        // 若本机具备 ffmpeg，构造真实 64x64 H.264 IDR 验证降级后立即重放并产出 YUV 帧。
-        let Ok(output) = std::process::Command::new("ffmpeg")
-            .args([
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc=size=64x64:rate=1",
-                "-frames:v",
-                "1",
-                "-c:v",
-                "libx264",
-                "-tune",
-                "zerolatency",
-                "-pix_fmt",
-                "yuv420p",
-                "-f",
-                "h264",
-                "pipe:1",
-            ])
-            .output()
-        else {
-            return;
-        };
-        if !output.status.success() || output.stdout.is_empty() {
+        // 仅当本机存在软件回退后端时，用内嵌最小 64x64 H.264 IDR 验证降级后立即重放并产出 YUV 帧。
+        if LinuxAvCodecDecoder::new(VideoCodec::H264).is_none()
+            && FfmpegYuvPipeDecoder::new(VideoCodec::H264).is_none()
+        {
             return;
         }
 
-        let decoded = decoder.decode_annex_b_opts(&output.stdout, true, &mut frames);
+        let decoded = decoder.decode_annex_b_opts(libav::MINIMAL_H264_64X64_IDR, true, &mut frames);
         assert!(
             !matches!(decoder, MirrorVideoDecoder::VideoToolbox(_)),
             "SessionInitFailed 后应已切换为回退解码器"

@@ -1,6 +1,9 @@
 //! 用户主动连接临时 Wi-Fi 时，仅在内存中保留原接口和名称。关闭时按需使用系统已存凭据回连。
 
-use super::{corewlan_wifi_interface_name, ipv4_interfaces, preferred_lan_ssid, run_command_bounded};
+use super::{
+    corewlan_wifi_interface_name, invalidate_ssid_cache, ipv4_interfaces, preferred_lan_ssid_live,
+    run_command_bounded,
+};
 use anyhow::{ensure, Result};
 use std::{process::Command, time::Duration};
 
@@ -14,7 +17,7 @@ pub struct WifiReturnPath {
 impl WifiReturnPath {
     /// 在用户发起关联前调用。定位权限不足、未连网或已在目标网络时返回 `None`。
     pub fn capture(temporary: &str) -> Option<Self> {
-        let previous = preferred_lan_ssid()?;
+        let previous = preferred_lan_ssid_live()?;
         let temporary = temporary.trim();
         if temporary.is_empty() || previous == temporary {
             return None;
@@ -46,7 +49,7 @@ impl WifiReturnPath {
         });
         if !self.eligible(
             corewlan_wifi_interface_name().as_deref(),
-            preferred_lan_ssid().as_deref(),
+            preferred_lan_ssid_live().as_deref(),
             idle,
         ) {
             return Ok(());
@@ -57,6 +60,7 @@ impl WifiReturnPath {
         ensure!(result.status.success() && super::macos_networksetup_output_error(
             &String::from_utf8_lossy(&result.stdout), &String::from_utf8_lossy(&result.stderr), true,
         ).is_none(), "系统未能恢复原 Wi-Fi");
+        invalidate_ssid_cache();
         Ok(())
     }
 }

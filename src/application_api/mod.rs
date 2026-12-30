@@ -17,7 +17,8 @@ pub(crate) use crate::host::logging::{
 mod error;
 pub(crate) use crate::application_events as events;
 pub(crate) use crate::host::device_profile::{
-    DeviceJoinCode, DeviceMode, DeviceProfileState, LanReceiverState, MacBookCredentials, MiShareSendMode, NetworkAdvancedSettings,
+    Business, IdentityPlan,
+    DeviceJoinCode, DeviceMode, DeviceProfileState, LanReceiverState, IdentityCredentials, MiShareSendMode, NetworkAdvancedSettings,
     SelfTestStepStatus, TransferPreferences, WifiDirectMode, WifiSelfTestGrade, WifiSelfTestPhase,
     WifiSelfTestReport,
 };

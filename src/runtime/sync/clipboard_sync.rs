@@ -2,6 +2,7 @@
 
 
 use crate::runtime::Runtime;
+use crate::host::device_profile::Business;
 use crate::host::logging::{Operation, Reason, Stage, Timer, Trace};
 use crate::services::clipboard::publication::ClipboardFilePublication;
 use crate::services::clipboard::topic_payload::TopicMessage;
@@ -44,7 +45,11 @@ impl Runtime {
         }
         let (primary_ok, ble_dispatched) = Trace::background(Operation::Clipboard).run(|| {
             let timer = Timer::start(Stage::Publish);
-            let result = self.clipboard.outbound.text(text, |revision| self.clipboard_publication_allowed(revision));
+            let result = self.clipboard.outbound.text(
+                text,
+                || self.business_engine(Business::Clipboard),
+                |revision| self.clipboard_publication_allowed(revision),
+            );
             let primary = self.finish_clipboard_publication(result);
             let ble = self.dispatch_ble_only_clipboard_text(text);
             timer.finish((!primary && !ble).then_some(Reason::Unavailable));
@@ -237,7 +242,11 @@ impl Runtime {
     fn publish_clipboard_files(&self, items: Vec<ClipboardFilePublication>, single: Option<(&str, crate::services::clipboard::topic_payload::MimeCode)>) -> bool {
         Trace::background(Operation::Clipboard).run(|| {
             let timer = Timer::start(Stage::Publish);
-            let result = self.clipboard.outbound.files(items, single, |revision| self.clipboard_publication_allowed(revision));
+            let result = self.clipboard.outbound.files(
+                items, single,
+                || self.business_engine(Business::Clipboard),
+                |revision| self.clipboard_publication_allowed(revision),
+            );
             let accepted = self.finish_clipboard_publication(result);
             timer.finish((!accepted).then_some(Reason::Unavailable));
             accepted

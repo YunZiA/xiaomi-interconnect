@@ -150,48 +150,60 @@ mod tests {
         }
     }
 
+    /// 平台支持 P2P 时，物理同步帧即使在同一局域网也保留 P2P 能力位与 medium 32；无驱动时则不宣告。
     #[test]
-    fn physical_info_only_lists_p2p_medium_when_supported() {
-        let policy = crate::transport::p2p::P2pPolicy::default();
-        let request = make_physical_request("示例设备", "DEV12345", 14, "", b"", Some(true), &policy)
-            .expect("request");
-        assert_eq!(request.device_info.unwrap().device_type, 14);
-        let declares_p2p = request
-            .network_infos
-            .iter()
-            .any(|entry| entry.medium_type == crate::transport::p2p::P2P_MEDIUM_TYPE);
-        assert_eq!(
-            declares_p2p,
-            policy.p2p_advertise_medium_for(Some(true))
-        );
-        assert!(request
-            .network_infos
-            .iter()
-            .any(|entry| entry.medium_type == WIFI_LAN1_MEDIUM_TYPE));
-    }
+    fn physical_info_advertises_p2p_medium_and_capabilities_only_when_driver_supports_it() {
+        use crate::driver_api::wifi_p2p::{
+            P2pAssociation, P2pCapabilities, P2pJoinConfig, WifiInterfaceInfo, WifiP2pDriver,
+        };
+        use crate::transport::p2p::{P2pPolicy, P2pPreference, P2P_MEDIUM_TYPE};
+        use std::sync::Arc;
 
-    /// 平台支持 P2P 时，物理同步帧即使在同一局域网也保留 P2P 能力位与 medium 32，
-    /// 避免手机端 `pcmanager:miLyraShareTransfer` 因 36018 拒绝建链并显示「PC正忙」。
-    #[test]
-    fn lan_peer_retains_p2p_capabilities_when_supported() {
-        let policy = crate::transport::p2p::P2pPolicy::default();
-        let request = make_physical_request("示例设备", "DEV12345", 4, "", b"", Some(true), &policy)
-            .expect("request");
-        let caps = request
+        struct ReadyP2pDriver;
+        impl WifiP2pDriver for ReadyP2pDriver {
+            fn capabilities(&self) -> P2pCapabilities {
+                P2pCapabilities {
+                    join_legacy_ap: true,
+                    discover_group: true,
+                    host_autonomous_go: false,
+                }
+            }
+            fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
+                None
+            }
+            fn join_group(
+                &self,
+                _: &P2pJoinConfig,
+                _: crate::driver_api::StopToken,
+            ) -> anyhow::Result<P2pAssociation> {
+                anyhow::bail!("unused")
+            }
+        }
+
+        let no_p2p = P2pPolicy::default();
+        let req_without = make_physical_request("示例设备", "DEV12345", 14, "", b"", Some(true), &no_p2p)
+            .expect("request without p2p");
+        assert_eq!(req_without.device_info.as_ref().unwrap().device_type, 14);
+        assert!(
+            !req_without.network_infos.iter().any(|e| e.medium_type == P2P_MEDIUM_TYPE),
+            "无 P2P 驱动时不得宣告 medium 32"
+        );
+        assert!(req_without.network_infos.iter().any(|e| e.medium_type == WIFI_LAN1_MEDIUM_TYPE));
+
+        let with_p2p = P2pPolicy::new(Arc::new(ReadyP2pDriver), P2pPreference::Auto);
+        let req_with = make_physical_request("示例设备", "DEV12345", 4, "", b"", Some(true), &with_p2p)
+            .expect("request with p2p");
+        assert!(
+            req_with.network_infos.iter().any(|e| e.medium_type == P2P_MEDIUM_TYPE),
+            "支持 P2P 时即使同网也应保留 medium 32"
+        );
+        let caps = req_with
             .device_info
             .and_then(|info| info.wifi_capabilities)
             .expect("wifi capabilities")
             .value;
-        assert_eq!(
-            caps,
-            policy.wifi_capabilities(Some(true))
-        );
-        assert_eq!(
-            request.network_infos.iter().any(
-                |entry| entry.medium_type == crate::transport::p2p::P2P_MEDIUM_TYPE
-            ),
-            policy.p2p_advertise_medium_for(Some(true))
-        );
+        assert_eq!(caps, with_p2p.wifi_capabilities(Some(true)));
+        assert_ne!(caps, no_p2p.wifi_capabilities(Some(true)));
     }
 }
 

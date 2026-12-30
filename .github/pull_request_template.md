@@ -1,15 +1,15 @@
-## 变更说明
+## Summary of Changes
 
-<!-- 简述本次 PR 解决的问题、根因或新增的能力；若关联已有 Issue，请注明（如 Fixes #123）。 -->
+<!-- Briefly describe the problem, root cause, or new capability in this PR. Reference related issues if applicable (e.g., Fixes #123). -->
 
-## 验证与实测
+## Verification and Testing
 
-- **桌面端系统**：<!-- 如 macOS 15 arm64 / Windows 11 x64 / Ubuntu 24.04 x64；纯文档或纯协议单测改动填“不涉及” -->
-- **联调设备公开型号与系统**：<!-- 仅填写公开市场型号名称与系统版本（如某公开机型 + Xiaomi HyperOS 2），严禁填写序列号、短 ID、DID、MAC 或个人昵称；未做真机联调请注明原因 -->
-- **验证步骤与结果**：<!-- 简述复现与验证步骤；涉及界面改动建议附脱敏截图 -->
+- **Desktop OS**: <!-- e.g., macOS 15 arm64 / Windows 11 x64 / Ubuntu 24.04 x64; write "N/A" for docs-only or pure protocol unit-test changes -->
+- **Test Device Public Model & OS**: <!-- Public marketing model name and OS version only (e.g., a public phone model + Xiaomi HyperOS 2). Never include serial numbers, short IDs, DIDs, MACs, or personal nicknames. If no hardware testing was performed, note why. -->
+- **Verification Steps & Results**: <!-- Briefly describe reproduction and verification steps; attach redacted screenshots for UI changes -->
 
-## 自查清单
+## Checklist
 
-- [ ] 已在本地运行 `bash scripts/verify.sh`（含 `./scripts/check_arch.sh` 架构门禁、依赖检查、主应用与互联 SDK 测试）且全部通过
-- [ ] 新增或修改的源码与文档契约注释已使用中文编写，关键修复或协议变更已补充确定性回归测试
-- [ ] 已确认源码、测试、注释、文档及截图中**不包含**任何真实设备与个人敏感信息（真实短 ID、DID、MAC、IP、内部 SKU、个人昵称或本地路径）
+- [ ] Ran `bash scripts/verify.sh` locally (including `./scripts/check_arch.sh` architecture gates, dependency checks, desktop app tests, and Interconnect SDK tests) and all checks passed
+- [ ] New or modified source code and internal technical doc comments are written in Chinese, and key bug fixes or protocol changes include deterministic regression tests
+- [ ] Confirmed that source code, tests, comments, documentation, and screenshots contain **no** real device or personal sensitive information (real short IDs, DIDs, MACs, IPs, internal SKUs, personal nicknames, or local paths)

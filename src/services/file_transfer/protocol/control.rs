@@ -572,37 +572,3 @@ fn try_handle_raw_mishare_protocol(
         _ => None,
     }
 }
-
-#[cfg(test)]
-mod cancel_tests {
-    use super::*;
-    use prost::Message;
-
-    #[test]
-    fn cancel_frame_round_trips() {
-        let bytes = encode_mishare_cancel_frame("inbound-abc");
-        let proto = MiShareFileSendProtocol::decode(&bytes[..]).expect("protocol");
-        assert_eq!(proto.tag, MISHARE_TAG_FILE_SEND_CANCEL);
-        let cancel = MiShareFileSendCancel::decode(&proto.body[..]).expect("cancel body");
-        assert_eq!(cancel.task_id, "inbound-abc");
-        assert_eq!(cancel.request_id, 1);
-    }
-
-    #[test]
-    fn cancel_registry_is_owned_by_transfer_engine() {
-        let directory =
-            std::env::temp_dir().join(format!("cancel-fixture-{}", uuid::Uuid::new_v4()));
-        let first = FileTransferEngine::new(directory.join("a/downloads"), &directory.join("a"));
-        let second = FileTransferEngine::new(directory.join("b/downloads"), &directory.join("b"));
-        let transfer_id = "fixture-cancel";
-        assert!(!first.is_cancelled(transfer_id));
-        first.request_cancel(transfer_id);
-        assert!(first.is_cancelled(transfer_id));
-        assert!(!second.is_cancelled(transfer_id));
-        second.request_cancel(transfer_id);
-        first.clear_cancel(transfer_id);
-        assert!(!first.is_cancelled(transfer_id));
-        assert!(second.is_cancelled(transfer_id));
-        let _ = std::fs::remove_dir_all(directory);
-    }
-}

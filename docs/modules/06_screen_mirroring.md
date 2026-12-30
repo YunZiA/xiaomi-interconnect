@@ -9,7 +9,7 @@
 > - `src/services/mirror/rtp_receiver.rs`：RTP + MPEG-2 TS（PAT/PMT/PES）与 RFC 6184 H.264/HEVC NALU 解复用器
 > - `src/services/mirror/protocol.rs` / `protocol/`：控制通道服务入口、消息模型、编解码、对端状态与入站/出站分发
 > - `src/services/mirror/touch_injector.rs`：反向多指触控、滚轮、按键与 `ControlMessage` 二进制编码器
-> - `src/services/mirror/session.rs` / `session/`：投屏生命周期、MiPlay 接收器、RTSP 循环、RTP 重排与回退窗口
+> - `src/services/mirror/session.rs` / `session/`：投屏生命周期、MiPlay 接收器、RTSP 循环、RTP 重排与 WGPU 视频窗口
 > - `src/services/mirror/audio_sink.rs`：投屏音频低延迟解码（ADTS AAC-LC / 小米 `0x83` 与 WFD `0xA0` LPCM）及跨平台声卡播放（Linux `libpulse-simple` / Windows `winmm` `waveOutWrite`）
 > - `src/services/mirror/wgpu_window/` 管理窗口生命周期、最新帧信箱、布局几何、反向输入、wgpu 渲染与 Linux、Win32、macOS 原生窗口后端。WGSL 位于独立的 `mirror.wgsl`，协议会话访问集中在 `session_control.rs`。
 > - `src/services/mirror/media/decoder/`：独立 H.264/HEVC 解码层（Linux `libavcodec` / Windows Media Foundation / `ffmpeg` 回退），统一输出紧密排列的 YUV420P 帧。
@@ -37,7 +37,9 @@
 | 小米电脑（4） | `RemoteDevicePC` 请求 Wi-Fi Direct（32），同一局域网也会请求 | 已识别同网时拒绝升级。异网收到手机建组参数后按平台能力和服务许可决定是否入组。单无线网卡可能暂时离开当前 Wi-Fi，释放连接时尝试恢复。 |
 | MacBook（14） | `RemoteDeviceMac` 使用 WLAN（128） | 保留局域网投屏，不因投屏请求加入手机临时网络。 |
 
-手机发起的直连升级要求对端未被判定为同网，且完整的投屏服务名、电脑身份、跨设备流转和投屏开关都匹配。入组前及关联期间复核这些条件。若手机只接受介质 32，同网请求可能无法完成。Mac 发起时，发现的实时地址命中活动局域网，或蓝牙协商已经返回 WLAN 地址，局域网失败均终止本次请求，不改走直连。缓存地址本身不足以证明同网。
+手机发起的直连升级要求对端未被判定为同网，且完整的投屏服务名、电脑身份、跨设备流转和投屏开关都匹配。入组前及关联期间复核这些条件。若手机只接受介质 32，同网请求可能无法完成。
+
+电脑主动投屏时，缓存地址本身不足以证明同网。跳过缓存拨号后，若手机通过 BLE 再次上报相同地址和端口，[投屏选路](../../src/services/mirror/lan.rs)会按应答时各活动网卡的实际 IPv4 掩码重新判断。只有本轮已尝试且失败的端点才会因拨号失败被排除，同一地址换端口仍可尝试。实时发现确认同网或已选中 BLE 上报的 WLAN 端点后，局域网连接失败即终止本次请求，保留当前 Wi-Fi。
 
 升级只负责建立信令通道，仍需收到手机的投屏预备事件才请求显示。启用视频窗口时，只有 RTSP 进入播放阶段且本地输出就绪才报告播放中。窗口启动失败会结束本轮媒体接收并清理对应屏幕。验证时只统计本次进入播放后增长的帧，不能沿用上次拆链时保存的计数。安装包分身份结果见[模块 13](13_macbook_identity.md#安装发布版分身份复验)。
 
@@ -166,12 +168,21 @@ sequenceDiagram
 
 本地 MirrorOS3 参考实现的 `k2.m` 可以复用对端建立的投屏通道。早期实现曾通过 `session/standby.rs` 在后台主动为所有局域网手机保持空的 `com.xiaomi.mirror:cast` 待机通道；2026-12-23 多机同局域网实测确认，手机端 `com.xiaomi.mirror` 仅允许同时存在一条活跃的 `com.xiaomi.mirror:cast` 通道，另一台电脑发起建链会立即触发手机侧 `DestroyChannel`（对端收到 `status=52011`），导致两台电脑的后台待机循环互相抢占并打断正在使用的投屏与应用窗口。现已对齐原生客户端策略：取消后台主动待机，`com.xiaomi.mirror:cast` 仅在用户发起投屏或点击最近应用时按需建链，并在最后一个窗口关闭后主动释放；手机主动发起应用流转时仍正常接收其入站通道。
 
+### 电脑端解锁手机
+
+设备列表和详情页仅在投屏归属身份支持跨端解锁（`XiaomiPc` 与 `MacBook`）时，对已连接的小米手机、平板显示“解锁手机”入口；`XiaomiPad` 与 `OtherPc` 身份不启用该入口且后端会直接拒绝。点击后通过 `com.xiaomi.mirror:cast` 信令发起显式解锁流程（冷启动时按 `Handshake -> StatusAction(event_mode = 1, capabilities = 1)` 顺序下发，并吸收手机早推的 `code = -2000` 开关状态）：
+
+1. **配套信任通道与安全边界（`com.xiaomi.trustservice:mitrustservice`）**：仅在 `XiaomiPc` 与 `MacBook` 身份下启用并广播该服务，由 [trust_service](../../src/services/trust_service/mod.rs) 实现 QuickAuth Side-A 协议（同时继续静默忽略 `event_name == 16 / 17` 的 Android MRM 硬件证明查询，不伪造证明）。该通道强制 `TrustPolicy::SameAccount` 并在处理器内二次校验同账号信任级；除只读状态查询 `578` 外，绑定密钥协商与解锁签发事件（`595/594/546/562`）全平台统一受显式解锁会话门禁（`unlock_gate`，默认 fail-closed）保护，仅当本机桌面端已发起针对该对端的显式解锁请求时才放行，且后台本机验证线程并发受上限约束。
+2. **首次绑定与密钥持久化**：手机查询状态（`578 -> 577`）后，若 `local_keyguard_status == 0 && remote_keyguard_status == 0` 且尚未绑定（`bind_status != 0`），桌面端自动下发 `BindAction`；手机拉起锁屏密码确认界面并执行 `595 -> 593 -> 594` 会话密钥协商及 `546 -> 547` 绑定（使用 AES-256-ECB + PKCS#7 与对密文十六进制 ASCII 字节计算的 HMAC-SHA256 传输 275 字节 `0x33` TLV 编码的 RSA-2048 公钥）。私钥按身份目录以 `0600` 权限持久化于 `trust_quickauth_keys.json`；为兼容手机 `MiTrustService` 通道 35 秒空闲回收而密码弹窗最长等待 60 秒的行为，绑定 TLS 会话密钥在通道空闲关闭后按 90 秒 TTL 保留，直至绑定消费或收到显式取消 `537`。
+3. **跨端认证、验签与平台差异**：绑定就绪后桌面端下发 `AuthAction(type = 4, feature = 1)`；收到手机 `562`（`auth_token_B`）后立即回传 `563`（`flash_timestamp: true`），唤起本机身份认证通过后以 RSA-2048 PKCS#1 v1.5 SHA-256 签发 `auth_token_A` 并回传 `563`。手机 HAL 验签通过后完成解锁并返回 `AuthEvent(type = 5, code = 0)`；普通投屏的 Trust 状态查询不创建解锁请求，也不会自动发送 `VerifyAction` / `BindAction` / `AuthAction`。平台本地二次认证边界：macOS 通过 `LocalAuthentication.framework` `LAContext`（`LAPolicyDeviceOwnerAuthentication`）强制系统 Touch ID / 登录密码确认；Linux 与 Windows 当前无额外系统二次认证弹窗，依赖活跃桌面会话中用户显式点击触发的 `unlock_gate` 与 `SameAccount` 加密通道鉴权（Windows Hello / Polkit 接入待后续补充）。
+4. **2026-12-30 真机验证（macOS + Xiaomi 17，WLAN）**：实测确认从零绑定到解锁认证全链路一次通过——`mitrustservice` 建链、`578 -> 577` 状态协商、`BindAction` 拉起手机锁屏密码确认、`595/593/594 + 546/547` 绑定公钥入库，以及 `AuthAction + 562/563` 触发 Mac Touch ID 并由手机 HAL 验签解锁（`onAuthAction callback code: 0`）。
+
 同时，桌面点击手机「最近应用」发送 `ProtoRequestAppScreen`（消息 62）时，统一使用已实机验证的 `window_type = 2`（`WINDOW`）、`orientation = 1`（`VERTICAL`）、`request_type = 0` 且宽高密度置零，让手机按原生竖屏比例创建应用子屏（横屏应用仍可由手机通过 `SIZE_CHANGED` 自主横屏），避免 `window_type = 1` + `orientation = 0` 触发 3:2 平板横屏布局。
 
 同日 Linux 真机复测，保持电脑主屏关闭，从手机先后发送两次应用。手机复用了 WLAN 控制通道。两次均收到事件 16、原因 1，电脑回复事件 27 并提交消息 62，手机返回来源 6 的 `ON_CREATE`，屏幕编号分别为 1 和 2，显示会话编号均为 0。事件 23 在第一次预备请求前已完成应答，两次建屏之间没有新的要约。原处理在预备时丢弃早到的材料，首屏等待鉴权超时，次屏被判为重复会话。以下实现综合了该次信令、本地 MirrorOS3 参考实现与回环测试。
 
 1. `relay.y0.A` 收到事件 16、原因 1 后调用 `K.h`，传入 `SEND_APP=6`。手机的 `C0674s0.q0` 从待发送状态读取包名、任务号和目标组件。桌面端无需猜测包名或任务号。`RELAY_APP=7` 与电脑最近应用的 `OPEN_OUTBOUND_APP=3` 各有独立入口。
-2. 参考实现通过 `B.w` 选择事件 27 或 17。本项目在已认证的原生 WLAN 和 P2P 路径选择 27，无租约兼容入口选择 17。该映射是兼容策略。冷启动时补充信任查询、握手和屏幕参数，已有屏幕时复用设备状态。相同预备会话重传只回复应答。
+2. 参考实现通过 `B.w` 选择事件 27 或 17。本项目在已认证的原生 WLAN 和 P2P 路径选择 27，无租约兼容入口选择 17。该映射是兼容策略。冷启动时先发送带设备名的握手，再补充信任查询和屏幕参数，已有屏幕时复用设备状态。普通投屏只读取 Trust 状态，不自动发送 `VerifyAction` 拉起手机解锁界面。相同预备会话重传只回复应答。
 3. `CommonMessageHandler`、`sink.g.P0/V0`、`AbstractC0730j.a` 和 `RequestAppScreenOuterClass` 给出了窗口能力与字段布局。非握手消息 64 声明 `app_drag_drop` 时发送 62 请求开窗，否则发送动作 4 并携带来源 6。两者互斥。消息 62 不带预备会话编号，实际屏幕编号以手机返回的显示配置为准。
 4. `protocol/app_relay.rs` 跟踪应答和开屏提交，建屏期限为 25 秒。若显示会话编号不同，仅在来源匹配且待处理请求唯一时关联。显示就绪后由屏幕操作等待鉴权 12 秒，RTSP 协商期限为 25 秒。
 5. 参考实现 `DisplayManagerImpl.openDisplay` 包含 `Display.A0` 逐屏交换和使用 WLAN 通道材料的分支。本项目的 `protocol/window_auth.rs` 将会话编号 0 视作未分配编号。只有具备显式窗口能力、当前认证租约已提交初始公钥应答、唯一发送应用的开屏请求已提交且来源匹配时，才允许无编号应用屏幕按实际屏幕编号分别启动。带编号会话仍执行逐屏关联。换租约后不能沿用旧凭据。每个媒体连接都须单独完成 RTSP 协商。

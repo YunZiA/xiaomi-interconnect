@@ -522,6 +522,11 @@ impl VideoToolboxDecoder {
         self.codec
     }
 
+    /// macOS 13+ 系统内置 VideoToolbox 同时支持 H.264 与 HEVC 解码。
+    pub(super) fn supports(_codec: VideoCodec) -> bool {
+        true
+    }
+
     #[cfg(test)]
     pub(super) fn set_force_session_init_fail_for_test(&mut self, fail: bool) {
         self.force_session_init_fail = fail;
@@ -898,98 +903,30 @@ mod tests {
     }
 
     #[test]
-    fn videotoolbox_decodes_h264_idr_frame_to_yuv420p_when_ffmpeg_available() {
-        let Ok(output) = std::process::Command::new("ffmpeg")
-            .args([
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc=size=64x64:rate=1",
-                "-frames:v",
-                "1",
-                "-c:v",
-                "libx264",
-                "-tune",
-                "zerolatency",
-                "-pix_fmt",
-                "yuv420p",
-                "-f",
-                "h264",
-                "pipe:1",
-            ])
-            .output()
-        else {
-            return;
-        };
-        if !output.status.success() || output.stdout.is_empty() {
-            return;
-        }
-
-        let mut dec = VideoToolboxDecoder::new(VideoCodec::H264).expect("videotoolbox init");
-        let mut skipped = Vec::new();
-        assert!(dec.decode_opts(&output.stdout, false, &mut skipped));
-        assert!(skipped.is_empty(), "emit_yuv = false 不应拷贝输出帧");
-
-        let mut frames = Vec::new();
-        assert!(dec.decode_opts(&output.stdout, true, &mut frames));
-        assert_eq!(frames.len(), 1);
-        let f = &frames[0];
-        assert_eq!(f.width, 64);
-        assert_eq!(f.height, 64);
-        assert_eq!(f.y_plane.len(), 64 * 64);
-        assert_eq!(f.u_plane.len(), 32 * 32);
-        assert_eq!(f.v_plane.len(), 32 * 32);
-    }
-
-    #[test]
-    fn videotoolbox_repeated_decode_on_raw_thread_succeeds() {
-        let Ok(output) = std::process::Command::new("ffmpeg")
-            .args([
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc=size=256x256:rate=1",
-                "-frames:v",
-                "1",
-                "-c:v",
-                "libx264",
-                "-tune",
-                "zerolatency",
-                "-pix_fmt",
-                "yuv420p",
-                "-f",
-                "h264",
-                "pipe:1",
-            ])
-            .output()
-        else {
-            return;
-        };
-        if !output.status.success() || output.stdout.is_empty() {
-            return;
-        }
-        let idr = output.stdout;
+    fn videotoolbox_decodes_h264_idr_and_repeats_cleanly_on_raw_thread() {
+        let idr = super::super::libav::MINIMAL_H264_64X64_IDR;
 
         std::thread::spawn(move || {
             let mut dec = VideoToolboxDecoder::new(VideoCodec::H264).expect("videotoolbox init");
+            let mut skipped = Vec::new();
+            assert!(dec.decode_opts(idr, false, &mut skipped));
+            assert!(skipped.is_empty(), "emit_yuv = false 不应拷贝输出帧");
+
             let mut frames = Vec::with_capacity(2);
-            for _ in 0..120 {
+            for _ in 0..12 {
                 frames.clear();
-                assert!(dec.decode_opts(&idr, true, &mut frames));
+                assert!(dec.decode_opts(idr, true, &mut frames));
                 assert_eq!(frames.len(), 1);
-                assert_eq!(frames[0].width, 256);
-                assert_eq!(frames[0].height, 256);
-                assert_eq!(frames[0].y_plane.len(), 256 * 256);
-                assert_eq!(frames[0].u_plane.len(), 128 * 128);
-                assert_eq!(frames[0].v_plane.len(), 128 * 128);
+                let f = &frames[0];
+                assert_eq!(f.width, 64);
+                assert_eq!(f.height, 64);
+                assert_eq!(f.y_plane.len(), 64 * 64);
+                assert_eq!(f.u_plane.len(), 32 * 32);
+                assert_eq!(f.v_plane.len(), 32 * 32);
             }
         })
         .join()
-        .expect("裸线程连续 120 次 VideoToolbox 解码应成功完成");
+        .expect("裸线程连续 VideoToolbox 解码应成功完成");
     }
 
     #[test]

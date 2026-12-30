@@ -6,7 +6,7 @@ use anyhow::{ensure, Context, Result};
 use interconnect_core::sdk::{
     host_adapter::{HostSnapshot, LocalCapabilities, LocalDeviceDescriptor, LocalInterfaceInfo, LocalNetworkIdentity, NetworkInterfaceInfo},
     identity_provider::{DeviceIdentity, IdentityProvider, ServiceToken},
-    BusinessServiceInfo, HardwareDescriptor, PeerIdentity,
+    HardwareDescriptor, PeerIdentity,
 };
 use std::{path::Path, sync::Arc};
 
@@ -36,12 +36,7 @@ impl ReceiverHost {
             model_name: primary.local_device.model_name,
             capabilities: LocalCapabilities {
                 // 发现项与可接入的两个 Transfer 服务名分开，避免沿用电脑的 P2P 能力缓存。
-                business_services: vec![BusinessServiceInfo {
-                    package_name: "com.miui.mishare.connectivity".into(),
-                    service_name: "miLyraShare".into(),
-                    flag: 1,
-                    ..Default::default()
-                }],
+                business_services: vec![crate::runtime::service_registration::other_pc_share()],
                 mdns_extensions: Vec::new(),
             },
         };

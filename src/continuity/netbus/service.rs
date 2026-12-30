@@ -50,7 +50,7 @@ pub fn supported_logical_service(service_name: &str) -> Option<SupportedLogicalS
     // 保留已实现的互传服务名称及历史别名；包名前缀 pcmanager 本身并不代表互传。
     if matches!(bare, "miLyraShare" | "milyraShare" | "miLyraShareTransfer"
         | "miShare" | "miShareBasic" | "mishare" | "ExpressChannel" | "com.miui.mishare.connectivity.ExpressChannel"
-        | "miOneHopShare" | "miOneHopShareBasic" | "miOneHopShareAdvance" | "miNfcShare"
+        | "miOneHopShare" | "miOneHopShareBasic" | "miOneHopShareAdvance"
         | "00270525" | "00370E2E")
         || (bare == service_name && matches!(bare, "Transfer" | "Share")) {
         return Some(MiShare);

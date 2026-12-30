@@ -2,199 +2,214 @@
   <img src="assets/images/app_icon.png" width="88" alt="" />
 </p>
 
-<h1 align="center">小米互联 (Xiaomi Interconnect)</h1>
+<h1 align="center">Xiaomi Interconnect</h1>
 
 <p align="center">
-  让 macOS、Windows 与 Linux 作为同账号设备原生接入小米澎湃互联
+  Connect macOS, Windows, and Linux desktops natively to Xiaomi HyperConnect under the same Xiaomi Account
 </p>
 
 <p align="center">
-  <a href="#下载与安装">下载安装</a> &nbsp;|&nbsp;
-  <a href="#快速上手">快速上手</a> &nbsp;|&nbsp;
-  <a href="CONTRIBUTING.md">贡献指南</a>
+  <a href="#download-and-installation">Download</a> &nbsp;|&nbsp;
+  <a href="#quick-start">Quick Start</a> &nbsp;|&nbsp;
+  <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-> **免责声明**：本项目为社区独立开发的跨平台协议互操作客户端，非小米官方产品，与小米集团无隶属或背书关系。请勿用于任何违反当地法律法规或服务条款的用途。
+<p align="center">
+  <strong>English</strong> &nbsp;|&nbsp;
+  <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+> **Disclaimer**: This project is an independent, community-developed cross-platform protocol interoperability client. It is not an official Xiaomi product and is not affiliated with or endorsed by Xiaomi Corporation. Do not use it in violation of local laws, regulations, or terms of service.
 
 ---
 
-## 界面预览
+## Interface Preview
 
 <p align="center">
   <img src="docs/images/ui-devices.png" width="880" alt="" />
 </p>
 
-| 跨端剪贴板 | 小米互传 | 手机通知流转 |
+| Cross-Device Clipboard | MiShare | Phone Notifications |
 | :---: | :---: | :---: |
 | <img src="docs/images/ui-clipboard.png" alt="" /> | <img src="docs/images/ui-mishare.png" alt="" /> | <img src="docs/images/ui-notifications.png" alt="" /> |
 
 ---
 
-## 核心亮点
+## Highlights
 
-- **双通道跨端剪贴板**：电脑与小米手机/平板双向实时同步文本、富文本与图片；同局域网高速直达，手机关闭 Wi-Fi 时自动回退低功耗蓝牙（BLE）同步文本。
-- **小米互传（MiShare）**：拖拽文件到设备卡片即可高速发送，macOS 内置访达右键「使用小米互传发送」快捷菜单；支持局域网高速直传及脱机热点/蓝牙回退，未授权入站请求默认弹窗确认。
-- **手机通知流转**：短信、验证码与应用消息实时推送至桌面，提醒弹窗支持一键复制验证码或全文，默认过滤音乐切歌等媒体播放控制通知。
-- **妙享投屏与全场景协同**：支持手机投屏与桌面鼠标反向触控（独立硬件渲染窗口）、实时显示手机亮灭屏与电量、一键响铃查找手机、浏览下载手机远程文件，以及查看小米云（相册、笔记、待办、查找设备）。
-- **超轻量后台常驻与自动更新**：纯 Rust + GPUI 原生构建，自动跟随系统深浅色主题；后台守护进程零 GPU 占用常驻托盘，关闭主窗口即释放图形内存；「设置 → 关于」内置稳定版 / 预览版更新检查。
+- **Dual-Channel Cross-Device Clipboard**: Real-time bidirectional sync of plain text, rich text, and images between your computer and Xiaomi phones/tablets. Uses high-speed direct transfer on the same LAN and automatically falls back to Bluetooth Low Energy (BLE) for text when Wi-Fi is turned off on the phone.
+- **MiShare File Transfer**: Drag and drop files onto a device card for high-speed transfers, plus a built-in **Send with MiShare** Finder context menu on macOS. Supports high-speed LAN transfers with hotspot/BLE fallback, and prompts for confirmation on unauthorized inbound requests by default.
+- **Phone Notification Relay**: Pushes SMS messages, verification codes, and app notifications to your desktop in real time. Toast popups support one-click copying of verification codes or full text, and filter out media playback controls (such as track changes) by default.
+- **Screen Mirroring & Continuity**: Mirror your phone screen with desktop mouse reverse touch control in a dedicated hardware-rendered window, monitor phone screen state and battery in real time, ring your phone to find it, browse and download phone files remotely, and access Xiaomi Cloud (Photos, Notes, Tasks, and Find Device).
+- **Ultra-Lightweight Background Daemon & Built-In Updates**: Built natively in pure Rust + GPUI with automatic system light/dark theme switching. The background daemon stays in the system tray with zero GPU usage and frees all graphics memory as soon as the main window closes. Built-in stable / nightly update checks are available in **Settings → About**.
 
 ---
 
-## 下载与安装
+## Download and Installation
 
-直接从 GitHub Releases 获取对应平台的预编译安装包（均附带 `SHA256SUMS.txt` 校验文件）：
+Download prebuilt packages for your platform from GitHub Releases (each release includes `SHA256SUMS.txt` checksums):
 
-- **[下载最新稳定版（Latest）](https://github.com/YunZiA/xiaomi-interconnect/releases/latest)** — 推荐日常使用
-- **[下载滚动预览版（Nightly）](https://github.com/YunZiA/xiaomi-interconnect/releases/tag/nightly)** — 体验最新主干功能与修复
+- **[Download Latest Stable Release](https://github.com/YunZiA/xiaomi-interconnect/releases/latest)** — Recommended for daily use
+- **[Download Nightly Preview](https://github.com/YunZiA/xiaomi-interconnect/releases/tag/nightly)** — Try the latest features and fixes from `main`
 
-| 平台 | 推荐安装包 | 安装与首次运行说明 |
+| Platform | Recommended Package | Installation & First-Run Notes |
 | :--- | :--- | :--- |
-| **macOS** (13.0+) | Apple Silicon：`*-macos-arm64.dmg`<br>Intel：`*-macos-x86_64.dmg` | 打开 `.dmg` 将 `XiaomiInterconnect.app` 拖入「应用程序（`/Applications`）」。社区未公证构建首次打开若遇系统拦截，请在「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端执行下方放行命令。 |
-| **Windows** (10/11 x64) | `*-windows-x64.zip` | 解压后直接运行单文件 `xiaomi_interconnect.exe`（资源已内嵌，免安装）。首次运行如弹出 Windows 防火墙提示，请勾选允许**专用网络**通信。 |
-| **Linux** (x64) | 便携推荐：`*-linux-amd64.AppImage`<br>Debian / Ubuntu：`*-linux-amd64.deb`<br>通用归档：`*-linux-amd64.tar.gz` | AppImage 赋予执行权限即可直接运行；`.deb` 支持系统级安装；`.tar.gz` 内置单用户 `install.sh`（自动配置桌面入口与开机自启）。 |
-| **Linux** (ARM64 / AArch64) | Debian / Ubuntu 用 `*-linux-arm64.deb`<br>通用归档 `*-linux-arm64.tar.gz`<br>便携版 `*-linux-arm64.AppImage`（如有） | 适用于 64 位 ARM Linux 桌面。若所选版本没有 ARM64 附件，可[从源码原生打包](#开发者与源码构建)。 |
+| **macOS** (13.0+) | Apple Silicon: `*-macos-arm64.dmg`<br>Intel: `*-macos-x86_64.dmg` | Open the `.dmg` and drag `XiaomiInterconnect.app` into `/Applications`. Because community builds are not Apple-notarized, if Gatekeeper blocks the first launch, click **Open Anyway** in **System Settings → Privacy & Security**, or run the command below in Terminal. |
+| **Windows** (10/11 x64) | `*-windows-x64.zip` | Extract and run the single-file `xiaomi_interconnect.exe` (all assets are embedded; no installer required). If Windows Firewall prompts on first launch, allow communication on **Private networks**. |
+| **Linux** (x64) | Portable: `*-linux-amd64.AppImage`<br>Debian / Ubuntu: `*-linux-amd64.deb`<br>Fedora: `*-linux-amd64.rpm`<br>Generic archive: `*-linux-amd64.tar.gz` | Make the AppImage executable to run directly; `.deb` and `.rpm` provide system-wide installation; `.tar.gz` bundles a single-user `install.sh` that configures the desktop entry and autostart. |
+| **Linux** (ARM64 / AArch64) | Debian / Ubuntu: `*-linux-arm64.deb`<br>Fedora: `*-linux-arm64.rpm`<br>Generic archive: `*-linux-arm64.tar.gz`<br>Portable: `*-linux-arm64.AppImage` (when available) | For 64-bit ARM Linux desktops. If a release does not include ARM64 assets, you can [package natively from source](#building-from-source). |
 
-Linux 可用 `uname -m` 查看架构。`aarch64` 或 `arm64` 选 `linux-arm64`，`x86_64` 选 `linux-amd64`。32 位 ARM 系统（如 `armv7l`）无法使用 ARM64 包。
+On Linux, check your architecture with `uname -m`. Choose `linux-arm64` for `aarch64` or `arm64`, and `linux-amd64` for `x86_64`. 32-bit ARM systems (such as `armv7l`) cannot use ARM64 packages.
 
 <details>
-<summary>展开查看各平台常用安装 / 放行命令</summary>
+<summary>Show common installation & Gatekeeper commands by platform</summary>
 
-**macOS 首次打开 Gatekeeper 放行：**
+**macOS first-launch Gatekeeper clearance:**
 
 ```bash
 xattr -cr /Applications/XiaomiInterconnect.app
 ```
 
-**Linux 安装与卸载**
+**Linux installation and uninstallation**
 
-以下以 ARM64 为例，x86_64 用户将文件名中的 `arm64` 改为 `amd64`。在下载目录中按格式选择一组命令。
+The examples below use ARM64; on `x86_64`, replace `arm64` with `amd64` in the filename. Run the command for your package format in your download directory.
 
 ```bash
-# Debian / Ubuntu 系统级安装，交由 apt 解析依赖
+# Debian / Ubuntu system-wide installation (apt resolves dependencies)
 sudo apt install ./xiaomi-interconnect-*-linux-arm64.deb
 ```
 
 ```bash
-# AppImage 单文件便携运行（无需 root）
+# Fedora system-wide installation or upgrade. When installed via RPM, in-app updates download the matching RPM architecture.
+sudo dnf install ./xiaomi-interconnect-*-linux-arm64.rpm
+```
+
+```bash
+# Single-file portable AppImage (no root required)
 chmod +x xiaomi-interconnect-*-linux-arm64.AppImage
 ./xiaomi-interconnect-*-linux-arm64.AppImage
 ```
 
 ```bash
-# tar.gz 单用户安装（无需 sudo）
+# Single-user tar.gz installation (no sudo required)
 tar -xzf xiaomi-interconnect-*-linux-arm64.tar.gz
 ./xiaomi-interconnect-*-linux-arm64/install.sh
 ```
 
-卸载 `.tar.gz` 单用户安装时，运行 `~/.local/opt/xiaomi-interconnect/uninstall.sh`。
+To uninstall a `.tar.gz` single-user installation, run `~/.local/opt/xiaomi-interconnect/uninstall.sh`.
 
-AppImage 和 `.tar.gz` 仍依赖系统图形库。如果启动时提示缺少 `libxkbcommon-x11.so.0`，Debian / Ubuntu 用户可运行 `sudo apt install libxkbcommon-x11-0`，或改用 `.deb` 让 apt 安装依赖。若提示系统的 glibc 版本过低，可在本机[从源码打包](#开发者与源码构建)。
+AppImage and `.tar.gz` still depend on system graphics libraries. If launch fails with a missing `libxkbcommon-x11.so.0`, Debian / Ubuntu users can run `sudo apt install libxkbcommon-x11-0`, or install the `.deb` package so `apt` pulls dependencies automatically. If the system glibc version is too old, [build from source](#building-from-source) on the target machine.
 
 </details>
 
 ---
 
-## 快速上手
+## Quick Start
 
-1. **手机端准备**  
-   使用小米/红米手机或平板（建议 Xiaomi HyperOS），同时开启 **WLAN 与蓝牙**，确认已登录小米账号，并在系统「设置 → 更多连接 / 互联互通」中开启跨设备剪贴板、小米互传与协同相关开关。
-2. **桌面端登录与授权**  
-   启动桌面客户端，登录**同一个小米账号**并完成二次验证。首次启动请按系统提示允许**蓝牙**与**本地网络**权限，稍等数秒即可在「设备互联」页看到在线设备。
-3. **小米电脑同网收件（实验性）**
-   - 保持「小米电脑」身份，在「设置 → 设备互联 → 高级网络设置」开启「纯局域网接收」。首次需确认申请独立设备证书。手机分享时选择名称带「（局域网）」的目标。原电脑目标继续沿用现有直连策略。[使用与验证说明](docs/modules/02_mishare_file_transfer.md#小米电脑双身份局域网接收)
-4. **macOS 推荐配置**
-   - **切换 MacBook 独立身份**：前往「设置 → 设备互联」，按指引首次申请独立证书并切换为 `MacBook` 模式（默认优先局域网、禁止自动切换 Wi-Fi，可获得更佳的同网互传与妙享投屏反控体验）。
-   - **启用访达右键发送**：前往 macOS「系统设置 → 通用 → 登录项与扩展 → 访达扩展」勾选启用小米互联扩展，即可在访达右键文件选择「使用小米互传发送」。
+1. **Prepare Your Phone**<br>
+   Use a Xiaomi/Redmi phone or tablet (Xiaomi HyperOS recommended). Turn on both **WLAN and Bluetooth**, sign in to your Xiaomi Account, and enable Cross-Device Clipboard, MiShare, and related continuity toggles under **Settings → More connectivity options / Interconnectivity**.
+2. **Sign In and Grant Permissions on Desktop**<br>
+   Launch the desktop client, sign in with the **same Xiaomi Account**, and complete two-factor verification. When prompted on first launch, allow **Bluetooth** and **Local Network** permissions. Online devices should appear in the **Interconnect** view within a few seconds.
+3. **Xiaomi PC LAN-Only Receiving (Experimental)**
+   - Keep the **Xiaomi PC** identity and enable **LAN-only receiving** under **Settings → Interconnect → Advanced Network**. You will be asked to confirm requesting a separate device certificate the first time. When sharing from your phone, pick the target whose name ends with `（局域网）`. The primary PC target continues using the existing direct-connection policy. [Usage & verification notes (Chinese)](docs/modules/02_mishare_file_transfer.md#小米电脑双身份局域网接收)
+4. **Other PC Primary Identity (Experimental)**
+   - Select **Other PC** under **Settings → Interconnect → Primary** to use LAN MiShare and try cross-device clipboard sync and Remote Files. The app reuses your existing LAN-only receiving certificate if available. [Usage & verification notes (Chinese)](docs/modules/15_other_pc_identity.md)
+5. **Per-Service Identity Assignments (Experimental)**
+   - Choose a secondary identity under **Settings → Interconnect → Service Assignments**. Pick any two of **Xiaomi PC**, **MacBook**, and **Other PC**, and assign individual services to either identity. The secondary identity uses LAN only. Changing assignments disconnects active sessions. Click **Restore Default** to return to the previous receiving setup. [Combinations & limitations (Chinese)](docs/modules/16_identity_routing.md)
+   - **Network & Direct** settings apply only to the primary identity; secondary identities always use LAN. [Network settings (Chinese)](docs/modules/16_identity_routing.md#网络策略)
+6. **Recommended macOS Setup**
+   - **Switch to the standalone `MacBook` identity**: Open **Settings → Interconnect**, follow the prompt to request a standalone certificate for the first time, and switch to `MacBook` mode (prefers LAN and prevents automatic Wi-Fi switching by default for smoother same-network MiShare and Screen Mirroring reverse control).
+   - **Enable Finder right-click sending**: Open macOS **System Settings → General → Login Items & Extensions → Finder Extensions** and enable the Xiaomi Interconnect extension to get **Send with MiShare** in Finder's right-click menu.
 
 ---
 
-## 功能与平台支持
+## Features and Platform Support
 
-| 功能 | macOS | Windows | Linux | 说明 |
+| Feature | macOS | Windows | Linux | Notes |
 | :--- | :---: | :---: | :---: | :--- |
-| **双向剪贴板同步** | ✅ | ✅ | ✅ | 局域网支持文本、富文本与图片；蓝牙离线短文本三端可用，BLE 长文本拉取已在 Windows 实测通过 |
-| **小米互传 (MiShare)** | ✅ | ✅ | ✅ | 同网高速互传三端可用；macOS 同网及手机热点双向实测通过（默认优先局域网、禁止自动切网）；Linux 支持 Wi-Fi P2P 直连 |
-| **手机通知流转** | ✅ | ✅ | ✅ | 局域网与云端 MiPush 双通道，支持一键复制验证码与自动过滤媒体控制通知 |
-| **屏幕状态与响铃查找** | ✅ | ✅ | ✅ | 实时同步手机亮灭屏、电量与充电状态，支持向手机下发查找响铃 |
-| **妙享投屏与反向控制** | ⚠️ | ⚠️ | ⚠️ | 独立硬件渲染窗口与鼠标触控反控已在 macOS `MacBook` 身份下同网实测通过，跨平台与多机型兼容持续完善中 |
-| **MacBook 独立身份与扫码组网** | ✅ | ✅ | ✅ | 支持按需申请独立证书与身份隔离、扫码组网入口及 macOS 热点断开后原网恢复 |
-| **远程文件与小米云服务** | ⚠️ | ⚠️ | ⚠️ | 支持浏览下载手机远程文件及查看小米云相册、笔记、待办与查找设备，跨机型兼容持续验证中 |
-| **零 GPU 后台驻留与内置更新** | ✅ | ✅ | ✅ | 关闭窗口即释放图形内存，支持系统托盘控制、开机自启与稳定版/预览版更新检查 |
+| **Bidirectional Clipboard Sync** | ✅ | ✅ | ✅ | Text, rich text, and images over LAN; offline short text over BLE works on all three platforms; BLE long-text pull verified on Windows |
+| **MiShare File Transfer** | ✅ | ✅ | ✅ | High-speed same-LAN transfers on all three platforms; macOS same-LAN and phone hotspot bidirectional transfers verified (prefers LAN and blocks automatic Wi-Fi switching by default); Linux supports Wi-Fi P2P direct transfer |
+| **Phone Notification Relay** | ✅ | ✅ | ✅ | Dual LAN + Xiaomi Cloud MiPush channels, with one-click verification code copy and automatic media-control filtering |
+| **Screen State & Ring to Find** | ✅ | ✅ | ✅ | Live phone screen on/off, battery level, and charging status sync, plus remote ring to locate your phone |
+| **Screen Mirroring & Reverse Control** | ⚠️ | ⚠️ | ⚠️ | Standalone hardware-rendered window and mouse touch reverse control verified on macOS over LAN under the `MacBook` identity; cross-platform and multi-device compatibility is ongoing |
+| **MacBook Standalone Identity & QR Pairing** | ✅ | ✅ | ✅ | On-demand standalone certificate enrollment with identity isolation, QR pairing entry, and automatic Wi-Fi restoration after disconnecting from a phone hotspot on macOS |
+| **Remote Files & Xiaomi Cloud** | ⚠️ | ⚠️ | ⚠️ | Browse/download remote phone files and access Xiaomi Cloud Photos, Notes, Tasks, and Find Device; cross-device compatibility is still being validated |
+| **Zero-GPU Background Daemon & Built-In Updates** | ✅ | ✅ | ✅ | Closing the window releases all graphics memory; supports system tray controls, launch at login, and stable/nightly update checks |
 
-> **规划中 / 暂未开放的能力**：应用接续、键鼠共享、跨端相机、通话流转与网络协同目前仅保留底层协议桩，尚未面向用户开放。各模块实测边界见 [核心模块技术文档](docs/modules/README.md)。
-
----
-
-## 隐私与安全
-
-- **直连无第三方服务器**：账号登录与小米云同步直连小米官方接口；设备间的剪贴板、文件互传、通知流转与投屏均在局域网或蓝牙内基于 X.509 设备证书与 D2D 协商密钥端到端加密，不经过任何第三方中转服务器。
-- **系统级凭据保管**：登录令牌由各操作系统原生凭据库加密存储（macOS Keychain / Windows DPAPI / Linux Secret Service），不以明文落盘。
-- **最小化外发与脱敏诊断**：应用通知图标仅按应用包名解析并本地缓存 30 天，绝不外发通知或剪贴板正文；诊断导出自动剔除账号、设备标识与正文内容。
+> **Planned / Not Yet Enabled**: App handoff, keyboard/mouse sharing, cross-device camera, call relay, and network sharing currently have only underlying protocol stubs and are not yet exposed to users. See [Core Module Technical Docs (Chinese)](docs/modules/README.md) for per-module verification boundaries.
 
 ---
 
-## 常见问题与反馈
+## Privacy and Security
 
-<details>
-<summary>开启小米云高级数据保护后，如何验证可信设备并同步内容？</summary>
-
-**实验性功能，尚未完成真实账号联调。** 在笔记、待办或相册页触发同步。出现端到端加密提示时，点击「发送验证码」，在应用内输入可信设备通知中的六位数字，点击「验证并同步」。不要在问题反馈中附上验证码或密钥。无需关闭高级数据保护。
-
-授权仅在本次后台登录会话有效。退出登录、重启后台或云端更新密钥后需要重新验证。受保护的内容和缩略图不写入普通缓存，主动下载的照片和视频会以可直接打开的文件保存到所选目录。按参考客户端的字段范围，笔记标题、文件名和目录等元数据不在内容加密范围内。云空间配额和查找设备独立同步。
-
-目前可解密笔记正文、摘要、子笔记、待办及相册文件，支持普通笔记、简单待办、笔记图片及相册原件的加密写入。带子笔记的记录暂不支持编辑，正文和摘要不同的复合待办可切换完成状态，暂不支持改写正文。笔记摘要与正文不同时，写入时留空摘要，由客户端从正文生成。视频及无法本地解码的图片不会生成上传缩略图。[协议范围与验证说明](docs/modules/08_storage_and_ui_boundaries.md#小米云内容写入与账号代次)
-
-</details>
-
-<details>
-<summary>登录后搜不到手机，或设备一直显示“未连接”怎么办？</summary>
-
-1. 确认手机与电脑登录的是**同一个小米账号**，且两端均已开启 **蓝牙** 与 **WLAN**。
-2. 确认两端处于同一局域网子网，且路由器未开启 **AP 隔离 / 访客网络隔离**。
-3. 检查系统权限：macOS 需在「系统设置 → 隐私与安全性」中允许「蓝牙」与「本地网络」；Windows 需在防火墙放行 `xiaomi_interconnect.exe`；开启全局代理或 TUN 虚拟网卡时，建议将局域网网段加入直连绕过列表。
-
-</details>
-
-<details>
-<summary>macOS 提示“无法打开 / 已损坏”，或访达右键看不到「使用小米互传发送」？</summary>
-
-- **Gatekeeper 拦截**：由于社区版本未经 Apple 公证，首次打开可在「系统设置 → 隐私与安全性」点击「仍要打开」，或在终端执行 `xattr -cr /Applications/XiaomiInterconnect.app`。
-- **访达扩展未显示**：请将 `XiaomiInterconnect.app` 放入 `/Applications` 后至少启动一次，再到「系统设置 → 通用 → 登录项与扩展 → 访达扩展」勾选启用小米互联扩展。
-
-</details>
-
-<details>
-<summary>关闭主窗口后还会继续同步吗？如何彻底退出？</summary>
-
-会的。关闭主窗口仅退出界面子进程以释放 GPU 内存，轻量后台守护进程仍常驻系统托盘（macOS 菜单栏）维持剪贴板同步与设备连接。如需彻底停止服务，可右键系统托盘选择「退出」，或在「设置 → 关于」中点击「停止并退出」。
-
-</details>
-
-<details>
-<summary>Linux 环境下剪贴板、蓝牙或钥匙串异常如何排查？</summary>
-
-请确认系统已运行 `bluetoothd`（BlueZ）、`avahi-daemon`（mDNS 局域网发现）以及桌面钥匙串服务（如 GNOME Keyring / KWallet 提供的 Secret Service）。如在无头或精简桌面环境运行，可导出诊断包查看具体驱动初始化日志。
-
-</details>
-
-### 提交问题（Issue）
-
-遇到连接、互传或投屏异常时，可在客户端打开「设置 → 诊断」点击「导出诊断包」保存脱敏后的 `.json.gz` 文件，前往 [GitHub Issues](https://github.com/YunZiA/xiaomi-interconnect/issues) 提交问题时附上该文件、操作系统版本及手机公开市场型号即可。
+- **Direct Connections, No Third-Party Servers**: Account login and Xiaomi Cloud sync connect directly to official Xiaomi endpoints. Device-to-device clipboard sync, file transfers, notification relay, and screen mirroring are end-to-end encrypted over LAN or BLE using X.509 device certificates and D2D negotiated keys, with no third-party relay servers.
+- **OS-Native Credential Storage**: Login tokens are encrypted using each operating system's native secret store (macOS Keychain / Windows DPAPI / Linux Secret Service) and are never stored on disk in plaintext.
+- **Minimal Outbound Metadata & Redacted Diagnostics**: App notification icons are resolved by package name only and cached locally for 30 days; notification and clipboard bodies are never sent to external servers. Diagnostic exports automatically redact accounts, device identifiers, and content payloads.
 
 ---
 
-## 开发者与源码构建
+## FAQ and Feedback
 
-在 **ARM64 Linux 桌面**上安装 Rust 和 [Linux 构建依赖](docs/build.md#1-系统依赖首次准备) 后，可在仓库根目录直接运行原生打包脚本。
+<details>
+<summary>How do I verify a trusted device and sync Xiaomi Cloud when Advanced Data Protection is enabled?</summary>
+
+**Experimental feature — not yet end-to-end tested against a live account.** Trigger a sync on the **Notes**, **Tasks**, or **Photos** page. When the end-to-end encryption prompt appears, click **Send Code**, enter the 6-digit code from your trusted device notification inside the app, and click **Verify & Sync**. Never attach verification codes or keys to issue reports. You do not need to disable Advanced Data Protection.
+
+Authorization is valid only for the current daemon login session. Signing out, restarting the daemon, or rotating cloud keys requires re-verification. Protected content and thumbnails are not written to the regular cache; photos and videos you explicitly download are saved as directly readable files in your chosen folder. Following the reference client's field scope, metadata such as note titles, filenames, and folders is outside content encryption. Cloud storage quota and Find Device sync independently.
+
+Currently supported: decrypting note bodies, summaries, sub-notes, tasks, and cloud photos, as well as encrypted writes for standard notes, simple tasks, note images, and original gallery items. Records with sub-notes cannot yet be edited; composite tasks whose body and summary differ can toggle completion state but cannot edit the body. When a note's summary differs from its body, writes leave the summary empty for the client to derive from the body. Videos and images that cannot be decoded locally do not generate uploaded thumbnails. [Protocol scope & verification notes (Chinese)](docs/modules/08_storage_and_ui_boundaries.md#小米云内容写入与账号代次)
+
+</details>
+
+<details>
+<summary>My phone does not appear after signing in, or the device stays "Disconnected". What should I check?</summary>
+
+1. Confirm both your phone and computer are signed in to the **same Xiaomi Account**, with both **Bluetooth** and **WLAN** enabled.
+2. Confirm both devices are on the same LAN subnet and that your router does not have **AP isolation / guest network isolation** enabled.
+3. Check OS permissions: on macOS, allow **Bluetooth** and **Local Network** in **System Settings → Privacy & Security**; on Windows, allow `xiaomi_interconnect.exe` in Windows Firewall; if you use a global proxy or TUN virtual adapter, bypass local LAN subnets for direct connections.
+
+</details>
+
+<details>
+<summary>macOS says the app "cannot be opened / is damaged", or "Send with MiShare" is missing from Finder?</summary>
+
+- **Gatekeeper block**: Community builds are not Apple-notarized. On first launch, click **Open Anyway** in **System Settings → Privacy & Security**, or run `xattr -cr /Applications/XiaomiInterconnect.app` in Terminal.
+- **Finder extension missing**: Move `XiaomiInterconnect.app` to `/Applications`, launch it at least once, and then enable the Xiaomi Interconnect extension in **System Settings → General → Login Items & Extensions → Finder Extensions**.
+
+</details>
+
+<details>
+<summary>Does syncing continue after I close the main window? How do I quit completely?</summary>
+
+Yes. Closing the main window exits only the UI child process to release GPU memory; the lightweight background daemon stays in the system tray (macOS menu bar) to keep clipboard sync and device connections active. To stop the service completely, right-click the system tray icon and choose **Quit**, or click **Stop and Quit** under **Settings → About**.
+
+</details>
+
+<details>
+<summary>How do I troubleshoot clipboard, Bluetooth, or keyring issues on Linux?</summary>
+
+Make sure `bluetoothd` (BlueZ), `avahi-daemon` (mDNS LAN discovery), and a desktop Secret Service keyring (such as GNOME Keyring or KWallet) are running. On headless or minimal desktop environments, export a diagnostic bundle to inspect driver initialization logs.
+
+</details>
+
+### Reporting an Issue
+
+If you run into connection, file transfer, or screen mirroring issues, open **Settings → Diagnostics**, click **Export Diagnostic Bundle** to save a redacted `.json.gz` file, and attach it to a [GitHub Issue](https://github.com/YunZiA/xiaomi-interconnect/issues) along with your OS version and public phone model name.
+
+---
+
+## Building from Source
+
+On an **ARM64 Linux desktop**, once Rust and the [Linux build dependencies](docs/build.md#1-system-dependencies-first-time-setup) are installed, run the native packaging script from the repository root:
 
 ```bash
 ./scripts/package_release.sh
 ```
 
-`dist/` 下会生成 `*-linux-arm64.deb`、`*-linux-arm64.tar.gz` 和 `.sha256` 校验文件。AppImage 工具和运行时可用时还会生成 `*-linux-arm64.AppImage`。从 x86_64 Linux 交叉构建请参阅[打包指南](docs/build.md#linux-arm64-交叉打包)。
+This generates `*-linux-arm64.deb`, `*-linux-arm64.tar.gz`, and `.sha256` checksum files in `dist/`. When `appimagetool` and its runtime are available, `*-linux-arm64.AppImage` is also generated. For cross-packaging from x86_64 Linux, see the [Linux ARM64 cross-packaging guide](docs/build.md#linux-arm64-cross-packaging).
 
 <details>
-<summary>从源码快速编译（需要 Rust 工具链）</summary>
+<summary>Quick build from source (requires the Rust toolchain)</summary>
 
 ```bash
 git clone https://github.com/YunZiA/xiaomi-interconnect.git
@@ -202,19 +217,19 @@ cd xiaomi-interconnect
 cargo run --release
 ```
 
-各平台首次编译依赖、架构门禁检查与三端打包脚本，请详见[贡献指南](CONTRIBUTING.md)和[源码构建与打包指南](docs/build.md)。
+See the [Contributing Guide](CONTRIBUTING.md) and [Build and Packaging Guide](docs/build.md) for per-platform dependencies, architecture gates, and release scripts.
 
 </details>
 
-- [**贡献指南 (`CONTRIBUTING.md`)**](CONTRIBUTING.md) — Issue、Pull Request、代码规范、隐私要求与提交前自查
-- [**项目架构 (`docs/architecture.md`)**](docs/architecture.md) — 5 层架构图、进程模型与源码目录结构
-- [**源码构建与打包 (`docs/build.md`)**](docs/build.md) — 三端编译依赖、打包流水线与回归验证
-- [**核心模块技术文档 (`docs/modules/`)**](docs/modules/README.md) — 剪贴板、互传、通知、认证、投屏与 MacBook 身份的详细实现与验收记录
-- [**跨平台互联 SDK (`interconnect-sdk/`)**](interconnect-sdk/README.md) — 零 UI 依赖的协议内核与三端原生驱动 Workspace
-- [**底层协议逆向规范 (`docs/xiaomi_protocol.md`)**](docs/xiaomi_protocol.md) — 小米连续性协议帧格式与握手规范
+- [**Contributing Guide (`CONTRIBUTING.md`)**](CONTRIBUTING.md) — Issues, Pull Requests, coding guidelines, privacy rules, and pre-submission checks
+- [**Project Architecture (`docs/architecture.md`)**](docs/architecture.md) — 5-layer architecture diagram, process model, and source tree layout
+- [**Build and Packaging (`docs/build.md`)**](docs/build.md) — Platform build dependencies, packaging pipelines, and regression verification
+- [**Core Module Technical Docs (`docs/modules/`) (Chinese)**](docs/modules/README.md) — Detailed implementation and verification records for clipboard, MiShare, notifications, auth, mirroring, and MacBook identity
+- [**Cross-Platform Interconnect SDK (`interconnect-sdk/`)**](interconnect-sdk/README.md) — UI-free protocol core and native platform driver Cargo workspace
+- [**Continuity Wire Protocol Spec (`docs/xiaomi_protocol.md`) (Chinese)**](docs/xiaomi_protocol.md) — Reverse-engineered Xiaomi Continuity frame layouts and handshake specs
 
 ---
 
-## 开源许可证
+## License
 
-本项目（含桌面客户端与 [`interconnect-sdk`](interconnect-sdk/README.md)）基于 [**GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)**](LICENSE) 开源发布。
+This project (including the desktop client and [`interconnect-sdk`](interconnect-sdk/README.md)) is licensed under the [**GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)**](LICENSE).

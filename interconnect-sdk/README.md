@@ -1,34 +1,36 @@
-# 互联 SDK（Interconnect SDK）
+# Interconnect SDK
 
-互联 SDK 提供跨平台互联协议内核与平台驱动。本目录是独立的 Cargo Workspace，与小米互联桌面应用共用 Git 仓库。应用通过带版本要求的 Cargo 路径依赖接入各个 crate。
+> **English** | [简体中文](README.zh-CN.md)
+
+The Interconnect SDK provides the cross-platform continuity protocol core and native platform drivers. This directory is a standalone Cargo workspace sharing a Git repository with the Xiaomi Interconnect desktop application. The desktop app consumes its crates through versioned Cargo path dependencies.
 
 ## Workspace
 
-| crate | 职责 |
+| Crate | Responsibility |
 | --- | --- |
-| `interconnect-core` | 身份与认证、发现、会话生命周期、KCP、逻辑通道、RPC、加密流、MessageCenter Topic、BLE/P2P 协议及驱动契约 |
-| `interconnect-driver-linux` | Linux 原生 BLE、Wi-Fi P2P 及物理资源恢复 |
-| `interconnect-driver-windows` | Windows 原生 BLE、Wi-Fi P2P 及网络状态诊断 |
-| `interconnect-driver-macos` | macOS 原生 BLE（CoreBluetooth）、Wi-Fi 网络状态与个人热点切网恢复（CoreWLAN） |
+| `interconnect-core` | Identity and authentication, discovery, session lifecycle, KCP, logical channels, RPC, encrypted streams, MessageCenter Topics, BLE/P2P protocols, and driver contracts |
+| `interconnect-driver-linux` | Native Linux BLE, Wi-Fi P2P, and physical resource recovery |
+| `interconnect-driver-windows` | Native Windows BLE, Wi-Fi P2P, and network status diagnostics |
+| `interconnect-driver-macos` | Native macOS BLE (CoreBluetooth), Wi-Fi status, and personal hotspot Wi-Fi restoration (CoreWLAN) |
 
-Core 不依赖桌面应用、硬件驱动 crate 和 UI。默认 feature 支持使用已部署证书的完整认证；需要在线证书申请、刷新凭据及 `client_sign` 的宿主可选择 `account-enrol`。没有相应硬件支持时，应用可以注入空驱动集合，运行无硬件网络协议及回环测试。Linux、Windows 与 macOS 宿主可分别注入对应平台驱动 crate。
+`interconnect-core` has no dependency on the desktop application, hardware driver crates, or UI. Default features support full authentication with already-provisioned certificates; hosts that need online certificate enrollment, credential refresh, and `client_sign` can enable the `account-enrol` feature. When hardware support is unavailable, an application can inject an empty driver set to run hardware-free network protocols and loopback tests. Linux, Windows, and macOS hosts inject their corresponding platform driver crate.
 
-## 宿主接入
+## Host Integration
 
-桌面应用默认运行原生 SDK 模式，由 Engine 唯一监管 WLAN 与 BLE 平台角色。身份引导尚未完成时只运行发现；认证材料就绪后启动新代次，不开启旧监听器作为回退。
+The desktop application runs in native SDK mode by default, with the engine acting as the sole supervisor of WLAN and BLE platform roles. While identity bootstrap is incomplete, only discovery runs; once authentication material is ready, a new generation starts without falling back to legacy listeners.
 
-1. 实现 `sdk::host_adapter::HostAdapter` 和 `sdk::identity_provider::IdentityProvider`，提供自己的数据目录、账号、设备描述及一致的版本快照。
-2. 通过 `DriverSet` 注入当前平台支持的驱动。驱动仅依赖 Core 公共 `driver_api`。
-3. 创建 `InterconnectEngine`，注册 `ServiceSpec` 和 `RpcChannelHandler` / `StreamChannelHandler` / `TopicHandler`。
-4. 启动引擎，订阅有界事件、读取快照及连接已发现的对端。WLAN 使用 `connect_peer`，BLE 中心角色使用 `connect_ble_peer`；端点仅是候选，只有通过线路认证并满足服务策略的对端才获得业务通道。
-5. 主动 WLAN/BLE 连接返回 `ConnectionTask`，可等待本次认证与 MessageCenter 就绪、查询失败或取消未就绪任务。RPC 使用 `send_or_open_tracked` 或 `ChannelSender::send_tracked` 获得请求级交付凭据；通道通过租约快照查询实际协商和工作者状态。Topic 使用 `publish_topic_tracked`、`broadcast_topic_tracked` 或 `TopicContext::reply_tracked`，广播返回逐对端的交付凭据；不需要凭据的简单发布接口复用同一邮箱。主动 Stream 使用 `open_stream_channel` 请求协商，实际加密流在注册的处理器内独占收发。事件、入队和传输提交都不是业务成功，详见[可靠性契约](docs/reliability.md)。账号、文件确认、路径及业务数据语义始终由宿主或处理器决定。
-6. 使用 `notify_host_changed` 传播快照更新；身份代次变化撤销旧通道，停止完成后以新身份重新启动。业务回调可调用非阻塞 `request_stop`，不应在自己的工作线程等待 `stop`。
+1. Implement `sdk::host_adapter::HostAdapter` and `sdk::identity_provider::IdentityProvider` to supply your data directory, account, device description, and consistent versioned snapshots.
+2. Inject the platform-supported drivers through `DriverSet`. Drivers depend only on Core's public `driver_api`.
+3. Create an `InterconnectEngine` and register `ServiceSpec` along with `RpcChannelHandler` / `StreamChannelHandler` / `TopicHandler`.
+4. Start the engine, subscribe to bounded events, read snapshots, and connect to discovered peers. Use `connect_peer` for WLAN and `connect_ble_peer` for BLE central; endpoints are only candidates — business channels are granted only to peers that pass wire authentication and satisfy service policies.
+5. Outbound WLAN/BLE connections return a `ConnectionTask` to await authentication and MessageCenter readiness, inspect failures, or cancel pending tasks. For RPC, use `send_or_open_tracked` or `ChannelSender::send_tracked` to obtain request-level delivery receipts; inspect lease snapshots for actual channel negotiation and worker state. For Topics, use `publish_topic_tracked`, `broadcast_topic_tracked`, or `TopicContext::reply_tracked` (broadcasts return per-peer receipts; simple untracked publish APIs share the same mailbox). For outbound streams, request negotiation via `open_stream_channel`; the encrypted stream itself is owned exclusively by the registered handler. Events, enqueuing, and transport submission do not constitute business-level success — see the [Reliability Contract (Chinese)](docs/reliability.md). Accounts, file confirmations, paths, and business payload semantics remain the responsibility of the host or handler.
+6. Propagate snapshot updates via `notify_host_changed`; identity generation changes revoke old channels and restart under the new identity after stop completes. Business callbacks may call non-blocking `request_stop`, and must never wait on `stop` from their own worker thread.
 
-引擎与已认证路由门面的失败返回 `sdk::SdkResult`；使用 `error.code()` 分支处理稳定分类，使用 `error.cause()` 获取诊断上下文。发送队列入口保留 `ChannelSendError`，同样提供 `code()`，且 `into_payload()` 返还尚未投递的原始载荷。异步 `ChannelError` 事件同时包含错误码与诊断文本。
+Failures from the engine and authenticated route facades return `sdk::SdkResult`; branch on stable categories with `error.code()` and inspect diagnostic context with `error.cause()`. Send-queue entry points preserve `ChannelSendError`, which also exposes `code()` and returns the undelivered raw payload via `into_payload()`. Asynchronous `ChannelError` events include both an error code and diagnostic text.
 
-## 独立构建
+## Standalone Build
 
-从本目录执行：
+Run from this directory (`interconnect-sdk/`):
 
 ```sh
 cargo check --locked -p interconnect-core
@@ -38,21 +40,21 @@ python3 scripts/check_dependencies.py --target "$(rustc -vV | awk '/^host: / { p
 bash scripts/verify.sh
 ```
 
-SDK 的 `Cargo.lock` 与应用的锁文件分别解析、分别维护。Windows Core 使用 `windows-sys` 的原始 WinSock API，Windows Driver 保留 WinRT 所需的 `windows`。Core 的 Chrono 仅启用 `std` 做证书日期解析，普通墙钟时间戳走 `util::clock`，不依赖时区数据库。历史 X25519 密钥及展示字段已移除，Core 的认证仍使用 P-256；依赖门禁禁止重新引入 X25519、Curve25519 依赖以及默认 feature 中的 SHA-1。
+The SDK's `Cargo.lock` is resolved and maintained independently from the desktop application's lockfile. On Windows, Core uses raw WinSock APIs via `windows-sys`, while the Windows driver retains `windows` for WinRT. Core enables only `std` on `chrono` for certificate date parsing, while regular wall-clock timestamps go through `util::clock` without depending on timezone databases. Legacy X25519 keys and display fields have been removed and Core authentication continues to use P-256; dependency gates forbid reintroducing X25519/Curve25519 crates or SHA-1 under default features.
 
-Linux 默认 `bluer-backend` 继续使用现有经过业务实测的 D-Bus 绑定；可独立选择无需 `libdbus-sys` 的 zbus 后端：
+On Linux, the default `bluer-backend` uses the battle-tested D-Bus binding; a `zbus` backend without `libdbus-sys` can be selected independently:
 
 ```sh
 cargo check --locked -p interconnect-driver-linux --no-default-features --features zbus-backend --all-targets
 cargo test --locked -p interconnect-driver-linux --no-default-features --features zbus-backend
 ```
 
-同时选择两个 feature 时，两种后端均真实编译，默认仍选择 bluer；调用者可通过 `LinuxBleDriver::with_backend(LinuxBleBackend::Zbus)` 为单个实例明确选择 zbus，也可以配合通知策略使用 `with_backend_and_notification_mode`。依赖图仍包含 bluer，不能用于无原生 D-Bus 依赖的发布。未编译的后端不能动态回退替用。`verify.sh` 检查 Core feature 矩阵与依赖边界、Linux 两种后端及当前平台驱动。zbus 后端及连接级通知的生产切换仍需通过 [BLE 驱动验收](docs/ble-driver.md)。
+When both features are enabled, both backends compile and `bluer` remains the default; callers can explicitly pick `zbus` per instance via `LinuxBleDriver::with_backend(LinuxBleBackend::Zbus)` or pair it with a notification policy via `with_backend_and_notification_mode`. In that dual-feature build, `bluer` stays in the dependency graph, so it cannot be used for native-D-Bus-free releases. Uncompiled backends never fall back dynamically. `verify.sh` checks the Core feature matrix and dependency boundaries, both Linux backends, and the current host platform driver. Production cutover to the `zbus` backend and connection-level notifications still requires passing [BLE Driver Acceptance (Chinese)](docs/ble-driver.md).
 
-## 文档
+## Documentation
 
-- [架构与运行契约](docs/architecture.md)
-- [连接、通道和请求交付可靠性契约](docs/reliability.md)
-- [BLE 驱动契约](docs/ble-driver.md)
+- [Architecture and Runtime Contract (Chinese)](docs/architecture.md)
+- [Connection, Channel, and Request Delivery Reliability Contract (Chinese)](docs/reliability.md)
+- [BLE Driver Contract (Chinese)](docs/ble-driver.md)
 
-从桌面应用根目录执行 `bash scripts/verify.sh` 可同时验证应用和 SDK，并比较两份锁文件中公共类型的实际解析版本。单独使用 SDK 时，只需本目录内的清单、锁文件、源码及验证脚本。
+Running `bash scripts/verify.sh` from the desktop application root verifies both the application and the SDK, and compares resolved versions of shared types across both lockfiles. To use the SDK standalone, only the manifest, lockfile, source, and verification scripts inside this directory are needed.

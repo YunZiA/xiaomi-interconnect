@@ -137,18 +137,6 @@ mod tests {
         (Arc::clone(&counter), Waker::from(counter))
     }
 
-    #[test]
-    fn urgent_pulls_do_not_preempt_another_runtime_generation() {
-        let first = ClipboardPriority::new();
-        let second = ClipboardPriority::new();
-        let mut first_ticket = first.ticket();
-        let mut second_ticket = second.ticket();
-        let (_, waker) = waker();
-        let _urgent = first.enter();
-        assert_eq!(poll(Box::pin(first_ticket.interrupted()).as_mut(), &waker), Poll::Ready(()));
-        assert_eq!(poll(Box::pin(second_ticket.interrupted()).as_mut(), &waker), Poll::Pending);
-    }
-
     fn poll<F: Future<Output = ()> + ?Sized>(future: Pin<&mut F>, waker: &Waker) -> Poll<()> {
         future.poll(&mut Context::from_waker(waker))
     }

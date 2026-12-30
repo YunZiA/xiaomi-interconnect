@@ -123,16 +123,24 @@ mod tests {
 
     #[test]
     fn registered_activity_keeps_exchange_retry_unsubscribe_and_reenable_order() {
+        use crate::continuity::device_type::DeviceKind;
+
         let service = Arc::new(NotifyTransService::new());
         service.set_relay_enabled(false);
         let mut registry = RouteActivityRegistry::default();
         register(&mut registry, service.clone());
         let sessions = SessionHandle::default();
-        let mut route = registry.create(sessions.clone());
+        let admit = sessions.clone();
+        let mut route = registry.create_with_admission(move |peer| {
+            admit.is_active()
+                && admit
+                    .peer_identity(peer.short_id)
+                    .is_some_and(|registered| registered.cert_did == peer.cert_did)
+        });
         let peer = PeerIdentity::from_authenticated(Some("ABCDEF01"), "fixture-notification-cert", None).unwrap();
         let _registration = sessions.register(&peer).unwrap();
         let local = "fixture-local";
-        route.attach(&peer);
+        route.attach_for_capabilities(&peer, DeviceKind::XiaomiPhone.capabilities());
         assert!(route.poll_topic_frames(local, Instant::now()).unwrap().is_empty());
         assert!(route.due_channel_opens(local, Instant::now()).is_empty());
 

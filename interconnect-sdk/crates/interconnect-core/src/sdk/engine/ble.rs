@@ -65,6 +65,9 @@ impl EngineInner {
     /// 缺少单个可选角色不会阻止 WLAN；若驱动角色启动失败，发布实际状态而非伪造能力。
     pub(super) fn prepare_ble(&self, generation: u64, snapshot: &HostSnapshot, stop: &StopToken) -> Result<Option<BlePrepared>> {
         stop.check()?;
+        if self.host.wlan_only_identity() {
+            return Ok(None);
+        }
         let fixed_driver = self.drivers.ble.clone();
         let factory = self.ble_extensions.driver_factory();
         if fixed_driver.is_none() && factory.is_none() { return Ok(None); }

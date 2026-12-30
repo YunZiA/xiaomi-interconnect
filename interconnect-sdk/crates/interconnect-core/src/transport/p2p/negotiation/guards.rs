@@ -2,7 +2,8 @@
 
 use crate::domain::peer::ShortDeviceId;
 use crate::driver_api::wifi_p2p::{
-    NetworkAnomaly, P2pAction, P2pJoinGuard, WifiBand, WifiDirectMode, WifiP2pDriver,
+    NetworkAnomaly, P2pAction, P2pJoinGuard, WifiBand, WifiDirectMode, WifiInterfaceInfo,
+    WifiP2pDriver,
 };
 use crate::driver_api::StopToken;
 use crate::transport::p2p::{
@@ -232,7 +233,11 @@ impl TrackedP2pJoinGuard {
     }
 }
 
-impl P2pJoinGuard for TrackedP2pJoinGuard {}
+impl P2pJoinGuard for TrackedP2pJoinGuard {
+    fn associated_wifi_info(&self, include_frequency: bool) -> Option<WifiInterfaceInfo> {
+        self.inner.as_ref()?.associated_wifi_info(include_frequency)
+    }
+}
 
 impl Drop for TrackedP2pJoinGuard {
     fn drop(&mut self) {

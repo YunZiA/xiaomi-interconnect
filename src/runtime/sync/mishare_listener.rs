@@ -58,6 +58,10 @@ mod tests {
         assert!(listener.start(engine.clone(), addr, stop.clone()).is_err());
         assert!(listener.0.is_none());
         drop(blocker);
+        engine.set_primary_routing(true, false);
+        assert!(listener.start(engine.clone(), addr, stop.clone()).is_err());
+        assert!(listener.0.is_none());
+        engine.set_primary_routing(false, true);
         listener.start(engine.clone(), addr, stop).unwrap();
         listener.stop();
         // 使用实际监听入口的 Socket 选项验证，允许系统存在已关闭连接的 TIME_WAIT 记录。

@@ -3,9 +3,10 @@
 use crate::runtime::Runtime;
 use crate::host::logging::{FallbackRoute, Reason, Stage, Timer};
 use super::fallback_persisted_kcp_addr;
-use crate::host::device_profile::DeviceMode;
+use crate::host::device_profile::{Business, DeviceMode};
 use crate::services::file_transfer::protocol::FileTransferMetaRequest;
 use interconnect_core::driver_api::StopToken;
+use interconnect_core::sdk::InterconnectEngine;
 use super::devices::peer_did_for_short_id_in_account;
 use anyhow::Context;
 use std::path::Path;
@@ -14,6 +15,27 @@ use std::time::{Duration, Instant};
 
 mod ble;
 mod hotspot;
+
+/// 从选定文件到队列消费始终持有同一身份的 SDK 代次。副身份退出后不能借用主身份重试。
+pub(in crate::runtime) struct MiShareSender {
+    mode: DeviceMode,
+    engine: Arc<InterconnectEngine>,
+    stop: StopToken,
+    primary: bool,
+}
+
+impl MiShareSender {
+    pub(in crate::runtime) fn wlan_only(&self) -> bool {
+        !self.primary || self.mode == DeviceMode::OtherPc
+    }
+
+    pub(in crate::runtime) fn revoked(&self, runtime: &Runtime) -> bool {
+        self.stop.is_stopped()
+            || runtime.business_mode(Business::Send) != Some(self.mode)
+            || !runtime.business_engine(Business::Send)
+                .is_some_and(|engine| Arc::ptr_eq(&engine, &self.engine))
+    }
+}
 
 /// 同一文件的所有候选线路绑定到首次选定的账号、身份和 SDK 运行代次。
 struct OutboundFile<'a> {
@@ -33,7 +55,7 @@ impl OutboundFile<'_> {
         self.stop.is_stopped()
             || self.runtime.file_transfer.is_cancelled(&self.meta.transfer_id)
             || self.runtime.account_session_generation() != self.account_generation
-            || self.runtime.device_mode() != self.mode
+            || self.runtime.business_mode(Business::Send) != Some(self.mode)
             || !self.runtime.cross_device_flow_enabled()
     }
 }
@@ -50,6 +72,15 @@ fn native_wlan_fallback_is_safe(phase: Option<crate::services::file_transfer::en
 }
 
 impl Runtime {
+    pub(in crate::runtime) fn mishare_sender(&self) -> anyhow::Result<MiShareSender> {
+        let mode = self.business_mode(Business::Send).context("未分配互传发送身份")?;
+        let engine = self.business_engine(Business::Send).context("互传发送身份未上线")?;
+        let stop = engine.stop_token().context("互传所属 SDK 运行代次未就绪")?;
+        let primary = Arc::ptr_eq(&engine, &self.engine);
+        Ok(MiShareSender { mode, engine, stop, primary })
+    }
+
+    #[cfg(test)]
     pub(in crate::runtime) fn send_mishare_to_device(
         self: &Arc<Self>,
         file_path: &Path,
@@ -57,9 +88,26 @@ impl Runtime {
         target: &str,
         direct: Option<&ble::DirectSend>,
     ) -> anyhow::Result<(String, &'static str)> {
+        self.send_bound_mishare(&self.mishare_sender()?, file_path, meta, target, direct)
+    }
+
+    pub(in crate::runtime) fn send_bound_mishare(
+        self: &Arc<Self>,
+        sender: &MiShareSender,
+        file_path: &Path,
+        meta: &FileTransferMetaRequest,
+        target: &str,
+        direct: Option<&ble::DirectSend>,
+    ) -> anyhow::Result<(String, &'static str)> {
         let transfer_id = meta.transfer_id.as_str();
         let account_generation = self.account_session_generation();
-        let mode = self.device_mode();
+        anyhow::ensure!(!sender.revoked(self), "互传发送身份已变更");
+        let mode = sender.mode;
+        let engine = &sender.engine;
+        let wlan_only = sender.wlan_only();
+        if wlan_only {
+            anyhow::ensure!(direct.is_none(), "当前发送身份仅支持同账号局域网互传");
+        }
         if self.file_transfer.is_cancelled(transfer_id) {
             anyhow::bail!("MiShare transfer cancelled by user");
         }
@@ -70,24 +118,33 @@ impl Runtime {
         let target_name = matched_device
             .map(|d| d.device_name.clone())
             .unwrap_or_else(|| target.to_string());
-        let data_dir = self.identity_data_dir();
         let account = self.current_credential();
+        let data_dir = if sender.primary {
+            self.identity_data_dir()
+        } else {
+            anyhow::ensure!(account.is_some(), "副身份互传需要登录账号");
+            engine.config().data_dir.clone()
+        };
         let target_id = matched_device.map_or(target, |d| d.device_id.as_str());
         let peer_did = account.as_ref().and_then(|account| {
             peer_did_for_short_id_in_account(&data_dir, target_id, &account.user_id)
         });
-        let native = mode == DeviceMode::MacBook;
+        let native = mode.is_independent();
         let explicit_ip = target.parse::<std::net::IpAddr>().ok();
-        let express_ip = explicit_ip.filter(|_| !native);
+        let express_ip = explicit_ip.filter(|_| !native && !wlan_only);
         let stop = match direct {
             Some(request) => request.stop.clone(),
-            None => self.engine.stop_token().context("互传所属 SDK 运行代次未就绪")?,
+            None => sender.stop.clone(),
         };
         let send = OutboundFile {
             runtime: self, meta, file_path, target_id, target_name: &target_name,
             peer_did: peer_did.as_deref(), account_generation, mode, stop: &stop,
         };
-        let hotspot_session = self.plugin_host.hotspot.wifi_session(target_id);
+        let hotspot_session = if sender.primary {
+            self.plugin_host.hotspot.wifi_session(target_id)
+        } else {
+            None
+        };
         if let Some(request) = direct {
             anyhow::ensure!(matched_device.is_some() && hotspot_session.is_none(), "直连设备已离线或已切换到个人热点");
             let tag = send.send_direct(request)?;
@@ -97,12 +154,14 @@ impl Runtime {
         let mut fallback_reason = Reason::Unavailable;
 
         // 先建立认证控制连接，尚不发出文件请求。可用的 WLAN 也可留作并发直连失败后的备选。
-        if matched_device.is_some() || hotspot_session.is_some() {
+        if !sender.primary || matched_device.is_some() || hotspot_session.is_some()
+            || self.resolve_business_peer(Business::Send, target_id).is_some()
+        {
             anyhow::ensure!(!send.cancelled(), "互传已取消或所属身份已变更");
             let known_pin = peer_did.as_deref().and_then(interconnect_core::sdk::protocol::peer::ShortDeviceId::from_cert_did);
             let wlan_peer = || {
-                let resolved = known_pin.or_else(|| self.resolve_sdk_peer(target_id))?;
-                self.engine.snapshot().message_center_peers.iter().any(|entry| {
+                let resolved = known_pin.or_else(|| self.resolve_business_peer(Business::Send, target_id))?;
+                engine.snapshot().message_center_peers.iter().any(|entry| {
                     entry.peer.short_id == resolved && entry.medium == interconnect_core::sdk::MediumKind::Wlan
                 }).then_some(resolved)
             };
@@ -115,12 +174,12 @@ impl Runtime {
                 wlan_peer()
             };
             if ready.is_none() && !send.cancelled() {
-                let requested = match self.engine.connect_discovered_peer_with_pin(target_id, known_pin) {
+                let requested = match engine.connect_discovered_peer_with_pin(target_id, known_pin) {
                     Ok(task) => Ok(task),
                     Err(error) if crate::runtime::sdk_errors::permits_cached_endpoint(error.code()) => {
                         let endpoint = fallback_persisted_kcp_addr(&data_dir, target_id, account.as_ref().map(|account| account.user_id.as_str()));
                         match (known_pin, endpoint) {
-                            (Some(pinned), Some(endpoint)) => self.engine.connect_verified_endpoint(pinned, endpoint),
+                            (Some(pinned), Some(endpoint)) => engine.connect_verified_endpoint(pinned, endpoint),
                             _ => Err(error),
                         }
                     }
@@ -167,7 +226,9 @@ impl Runtime {
             anyhow::ensure!(!send.cancelled(), "互传认证等待已取消");
             if let Some(peer) = ready {
                 let mut tried_direct = false;
-                if matched_device.is_some() && explicit_ip.is_none() && hotspot_session.is_none() {
+                if !wlan_only && matched_device.is_some()
+                    && explicit_ip.is_none() && hotspot_session.is_none()
+                {
                     match send.concurrent_before_wlan(peer)? {
                         ble::ConcurrentResult::Sent(tag) => return Ok((target_name, tag)),
                         ble::ConcurrentResult::Unavailable(reason) => {
@@ -178,11 +239,19 @@ impl Runtime {
                     }
                 }
                 anyhow::ensure!(!send.cancelled(), "互传已取消或所属身份已变更");
-                let routes = self.engine.routing_handle().context("互传所属认证路由已撤销")?;
+                let routes = engine.routing_handle().context("互传所属认证路由已撤销")?;
+                let local_name = self.business_device_name(Business::Send).context("互传发送身份已下线")?;
+                anyhow::ensure!(!sender.revoked(self), "互传发送身份已变更");
+                if let Some(expected) = peer_did.as_deref() {
+                    anyhow::ensure!(
+                        routes.resolve_peer(&peer.to_string()).is_some_and(|identity| identity.cert_did == expected),
+                        "互传认证对端已变更"
+                    );
+                }
                 self.file_transfer.set_transfer_context(transfer_id, &target_name, "Wi-Fi", Some(file_path));
                 let timer = Timer::start(Stage::Wlan);
                 let result = self.file_transfer.send_file_via_native_wlan(
-                    &routes, peer, file_path, meta.clone(), &self.device_name(), mode.mishare().target,
+                    &routes, peer, file_path, meta.clone(), &local_name, mode.mishare().target,
                 );
                 timer.finish(result.is_err().then_some(Reason::Unavailable));
                 match result {
@@ -192,7 +261,8 @@ impl Runtime {
                     }
                     Err(error) => {
                         let phase = self.file_transfer.get_progress(transfer_id).map(|progress| progress.phase);
-                        if tried_direct || hotspot_session.is_some() || send.cancelled() || !native_wlan_fallback_is_safe(phase)
+                        if wlan_only || tried_direct || hotspot_session.is_some()
+                            || send.cancelled() || !native_wlan_fallback_is_safe(phase)
                             || error.downcast_ref::<interconnect_core::sdk::SdkError>().is_some_and(|failure| !permits_medium_fallback(failure.code()))
                         {
                             // 同一次任务不再回到已尝试过的直连，也不在用户选择热点或提交文件后改路。
@@ -206,6 +276,11 @@ impl Runtime {
             }
         }
 
+        // 副身份和其他电脑主身份不能从认证路由回退到蓝牙或指定 IP 的旧协议。
+        if wlan_only {
+            return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("缺少同账号 WLAN 认证通道")))
+                .context("当前发送身份仅支持同账号互传，请将手机和电脑接入同一局域网后重试");
+        }
         let direct_mode = self.wifi_direct_mode();
         // 统一经由策略引擎 `strategy.rs` 计算异网可用路径，杜绝业务层与策略层漂移。
         let outbound_paths = self.p2p_policy.select_outbound_paths_for_service(

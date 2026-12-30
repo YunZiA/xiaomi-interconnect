@@ -218,12 +218,13 @@ impl DeviceDetail<'_> {
         let device = self.device;
         let palette = self.palette;
         let hotspot = self.hotspot.is_some_and(|hs| hs.is_active_or_opening());
-        let show_mirror = device.supports_mirror() || self.mirroring;
-        let send = device.supports_file_transfer();
-        let browse = device.supports_remote_files();
-        let show_hotspot = device.supports_hotspot() || hotspot;
-        let show_ring = device.supports_ringfind() || self.ringing;
-        if !(show_mirror || send || browse || show_hotspot || show_ring) {
+        let show_mirror = self.actions.screen_mirror || self.mirroring;
+        let send = self.actions.file_transfer;
+        let browse = self.actions.remote_files;
+        let show_hotspot = self.actions.hotspot || hotspot;
+        let show_ring = self.actions.ringfind || self.ringing;
+        let show_unlock = self.can_unlock;
+        if !(show_mirror || send || browse || show_hotspot || show_ring || show_unlock) {
             return None;
         }
         let normal = (palette.text_primary, palette.subtle_btn_bg);
@@ -364,7 +365,22 @@ impl DeviceDetail<'_> {
                             this.toggle_device_ring(id.clone(), name.clone(), cx);
                         })),
                     )
-                }),
+                })
+                .when(show_unlock, |row| {
+                    let id = device.id.clone();
+                    let name = device.name.clone();
+                    row.child(
+                        button(
+                            "dev-detail-unlock-btn",
+                            tr("解锁手机", "Unlock Phone"),
+                            "icons/eye_open.svg",
+                            (palette.accent, palette.accent_bg),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.unlock_phone(id.clone(), name.clone(), cx);
+                        })),
+                    )
+                })
         )
     }
 }

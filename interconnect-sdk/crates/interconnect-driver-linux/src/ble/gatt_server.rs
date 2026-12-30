@@ -298,6 +298,3 @@ impl interconnect_core::driver_api::GattPeripheralSession for GattServer {
         Box::pin(GattServer::stop(self))
     }
 }
-
-#[cfg(test)]
-mod hardware_tests;

@@ -140,6 +140,21 @@ impl SettingsApi<'_> {
             .map_err(|_| AppError::Internal("macbook_enrolment_failed".into()))
     }
 
+    /// 单独申请其他电脑身份，用户稍后可手动切换。申请不改变双身份接收偏好。
+    pub(crate) async fn enrol_other_pc(&self, account_generation: u64) -> AppResult<()> {
+        if let Some(ipc) = self.0.ipc_client() {
+            return ipc.call_async(settings_rpc::EnrolOtherPc { account_generation }).await;
+        }
+        let runtime = self.0.active_runtime()?.clone();
+        crate::host::async_rt::spawn(async move {
+            let _permit = crate::host::slow_io::acquire_slow_permit(
+                crate::host::slow_io::SlowSubsystem::CloudHttp,
+            ).await;
+            runtime.enrol_other_pc(account_generation).await
+        }).await.map_err(|_| AppError::Cancelled)?
+            .map_err(|_| AppError::Internal("other_pc_enrolment_failed".into()))
+    }
+
     /// 用户单独确认后申请接收证书并启用。切换开关无权申请证书。
     pub(crate) async fn enrol_lan_receiver(&self, account_generation: u64) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
@@ -179,6 +194,17 @@ impl SettingsApi<'_> {
         self.0.run(move |rt| Ok(rt.is_join_code_current(scope))).await
     }
 
+    /// 一次提交当前账号、当前主身份的完整业务分配。清除后恢复旧接收开关。
+    pub(crate) async fn set_identity_plan(
+        &self, account_generation: u64, primary: DeviceMode, plan: Option<super::IdentityPlan>,
+    ) -> AppResult<()> {
+        if let Some(ipc) = self.0.ipc_client() {
+            return ipc.call_async(settings_rpc::SetIdentityPlan { account_generation, primary, plan }).await;
+        }
+        self.0.run(move |rt| rt.set_identity_plan(account_generation, primary, plan)
+            .map_err(|error| AppError::from_code_with_message("identity_precondition_failed", error.to_string()))).await
+    }
+
     /// 仅切换已有凭据，失败时保留原身份。
     pub(crate) async fn set_device_mode(&self, mode: DeviceMode) -> AppResult<()> {
         if let Some(ipc) = self.0.ipc_client() {
@@ -190,7 +216,7 @@ impl SettingsApi<'_> {
                     return AppError::from_code_with_message(command.code, command.message.clone());
                 }
                 let state = rt.device_profile_state();
-                if state.macbook_credentials == super::MacBookCredentials::SignedOut {
+                if state.macbook_credentials == super::IdentityCredentials::SignedOut {
                     AppError::NotLoggedIn
                 } else if mode == DeviceMode::MacBook {
                     AppError::Internal("macbook_switch_failed".into())

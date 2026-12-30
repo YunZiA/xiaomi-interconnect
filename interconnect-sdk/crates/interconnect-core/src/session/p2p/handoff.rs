@@ -534,8 +534,8 @@ mod tests {
         inner.upgrade = Some(LogiConnUpgradeFrame {
             frame_type: 1,
             server_query: Some(LogiConnServerQueryFrame {
-                can_be_client: true,
-                can_be_server: Some(true),
+                can_be_server: true,
+                can_be_client: Some(true),
                 ..Default::default()
             }),
             ..Default::default()

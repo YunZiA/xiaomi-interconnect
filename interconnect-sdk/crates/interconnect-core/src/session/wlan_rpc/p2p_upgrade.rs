@@ -255,7 +255,7 @@ pub(super) fn decide_inbound_p2p_upgrade(
         peer_on_lan,
     ) {
         InboundProtocolVerdict::PrepareLocalGo => {
-            if server_query.is_some_and(|q| q.can_be_client) {
+            if server_query.is_some_and(|q| q.can_be_client_enabled()) {
                 InboundP2pDecision::PrepareLocalGo {
                     peer_on_lan,
                     server_query: server_query.cloned(),

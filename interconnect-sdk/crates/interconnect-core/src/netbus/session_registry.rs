@@ -592,6 +592,14 @@ impl SessionHandle {
             }
             let key = (peer.to_string(), self.routes.policy.key(service), RouteSlot::Send);
             self.routes.routes.with(|routes| {
+                // 旧租约在对端断开后可能只留下终止邮箱。终止邮箱不能继续承载新消息，
+                // 也不能阻止 auto_open 重新排队协商，否则调用方会拿到 Closed 并误判为路由不可用。
+                let stale_terminal = routes
+                    .get(&key)
+                    .is_some_and(|mailbox| mailbox.snapshot().state.is_terminal());
+                if stale_terminal {
+                    routes.remove(&key);
+                }
                 if let Some(mailbox) = routes.get(&key) {
                     let receipt = mailbox.push(self.routes.policy.limits, bytes)?;
                     return Ok((ChannelSender { registry: self.routes.clone(), key, mailbox: mailbox.clone() }, receipt));
@@ -626,15 +634,6 @@ impl SessionHandle {
                 })
             })
         })
-    }
-
-    #[cfg(test)]
-    pub(crate) fn open_stream(
-        &self,
-        peer: ShortDeviceId,
-        service: &str,
-    ) -> anyhow::Result<ChannelSender> {
-        self.open_channel(peer, service, None, None)
     }
 
     /// 请求新通道，不发送占位消息；租约可用于取消尚未完成的协商。
@@ -1450,17 +1449,17 @@ mod tests {
         ));
         let peer = PeerIdentity::from_authenticated(Some("ABCDEF01"), "fixture-did", None).unwrap();
         let registration = handle.register(&peer).unwrap();
-        let first = handle.open_stream(peer.short_id, "fixture-stream").unwrap();
+        let first = handle.open_channel(peer.short_id, "fixture-stream", None, None).unwrap();
         first.close();
-        let second = handle.open_stream(peer.short_id, "fixture-stream").unwrap();
+        let second = handle.open_channel(peer.short_id, "fixture-stream", None, None).unwrap();
         second.close();
-        assert!(handle.open_stream(peer.short_id, "fixture-stream").is_err());
+        assert!(handle.open_channel(peer.short_id, "fixture-stream", None, None).is_err());
         let requests = registration.take_open_requests();
         assert_eq!(requests.len(), 2);
         assert!(requests.iter().all(
             |request| !request.sender.is_current() && request.sender.take_pending().is_empty()
         ));
-        let third = handle.open_stream(peer.short_id, "fixture-stream").unwrap();
+        let third = handle.open_channel(peer.short_id, "fixture-stream", None, None).unwrap();
         let live = registration.take_open_requests().pop().unwrap();
         assert!(live.sender.is_current());
         assert!(live.sender.take_pending().is_empty());
@@ -1511,5 +1510,33 @@ mod tests {
             .unwrap();
         assert!(registration.take_open_requests().is_empty());
         assert_eq!(requests[0].sender.take_pending(), vec![vec![3]]);
+    }
+
+    #[test]
+    fn send_or_open_replaces_terminal_mailbox_and_requeues_route() {
+        let handle = SessionHandle::new(Arc::new(RoutePolicy::new(&[], &["shared_channel"])));
+        let peer = PeerIdentity::from_authenticated(Some("F1F2F3F4"), "fixture-did", None).unwrap();
+        let registration = handle.register(&peer).unwrap();
+
+        handle
+            .send_or_open_with_trust(peer.short_id, "com.milink.service:shared_channel", vec![1], Some(0x30))
+            .unwrap();
+        let first = registration.take_open_requests().pop().expect("首轮应排队建链");
+        let old_sender = first.sender.sender();
+        old_sender.close();
+        assert!(!old_sender.is_open());
+
+        let (_, receipt) = handle
+            .send_or_open_with_receipt(
+                peer.short_id,
+                "com.milink.service:shared_channel",
+                vec![2],
+                Some(0x30),
+            )
+            .unwrap();
+        assert!(!receipt.snapshot().state.is_terminal());
+        let second = registration.take_open_requests().pop().expect("终止租约应重新排队建链");
+        assert_ne!(second.sender.sender().lease_id(), old_sender.lease_id());
+        assert_eq!(second.sender.take_pending(), vec![vec![2]]);
     }
 }
