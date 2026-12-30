@@ -1,9 +1,12 @@
 //! wgpu 设备、YUV 纹理、窗口合成及渲染参数。
 
 use super::geometry::{chrome_bar_height_for_window, toolbar_scale, video_rect_for_window};
+use super::init_telemetry::{self, WgpuInitError};
 use super::session_control::{compute_screen_corner_radii, query_mirror_audio_enabled, MirrorWindowBackend};
+use super::super::window_ipc::MirrorInitStage;
 use super::DecodedYuvFrame;
 use bytemuck::{Pod, Zeroable};
+use std::time::Instant;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -76,7 +79,7 @@ impl WgpuMirrorRenderer {
         raw_window: raw_window_handle::RawWindowHandle,
         win_width: u32,
         win_height: u32,
-    ) -> anyhow::Result<Self> {
+    ) -> Result<Self, WgpuInitError> {
         // Windows 投屏窗口使用 WS_EX_NOREDIRECTIONBITMAP，通过 DX12 DirectComposition 视觉对象
         // （CreateSwapChainForComposition）提供每像素预乘透明合成，避免误选不走 DirectComposition 的后端。
         #[cfg(target_os = "windows")]
@@ -94,6 +97,7 @@ impl WgpuMirrorRenderer {
             wgpu::BackendOptions::default(),
         );
 
+        let t_surface = Instant::now();
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
             flags: wgpu::InstanceFlags::default(),
@@ -108,8 +112,23 @@ impl WgpuMirrorRenderer {
         };
         // SAFETY: 调用方保证 `raw_display` 与 `raw_window` 在 `WgpuMirrorRenderer` 整个生命周期内保持有效，
         // 且平台窗口在释放本渲染器之后才销毁底层原生窗口句柄。
-        let surface = unsafe { instance.create_surface_unsafe(target)? };
+        let surface = match unsafe { instance.create_surface_unsafe(target) } {
+            Ok(surface) => {
+                init_telemetry::log_stage_ok(MirrorInitStage::Surface, t_surface.elapsed());
+                surface
+            }
+            Err(err) => {
+                init_telemetry::log_stage_failed(
+                    MirrorInitStage::Surface,
+                    t_surface.elapsed(),
+                    "internal",
+                    &err,
+                );
+                return Err(WgpuInitError::new(MirrorInitStage::Surface, err));
+            }
+        };
 
+        let t_adapter = Instant::now();
         let request_adapter = |force_fallback_adapter| {
             pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -119,22 +138,47 @@ impl WgpuMirrorRenderer {
             }))
         };
         let adapter = match request_adapter(false) {
-            Ok(adapter) => adapter,
+            Ok(adapter) => {
+                let info = adapter.get_info();
+                init_telemetry::log_adapter_selected(false, info.backend, t_adapter.elapsed());
+                adapter
+            }
             Err(primary_err) => {
                 // 没有可用硬件适配器时仍尝试 WGPU 的软件适配器，保持窗口外壳和交互由本项目绘制。
                 tracing::warn!(
+                    elapsed_ms = init_telemetry::duration_ms(t_adapter.elapsed()),
+                    code = "service_unavailable",
                     %primary_err,
                     "硬件 WGPU 适配器不可用，尝试软件适配器"
                 );
-                request_adapter(true).map_err(|fallback_err| {
-                    anyhow::anyhow!(
-                        "WGPU 硬件与软件适配器均不可用: hardware={primary_err}; software={fallback_err}"
-                    )
-                })?
+                match request_adapter(true) {
+                    Ok(adapter) => {
+                        let info = adapter.get_info();
+                        init_telemetry::log_adapter_selected(
+                            true,
+                            info.backend,
+                            t_adapter.elapsed(),
+                        );
+                        adapter
+                    }
+                    Err(fallback_err) => {
+                        let err = anyhow::anyhow!(
+                            "WGPU 硬件与软件适配器均不可用: hardware={primary_err}; software={fallback_err}"
+                        );
+                        init_telemetry::log_stage_failed(
+                            MirrorInitStage::Adapter,
+                            t_adapter.elapsed(),
+                            "service_unavailable",
+                            &err,
+                        );
+                        return Err(WgpuInitError::new(MirrorInitStage::Adapter, err));
+                    }
+                }
             }
         };
 
-        let (device, queue) = pollster::block_on(
+        let t_device = Instant::now();
+        let (device, queue) = match pollster::block_on(
             adapter.request_device(&wgpu::DeviceDescriptor {
                 label: Some("mirror_wgpu_device"),
                 required_features: wgpu::Features::empty(),
@@ -145,11 +189,33 @@ impl WgpuMirrorRenderer {
                 trace: wgpu::Trace::Off,
                 experimental_features: wgpu::ExperimentalFeatures::disabled(),
             }),
-        )?;
+        ) {
+            Ok(pair) => {
+                init_telemetry::log_stage_ok(MirrorInitStage::Device, t_device.elapsed());
+                pair
+            }
+            Err(err) => {
+                init_telemetry::log_stage_failed(
+                    MirrorInitStage::Device,
+                    t_device.elapsed(),
+                    "service_unavailable",
+                    &err,
+                );
+                return Err(WgpuInitError::new(MirrorInitStage::Device, err));
+            }
+        };
 
+        let t_cfg = Instant::now();
         let caps = surface.get_capabilities(&adapter);
         if caps.formats.is_empty() {
-            anyhow::bail!("wgpu surface reported no supported texture formats");
+            let err = anyhow::anyhow!("wgpu surface reported no supported texture formats");
+            init_telemetry::log_stage_failed(
+                MirrorInitStage::SurfaceConfigure,
+                t_cfg.elapsed(),
+                "not_supported",
+                &err,
+            );
+            return Err(WgpuInitError::new(MirrorInitStage::SurfaceConfigure, err));
         }
         let format = caps
             .formats
@@ -214,7 +280,9 @@ impl WgpuMirrorRenderer {
             desired_maximum_frame_latency: 1,
         };
         surface.configure(&device, &surface_config);
+        init_telemetry::log_stage_ok(MirrorInitStage::SurfaceConfigure, t_cfg.elapsed());
 
+        let t_pipe = Instant::now();
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("mirror_yuv_shader"),
             source: wgpu::ShaderSource::Wgsl(MIRROR_WGSL_SHADER.into()),
@@ -329,6 +397,7 @@ impl WgpuMirrorRenderer {
             init_w,
             init_h,
         );
+        init_telemetry::log_stage_ok(MirrorInitStage::Pipeline, t_pipe.elapsed());
 
         Ok(Self {
             surface,

@@ -3,6 +3,7 @@
 use super::*;
 use std::sync::Mutex;
 use crate::services::mirror::wgpu_window::{
+    init_telemetry::{self, HostHandshakePhase},
     MIRROR_HOST_READY_WAIT_TIMEOUT, MIRROR_IPC_ACCEPT_TIMEOUT, MirrorSessionContext,
     MirrorWindowBackend, MirrorWindowControl, dispatch_remote_window_event,
     notify_mirror_window_closed_backend, request_idr_keyframe_for, resolve_mirror_device_title,
@@ -31,6 +32,7 @@ impl VideoWindowProcess {
         stop_flag: Arc<AtomicBool>,
         context: Arc<MirrorSessionContext>,
     ) -> Option<Self> {
+        let t_total = std::time::Instant::now();
         let spawned = if context.prefer_subprocess {
             // 生产后台始终使用独立 WGPU 窗口。初始化失败时结束当前媒体会话，不能暴露外部播放器窗口。
             if let Some(subproc) = SubprocessMirrorWindowHandle::spawn(
@@ -40,6 +42,7 @@ impl VideoWindowProcess {
                 context.clone(),
             ) {
                 info!(
+                    elapsed_ms = init_telemetry::duration_ms(t_total.elapsed()),
                     source_ip,
                     ?codec,
                     "Opened isolated --mirror-window wgpu subprocess"
@@ -47,6 +50,7 @@ impl VideoWindowProcess {
                 Some(Self::Subprocess(subproc))
             } else {
                 warn!(
+                    elapsed_ms = init_telemetry::duration_ms(t_total.elapsed()),
                     %source_ip,
                     ?codec,
                     "独立 WGPU 投屏窗口初始化失败，不回退到外部播放器"
@@ -62,6 +66,7 @@ impl VideoWindowProcess {
             )
         {
             info!(
+                elapsed_ms = init_telemetry::duration_ms(t_total.elapsed()),
                 source_ip,
                 ?codec,
                 "Opened native wgpu YUV420P mirror window"
@@ -69,6 +74,7 @@ impl VideoWindowProcess {
             Some(Self::Wgpu(wgpu_win))
         } else {
             warn!(
+                elapsed_ms = init_telemetry::duration_ms(t_total.elapsed()),
                 %source_ip,
                 ?codec,
                 "进程内 WGPU 投屏窗口初始化失败，不回退到外部播放器"
@@ -123,11 +129,19 @@ impl SubprocessMirrorWindowHandle {
         context: Arc<MirrorSessionContext>,
     ) -> Option<Self> {
         use std::process::{Command, Stdio};
+        use std::time::Instant;
 
+        let t_bind = Instant::now();
         let server = match MirrorIpcServer::bind(context.data_dir.as_deref()) {
             Ok(server) => server,
             Err(err) => {
-                warn!(%err, source_ip, "绑定投屏窗口 IPC 通道失败");
+                warn!(
+                    elapsed_ms = init_telemetry::duration_ms(t_bind.elapsed()),
+                    code = init_telemetry::io_error_reason_code(&err),
+                    %err,
+                    source_ip,
+                    "绑定投屏窗口 IPC 通道失败"
+                );
                 return None;
             }
         };
@@ -147,19 +161,49 @@ impl SubprocessMirrorWindowHandle {
             .stdout(Stdio::null())
             .stderr(Stdio::null());
 
+        let t_spawn = Instant::now();
         let mut child = match cmd.spawn() {
-            Ok(child) => child,
+            Ok(child) => {
+                info!(
+                    elapsed_ms = init_telemetry::duration_ms(t_spawn.elapsed()),
+                    "已拉起 --mirror-window 子进程"
+                );
+                child
+            }
             Err(err) => {
-                warn!(%err, source_ip, "拉起 --mirror-window 子进程失败");
+                warn!(
+                    elapsed_ms = init_telemetry::duration_ms(t_spawn.elapsed()),
+                    code = init_telemetry::io_error_reason_code(&err),
+                    %err,
+                    source_ip,
+                    "拉起 --mirror-window 子进程失败"
+                );
                 return None;
             }
         };
 
+        let t_accept = Instant::now();
         let (mut ipc_reader, mut ipc_writer) =
             match server.accept_with_timeout(MIRROR_IPC_ACCEPT_TIMEOUT) {
-                Ok(pair) => pair,
+                Ok(pair) => {
+                    info!(
+                        elapsed_ms = init_telemetry::duration_ms(t_accept.elapsed()),
+                        "--mirror-window IPC 握手完成"
+                    );
+                    pair
+                }
                 Err(err) => {
-                    warn!(%err, source_ip, "等待 --mirror-window 子进程握手超时或失败");
+                    let wait_briefly = err.kind() != std::io::ErrorKind::TimedOut;
+                    let exit =
+                        init_telemetry::inspect_child_exit_before_kill(&mut child, wait_briefly);
+                    init_telemetry::log_host_wait_error(
+                        HostHandshakePhase::Accept,
+                        t_accept.elapsed(),
+                        init_telemetry::io_error_reason_code(&err),
+                        exit,
+                        &err,
+                        source_ip,
+                    );
                     let _ = child.kill();
                     let _ = child.wait();
                     return None;
@@ -169,6 +213,7 @@ impl SubprocessMirrorWindowHandle {
         let title = resolve_mirror_device_title(&context, source_ip);
         let (initial_aspect, audio_enabled, corner_radii_cfg, is_subscreen) =
             snapshot_display_state(&context, source_ip);
+        let t_init = Instant::now();
         if let Err(err) = ipc_writer.write_host_control(&HostControl::Init {
             title,
             source_ip: source_ip.to_string(),
@@ -178,25 +223,73 @@ impl SubprocessMirrorWindowHandle {
             corner_radii_cfg,
             is_subscreen,
         }) {
-            warn!(%err, source_ip, "向 --mirror-window 发送 HostControl::Init 失败");
+            let exit = init_telemetry::inspect_child_exit_before_kill(&mut child, true);
+            init_telemetry::log_host_wait_error(
+                HostHandshakePhase::SendInit,
+                t_init.elapsed(),
+                init_telemetry::io_error_reason_code(&err),
+                exit,
+                &err,
+                source_ip,
+            );
             let _ = child.kill();
             let _ = child.wait();
             return None;
         }
 
         let _ = ipc_reader.set_read_timeout(Some(MIRROR_HOST_READY_WAIT_TIMEOUT));
+        let t_ready = Instant::now();
         let ready = match ipc_reader.read_window_event() {
-            Ok(Some(WindowEvent::Ready)) => true,
-            Ok(Some(WindowEvent::Failed { reason })) => {
-                warn!(%reason, source_ip, "--mirror-window 子进程初始化失败");
+            Ok(Some(WindowEvent::Ready)) => {
+                info!(
+                    elapsed_ms = init_telemetry::duration_ms(t_ready.elapsed()),
+                    "--mirror-window 已返回 Ready"
+                );
+                true
+            }
+            Ok(Some(WindowEvent::Failed { stage, reason })) => {
+                init_telemetry::log_host_subprocess_failed(
+                    stage,
+                    t_ready.elapsed(),
+                    &reason,
+                    source_ip,
+                );
                 false
             }
-            Ok(other) => {
-                warn!(?other, source_ip, "--mirror-window 握手阶段收到非 Ready 事件");
+            Ok(None) => {
+                let exit = init_telemetry::inspect_child_exit_before_kill(&mut child, true);
+                init_telemetry::log_host_wait_error(
+                    HostHandshakePhase::WaitReadyEof,
+                    t_ready.elapsed(),
+                    "disconnected",
+                    exit,
+                    &"eof",
+                    source_ip,
+                );
+                false
+            }
+            Ok(Some(other)) => {
+                warn!(
+                    elapsed_ms = init_telemetry::duration_ms(t_ready.elapsed()),
+                    code = "invalid_state",
+                    ?other,
+                    source_ip,
+                    "--mirror-window 握手阶段收到非 Ready 事件"
+                );
                 false
             }
             Err(err) => {
-                warn!(%err, source_ip, "等待 --mirror-window Ready 应答失败");
+                let wait_briefly = err.kind() != std::io::ErrorKind::TimedOut;
+                let exit =
+                    init_telemetry::inspect_child_exit_before_kill(&mut child, wait_briefly);
+                init_telemetry::log_host_wait_error(
+                    HostHandshakePhase::WaitReady,
+                    t_ready.elapsed(),
+                    init_telemetry::io_error_reason_code(&err),
+                    exit,
+                    &err,
+                    source_ip,
+                );
                 false
             }
         };

@@ -2,12 +2,14 @@
 
 use super::media::{DecodedYuvFrame, MirrorVideoDecoder};
 use super::rtp_receiver::VideoCodec;
-use super::window_ipc::{HostControl, HostMessage, MIRROR_TOKEN_ENV, WindowEvent, connect_mirror_window};
+use super::window_ipc::{
+    HostControl, HostMessage, MIRROR_TOKEN_ENV, MirrorInitStage, WindowEvent, connect_mirror_window,
+};
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// 宿主等待投屏子进程 IPC 建连握手与子进程读取 `HostControl::Init` 的统一预算。
 pub(crate) const MIRROR_IPC_ACCEPT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -16,8 +18,8 @@ pub(crate) const MIRROR_WGPU_READY_TIMEOUT: Duration = Duration::from_secs(9);
 /// 宿主等待子进程 `WindowEvent::Ready` 的预算（略长于子进程 1 秒，确保先收到明确 `Failed`）。
 pub(crate) const MIRROR_HOST_READY_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// 原生窗口线程返回的初始化结果；失败文本会沿 IPC 传回宿主，便于定位窗口或适配器问题。
-pub(crate) type WgpuReadyResult = Result<(), String>;
+/// 原生窗口线程返回的初始化结果；失败阶段与说明会沿 IPC 传回宿主，便于定位窗口或适配器问题。
+pub(crate) type WgpuReadyResult = Result<(), init_telemetry::MirrorInitFailure>;
 
 const _: () = {
     assert!(MIRROR_IPC_ACCEPT_TIMEOUT.as_secs() >= 5);
@@ -26,6 +28,7 @@ const _: () = {
 };
 
 mod geometry;
+pub(crate) mod init_telemetry;
 mod input;
 #[cfg(target_os = "linux")]
 mod linux;
@@ -89,7 +92,17 @@ pub struct MirrorWgpuWindowHandle {
 
 impl MirrorWgpuWindowHandle {
     pub fn spawn(source_ip: &str, codec: VideoCodec, stop_flag: Arc<AtomicBool>, context: Arc<MirrorSessionContext>) -> Option<Self> {
-        let decoder = MirrorVideoDecoder::new(codec)?;
+        let t_dec = Instant::now();
+        let Some(decoder) = MirrorVideoDecoder::new(codec) else {
+            init_telemetry::log_stage_failed(
+                MirrorInitStage::Decoder,
+                t_dec.elapsed(),
+                "service_unavailable",
+                &format!("{codec:?}"),
+            );
+            return None;
+        };
+        init_telemetry::log_stage_ok(MirrorInitStage::Decoder, t_dec.elapsed());
         let au_queue = Arc::new((
             Mutex::new((VecDeque::<(Vec<u8>, bool)>::with_capacity(8), false)),
             Condvar::new(),
@@ -123,14 +136,42 @@ impl MirrorWgpuWindowHandle {
             .ok()?;
 
         // 等待原生窗口与 wgpu surface 初始化完成
+        let t_ready = Instant::now();
         let ready = match ready_rx.recv_timeout(MIRROR_WGPU_READY_TIMEOUT) {
-            Ok(Ok(())) => true,
-            Ok(Err(reason)) => {
-                tracing::warn!(%reason, source_ip, ?codec, "WGPU 投屏窗口初始化失败");
+            Ok(Ok(())) => {
+                tracing::info!(
+                    elapsed_ms = init_telemetry::duration_ms(t_ready.elapsed()),
+                    "进程内 WGPU 投屏窗口初始化就绪"
+                );
+                true
+            }
+            Ok(Err(failure)) => {
+                init_telemetry::log_host_subprocess_failed(
+                    failure.stage,
+                    t_ready.elapsed(),
+                    &failure.reason,
+                    source_ip,
+                );
                 false
             }
-            Err(err) => {
-                tracing::warn!(%err, source_ip, ?codec, "等待 WGPU 投屏窗口初始化结果超时或失败");
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                tracing::warn!(
+                    elapsed_ms = init_telemetry::duration_ms(t_ready.elapsed()),
+                    code = "timeout",
+                    source_ip,
+                    ?codec,
+                    "等待进程内 WGPU 投屏窗口初始化结果超时"
+                );
+                false
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                tracing::warn!(
+                    elapsed_ms = init_telemetry::duration_ms(t_ready.elapsed()),
+                    code = "disconnected",
+                    source_ip,
+                    ?codec,
+                    "进程内 WGPU 投屏窗口初始化线程提前退出"
+                );
                 false
             }
         };
@@ -286,7 +327,10 @@ fn run_platform_wgpu_window(
     ready_tx: std::sync::mpsc::SyncSender<WgpuReadyResult>,
     _context: MirrorWindowBackend,
 ) {
-    let _ = ready_tx.send(Err("当前平台不支持 WGPU 投屏窗口".into()));
+    let _ = ready_tx.send(Err(init_telemetry::MirrorInitFailure::new(
+        MirrorInitStage::NativeWindow,
+        "当前平台不支持 WGPU 投屏窗口",
+    )));
 }
 
 /// 顺序向宿主回传窗口事件；写出终结事件（`Closed` / `Failed`）后立即退出并释放写端，
@@ -307,21 +351,35 @@ fn run_window_event_writer_loop(
 /// 独立 `--mirror-window` 子进程入口：在独立进程中承载硬件解码与 wgpu 渲染，退出时彻底释放 GPU 驱动内存。
 pub fn run_mirror_window_process(endpoint: &str, data_dir: &Path) {
     let _logging = crate::host::logging::init_logging(data_dir, crate::host::logging::Role::Mirror);
+    let t_proc = Instant::now();
 
     let Ok(token) = std::env::var(MIRROR_TOKEN_ENV) else {
-        tracing::error!("--mirror-window 缺少环境变量 {MIRROR_TOKEN_ENV}");
+        tracing::error!(
+            code = "invalid_argument",
+            "--mirror-window 缺少环境变量 {MIRROR_TOKEN_ENV}"
+        );
         return;
     };
 
+    let t_conn = Instant::now();
     let (mut ipc_reader, mut ipc_writer) = match connect_mirror_window(endpoint, &token) {
-        Ok(pair) => pair,
+        Ok(pair) => {
+            init_telemetry::log_stage_ok(MirrorInitStage::IpcConnect, t_conn.elapsed());
+            pair
+        }
         Err(err) => {
-            tracing::error!(%err, endpoint, "投屏子进程连接宿主通道失败");
+            init_telemetry::log_stage_failed(
+                MirrorInitStage::IpcConnect,
+                t_conn.elapsed(),
+                init_telemetry::io_error_reason_code(&err),
+                &err,
+            );
             return;
         }
     };
 
     let _ = ipc_reader.set_read_timeout(Some(MIRROR_IPC_ACCEPT_TIMEOUT));
+    let t_init = Instant::now();
     let init = match ipc_reader.read_host_message() {
         Ok(Some(HostMessage::Control(HostControl::Init {
             title,
@@ -331,21 +389,34 @@ pub fn run_mirror_window_process(endpoint: &str, data_dir: &Path) {
             audio_enabled,
             corner_radii_cfg,
             is_subscreen,
-        }))) => (
-            title,
-            source_ip,
-            VideoCodec::from(codec),
-            initial_aspect,
-            audio_enabled,
-            corner_radii_cfg,
-            is_subscreen,
-        ),
+        }))) => {
+            init_telemetry::log_stage_ok(MirrorInitStage::InitRecv, t_init.elapsed());
+            (
+                title,
+                source_ip,
+                VideoCodec::from(codec),
+                initial_aspect,
+                audio_enabled,
+                corner_radii_cfg,
+                is_subscreen,
+            )
+        }
         Ok(other) => {
-            tracing::error!(?other, "投屏子进程未收到合法 HostControl::Init");
+            init_telemetry::log_stage_failed(
+                MirrorInitStage::InitRecv,
+                t_init.elapsed(),
+                "invalid_state",
+                &format!("{other:?}"),
+            );
             return;
         }
         Err(err) => {
-            tracing::error!(%err, "投屏子进程读取 HostControl::Init 失败");
+            init_telemetry::log_stage_failed(
+                MirrorInitStage::InitRecv,
+                t_init.elapsed(),
+                init_telemetry::io_error_reason_code(&err),
+                &err,
+            );
             return;
         }
     };
@@ -353,12 +424,22 @@ pub fn run_mirror_window_process(endpoint: &str, data_dir: &Path) {
 
     let (title, source_ip, codec, initial_aspect, audio_enabled, corner_radii_cfg, is_subscreen) =
         init;
+    let t_dec = Instant::now();
     let Some(mut decoder) = MirrorVideoDecoder::new(codec) else {
+        let reason = format!("初始化视频解码器失败: {codec:?}");
+        init_telemetry::log_stage_failed(
+            MirrorInitStage::Decoder,
+            t_dec.elapsed(),
+            "service_unavailable",
+            &reason,
+        );
         let _ = ipc_writer.write_window_event(&WindowEvent::Failed {
-            reason: format!("初始化视频解码器失败: {codec:?}"),
+            reason,
+            stage: MirrorInitStage::Decoder,
         });
         return;
     };
+    init_telemetry::log_stage_ok(MirrorInitStage::Decoder, t_dec.elapsed());
 
     let (event_tx, event_rx) = std::sync::mpsc::channel::<WindowEvent>();
     let bridge = RemoteMirrorBridge::new(
@@ -445,6 +526,7 @@ pub fn run_mirror_window_process(endpoint: &str, data_dir: &Path) {
         Arc::clone(&stop_flag),
         backend,
         event_tx.clone(),
+        t_proc,
     );
 
     alive.store(false, Ordering::Release);
@@ -466,23 +548,54 @@ fn spawn_ready_forwarder(
     event_tx: std::sync::mpsc::Sender<WindowEvent>,
     timeout: Duration,
     timeout_label: &'static str,
+    started_at: Instant,
 ) -> std::io::Result<std::thread::JoinHandle<bool>> {
     std::thread::Builder::new()
         .name("mirror-win-ready-fwd".into())
-        .spawn(move || match ready_rx.recv_timeout(timeout) {
-            Ok(Ok(())) => {
-                let _ = event_tx.send(WindowEvent::Ready);
-                true
-            }
-            Ok(Err(reason)) => {
-                let _ = event_tx.send(WindowEvent::Failed { reason });
-                false
-            }
-            Err(err) => {
-                let _ = event_tx.send(WindowEvent::Failed {
-                    reason: format!("{timeout_label}: {err}"),
-                });
-                false
+        .spawn(move || {
+            let t_wait = Instant::now();
+            match ready_rx.recv_timeout(timeout) {
+                Ok(Ok(())) => {
+                    tracing::info!(
+                        elapsed_ms = init_telemetry::duration_ms(started_at.elapsed()),
+                        "投屏子进程初始化就绪，发送 Ready"
+                    );
+                    let _ = event_tx.send(WindowEvent::Ready);
+                    true
+                }
+                Ok(Err(failure)) => {
+                    let _ = event_tx.send(WindowEvent::Failed {
+                        reason: failure.reason,
+                        stage: failure.stage,
+                    });
+                    false
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    init_telemetry::log_stage_failed(
+                        MirrorInitStage::ReadyForward,
+                        t_wait.elapsed(),
+                        "timeout",
+                        &timeout_label,
+                    );
+                    let _ = event_tx.send(WindowEvent::Failed {
+                        reason: format!("{timeout_label}: timeout"),
+                        stage: MirrorInitStage::ReadyForward,
+                    });
+                    false
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    init_telemetry::log_stage_failed(
+                        MirrorInitStage::ReadyForward,
+                        t_wait.elapsed(),
+                        "disconnected",
+                        &timeout_label,
+                    );
+                    let _ = event_tx.send(WindowEvent::Failed {
+                        reason: format!("{timeout_label}: disconnected"),
+                        stage: MirrorInitStage::ReadyForward,
+                    });
+                    false
+                }
             }
         })
 }
@@ -496,6 +609,7 @@ fn run_subprocess_platform_window(
     stop_flag: Arc<AtomicBool>,
     backend: MirrorWindowBackend,
     event_tx: std::sync::mpsc::Sender<WindowEvent>,
+    started_at: Instant,
 ) -> bool {
     use dispatch2::DispatchQueue;
     use objc2::rc::Retained;
@@ -507,8 +621,16 @@ fn run_subprocess_platform_window(
     use objc2_foundation::NSPoint;
 
     let Some(mtm) = MainThreadMarker::new() else {
+        let reason = "macOS 投屏窗口子进程必须在主线程启动";
+        init_telemetry::log_stage_failed(
+            MirrorInitStage::NativeWindow,
+            started_at.elapsed(),
+            "invalid_state",
+            &reason,
+        );
         let _ = event_tx.send(WindowEvent::Failed {
-            reason: "macOS 投屏窗口子进程必须在主线程启动".into(),
+            reason: reason.into(),
+            stage: MirrorInitStage::NativeWindow,
         });
         return false;
     };
@@ -528,11 +650,19 @@ fn run_subprocess_platform_window(
         event_tx.clone(),
         MIRROR_WGPU_READY_TIMEOUT,
         "等待 macOS WGPU 投屏窗口初始化结果失败",
+        started_at,
     ) {
         Ok(handle) => handle,
         Err(err) => {
+            init_telemetry::log_stage_failed(
+                MirrorInitStage::ReadyForward,
+                started_at.elapsed(),
+                init_telemetry::io_error_reason_code(&err),
+                &err,
+            );
             let _ = event_tx.send(WindowEvent::Failed {
                 reason: format!("启动投屏窗口就绪转发线程失败: {err}"),
+                stage: MirrorInitStage::ReadyForward,
             });
             return false;
         }
@@ -592,6 +722,7 @@ fn run_subprocess_platform_window(
     stop_flag: Arc<AtomicBool>,
     backend: MirrorWindowBackend,
     event_tx: std::sync::mpsc::Sender<WindowEvent>,
+    started_at: Instant,
 ) -> bool {
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<WgpuReadyResult>(1);
     let ready_fwd = match spawn_ready_forwarder(
@@ -599,11 +730,19 @@ fn run_subprocess_platform_window(
         event_tx.clone(),
         MIRROR_WGPU_READY_TIMEOUT,
         "等待 WGPU 投屏窗口初始化结果失败",
+        started_at,
     ) {
         Ok(handle) => handle,
         Err(err) => {
+            init_telemetry::log_stage_failed(
+                MirrorInitStage::ReadyForward,
+                started_at.elapsed(),
+                init_telemetry::io_error_reason_code(&err),
+                &err,
+            );
             let _ = event_tx.send(WindowEvent::Failed {
                 reason: format!("启动投屏窗口就绪转发线程失败: {err}"),
+                stage: MirrorInitStage::ReadyForward,
             });
             return false;
         }
@@ -692,6 +831,7 @@ mod tests {
             WindowEvent::Closed,
             WindowEvent::Failed {
                 reason: "mock-init-error".into(),
+                stage: MirrorInitStage::Adapter,
             },
         ] {
             let base_dir = cfg!(unix).then(|| Path::new("/tmp"));
@@ -761,11 +901,15 @@ mod tests {
                 event_tx.clone(),
                 Duration::from_secs(2),
                 "等待 WGPU 投屏窗口初始化结果失败",
+                Instant::now(),
             )
             .expect("启动就绪转发线程");
 
             ready_tx
-                .send(Err("mock-adapter-error".into()))
+                .send(Err(init_telemetry::MirrorInitFailure::new(
+                    MirrorInitStage::Adapter,
+                    "mock-adapter-error",
+                )))
                 .expect("发送初始化失败原因");
             drop(ready_tx);
 
@@ -781,6 +925,7 @@ mod tests {
                 host_reader.read_window_event().expect("读取失败事件"),
                 Some(WindowEvent::Failed {
                     reason: "mock-adapter-error".into(),
+                    stage: MirrorInitStage::Adapter,
                 })
             );
             assert_eq!(
@@ -788,5 +933,30 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn ready_forwarder_timeout_reports_ready_forward_stage() {
+        let (_ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<WgpuReadyResult>(1);
+        let (event_tx, event_rx) = std::sync::mpsc::channel::<WindowEvent>();
+        let ready_fwd = spawn_ready_forwarder(
+            ready_rx,
+            event_tx,
+            Duration::from_millis(20),
+            "等待 WGPU 投屏窗口初始化结果失败",
+            Instant::now(),
+        )
+        .expect("启动就绪转发线程");
+
+        let window_ready = ready_fwd.join().expect("等待就绪转发线程退出");
+        assert!(!window_ready);
+        let event = event_rx.recv().expect("应收到超时失败事件");
+        assert!(matches!(
+            event,
+            WindowEvent::Failed {
+                stage: MirrorInitStage::ReadyForward,
+                ..
+            }
+        ));
     }
 }

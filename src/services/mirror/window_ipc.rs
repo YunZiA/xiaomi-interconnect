@@ -141,6 +141,36 @@ pub(crate) enum HostControl {
     Stop,
 }
 
+/// 投屏渲染窗口初始化的脱敏阶段标识，用于跨进程 IPC 失败归因与结构化诊断日志。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum MirrorInitStage {
+    /// 旧版子进程未上报阶段或无法归因的阶段。
+    #[default]
+    Unknown,
+    /// 子进程连接宿主 IPC 端点并完成 `Hello` 握手。
+    IpcConnect,
+    /// 子进程读取宿主下发的 `HostControl::Init`。
+    InitRecv,
+    /// 初始化视频解码器。
+    Decoder,
+    /// 创建原生平台窗口。
+    NativeWindow,
+    /// 创建 WGPU Instance 与 Surface。
+    Surface,
+    /// 请求 WGPU 适配器（硬件优先，失败后尝试软件回退）。
+    Adapter,
+    /// 请求 WGPU Device 与 Queue。
+    Device,
+    /// 查询表面能力并执行首次 `surface.configure`。
+    SurfaceConfigure,
+    /// 编译着色器并创建渲染管线与初始 YUV 纹理资源。
+    Pipeline,
+    /// 提交首帧渲染呈现。
+    FirstFrame,
+    /// 等待窗口初始化结果转发超时或通道断开。
+    ReadyForward,
+}
+
 /// 投屏窗口子进程发送给宿主的生命周期与反控事件（`tag = 3`）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) enum WindowEvent {
@@ -150,6 +180,8 @@ pub(crate) enum WindowEvent {
     Ready,
     Failed {
         reason: String,
+        #[serde(default)]
+        stage: MirrorInitStage,
     },
     Finger {
         action: i32,
@@ -1298,5 +1330,47 @@ mod tests {
 
         let _ = done_tx.send(());
         client_thread.join().expect("客户端线程结束");
+    }
+
+    #[test]
+    fn window_event_failed_stage_roundtrip_and_legacy_default() {
+        let base_dir = cfg!(unix).then(|| Path::new("/tmp"));
+        let server = MirrorIpcServer::bind(base_dir).expect("绑定投屏通道");
+        let endpoint = server.endpoint().to_string();
+        let token = server.token().to_string();
+
+        let expected = WindowEvent::Failed {
+            reason: "mock-adapter-failed".into(),
+            stage: MirrorInitStage::Adapter,
+        };
+        let to_send = expected.clone();
+        let client_thread = std::thread::spawn(move || {
+            let (_reader, mut writer) =
+                connect_mirror_window(&endpoint, &token).expect("客户端握手连接");
+            writer
+                .write_window_event(&to_send)
+                .expect("发送带阶段的 Failed 事件");
+        });
+
+        let (mut host_reader, _host_writer) = server
+            .accept_with_timeout(Duration::from_secs(2))
+            .expect("服务端接受连接");
+        let received = host_reader
+            .read_window_event()
+            .expect("读取 Failed 事件")
+            .expect("应收到 Failed 事件");
+        assert_eq!(received, expected);
+        client_thread.join().expect("客户端线程结束");
+
+        let legacy: WindowEvent =
+            serde_json::from_str(r#"{"Failed":{"reason":"legacy-without-stage"}}"#)
+                .expect("旧版不含 stage 字段的 Failed JSON 应兼容反序列化");
+        assert_eq!(
+            legacy,
+            WindowEvent::Failed {
+                reason: "legacy-without-stage".into(),
+                stage: MirrorInitStage::Unknown,
+            }
+        );
     }
 }

@@ -20,6 +20,7 @@ pub(super) struct WindowsRedrawState {
     dirty: bool,
     next_retry_at: Option<Instant>,
     consecutive_misses: u32,
+    last_outcome: Option<RenderOutcome>,
 }
 
 impl WindowsRedrawState {
@@ -29,6 +30,7 @@ impl WindowsRedrawState {
             dirty: true,
             next_retry_at: None,
             consecutive_misses: 0,
+            last_outcome: None,
         }
     }
 
@@ -55,6 +57,11 @@ impl WindowsRedrawState {
         self.dirty && self.next_retry_at.is_none_or(|deadline| now >= deadline)
     }
 
+    /// 返回最近一次 `present_with` 的呈现结果；尚未执行任何呈现尝试时为 `None`。
+    pub(super) fn last_outcome(&self) -> Option<RenderOutcome> {
+        self.last_outcome
+    }
+
     /// 当前是否仍存在尚未成功呈现的待重绘请求（供测试断言）。
     #[cfg(test)]
     pub(super) fn is_dirty(&self) -> bool {
@@ -75,6 +82,7 @@ impl WindowsRedrawState {
             outcome = render();
         }
 
+        self.last_outcome = Some(outcome);
         match outcome {
             RenderOutcome::Presented => {
                 self.dirty = false;
@@ -105,6 +113,7 @@ mod tests {
         let t0 = Instant::now();
         let mut state = WindowsRedrawState::new();
         assert!(state.is_dirty());
+        assert_eq!(state.last_outcome(), None);
         assert!(state.should_render(t0));
 
         let mut calls = 0;
@@ -113,6 +122,7 @@ mod tests {
             RenderOutcome::Presented
         });
         assert_eq!(outcome, RenderOutcome::Presented);
+        assert_eq!(state.last_outcome(), Some(RenderOutcome::Presented));
         assert_eq!(calls, 1);
         assert!(!state.is_dirty());
         assert!(!state.should_render(t0));

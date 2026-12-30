@@ -10,9 +10,11 @@ mod window;
 use super::geometry::{
     compute_initial_window_geometry_for_display, compute_window_size_for_display,
 };
+use super::init_telemetry::{self, MirrorInitFailure};
 use super::input::{ChromeAction, MirrorInputHandler};
 use super::renderer::{RenderOutcome, WgpuMirrorRenderer};
 use super::session_control::{query_protocol_video_aspect, MirrorWindowBackend};
+use super::super::window_ipc::MirrorInitStage;
 use super::{notify_mirror_window_closed_backend, LatestFrameMailbox, WgpuReadyResult};
 use crate::services::mirror::protocol::command_type;
 use dispatch2::DispatchQueue;
@@ -668,14 +670,14 @@ impl MirrorWindowDelegate {
 }
 
 /// 同步 `CAMetalLayer.contentsScale` 与 `WgpuMirrorRenderer` 物理尺寸并重绘。
-fn sync_surface_size_on_main(controller: &SharedController) {
+fn sync_surface_size_on_main(controller: &SharedController) -> Option<RenderOutcome> {
     let mut state_guard = controller.borrow_mut();
     let state = &mut *state_guard;
     if state.closed {
-        return;
+        return None;
     }
     let (Some(window), Some(view)) = (state.window.as_ref(), state.view.as_ref()) else {
-        return;
+        return None;
     };
     let scale = window.backingScaleFactor();
     if let Some(layer) = view.layer() {
@@ -692,8 +694,9 @@ fn sync_surface_size_on_main(controller: &SharedController) {
         renderer.resize(phys_w, phys_h);
         // `renderer.resize` 内部会重新调用 `surface.configure`，随后需重新锁定 sRGB 色彩空间。
         apply_srgb_colorspace_to_view(view);
-        render_frame_preserving_srgb(renderer, Some(view));
+        return Some(render_frame_preserving_srgb(renderer, Some(view)));
     }
+    None
 }
 
 /// 获取当前主屏幕可用区域逻辑宽高（点）。
@@ -872,9 +875,21 @@ fn create_window_on_main(
     stop_flag: Arc<AtomicBool>,
     tick_gate: Arc<MainTickGate>,
     context: MirrorWindowBackend,
-) -> Result<MainThreadControllerHandle, String> {
-    let mtm = MainThreadMarker::new()
-        .ok_or_else(|| "macOS 投屏窗口必须在主线程创建".to_string())?;
+) -> Result<MainThreadControllerHandle, MirrorInitFailure> {
+    let t_win = std::time::Instant::now();
+    let Some(mtm) = MainThreadMarker::new() else {
+        let reason = "macOS 投屏窗口必须在主线程创建";
+        init_telemetry::log_stage_failed(
+            MirrorInitStage::NativeWindow,
+            t_win.elapsed(),
+            "invalid_state",
+            &reason,
+        );
+        return Err(MirrorInitFailure::new(
+            MirrorInitStage::NativeWindow,
+            reason,
+        ));
+    };
     let (screen_w, screen_h) = current_screen_logical_size(mtm);
     let initial_backing_scale = current_screen_backing_scale(mtm);
     const DEFAULT_MACOS_TITLEBAR_PT: f32 = 28.0;
@@ -953,8 +968,21 @@ fn create_window_on_main(
     view.addTrackingArea(&tracking_area);
     window.setContentView(Some(&view));
 
-    let view_ptr = NonNull::new(Retained::as_ptr(&view) as *mut std::ffi::c_void)
-        .ok_or_else(|| "macOS 投屏视图句柄无效".to_string())?;
+    let Some(view_ptr) = NonNull::new(Retained::as_ptr(&view) as *mut std::ffi::c_void) else {
+        let reason = "macOS 投屏视图句柄无效";
+        init_telemetry::log_stage_failed(
+            MirrorInitStage::NativeWindow,
+            t_win.elapsed(),
+            "internal",
+            &reason,
+        );
+        window.close();
+        return Err(MirrorInitFailure::new(
+            MirrorInitStage::NativeWindow,
+            reason,
+        ));
+    };
+    init_telemetry::log_stage_ok(MirrorInitStage::NativeWindow, t_win.elapsed());
     let raw_display = RawDisplayHandle::AppKit(AppKitDisplayHandle::new());
     let raw_window = RawWindowHandle::AppKit(AppKitWindowHandle::new(view_ptr));
     let (phys_w, phys_h) =
@@ -968,7 +996,7 @@ fn create_window_on_main(
             Err(err) => {
                 warn!("初始化 macOS Metal 投屏渲染器失败: {err}");
                 window.close();
-                return Err(format!("初始化 macOS Metal 投屏渲染器失败: {err}"));
+                return Err(err.into_failure("初始化 macOS Metal 投屏渲染器失败"));
             }
         };
     // `WgpuMirrorRenderer::new` 首次 `surface.configure` 完成后，显式锁定层树内所有 `CAMetalLayer` 为 sRGB。
@@ -1000,11 +1028,13 @@ fn create_window_on_main(
     view.set_controller(Some(Rc::clone(&controller)));
     controller.borrow_mut().delegate = Some(delegate);
 
+    let t_first = std::time::Instant::now();
     let app = NSApplication::sharedApplication(mtm);
     #[allow(deprecated)]
     app.activateIgnoringOtherApps(true);
     window.makeKeyAndOrderFront(None);
-    sync_surface_size_on_main(&controller);
+    let first_outcome = sync_surface_size_on_main(&controller);
+    init_telemetry::log_first_frame(t_first.elapsed(), first_outcome);
 
     Ok(MainThreadControllerHandle::from_rc(&controller))
 }
@@ -1049,12 +1079,22 @@ pub(super) fn run_platform_wgpu_window(
 ) {
     // 严格守卫：无 AppKit 主事件循环时立即返回，禁止阻塞等待主队列。
     if !is_appkit_running() {
-        let _ = ready_tx.send(Err("macOS 投屏窗口子进程必须在主线程启动".into()));
+        let reason = "macOS 投屏窗口子进程必须在主线程启动";
+        init_telemetry::log_stage_failed(
+            MirrorInitStage::NativeWindow,
+            Duration::ZERO,
+            "invalid_state",
+            &reason,
+        );
+        let _ = ready_tx.send(Err(MirrorInitFailure::new(
+            MirrorInitStage::NativeWindow,
+            reason,
+        )));
         return;
     }
 
     let (init_tx, init_rx) =
-        mpsc::sync_channel::<Result<MainThreadControllerHandle, String>>(1);
+        mpsc::sync_channel::<Result<MainThreadControllerHandle, MirrorInitFailure>>(1);
     let tick_gate = Arc::new(MainTickGate::new());
     let source_ip_main = source_ip.clone();
     let title_main = title;
@@ -1079,14 +1119,37 @@ pub(super) fn run_platform_wgpu_window(
         });
     });
 
+    let t_main_wait = std::time::Instant::now();
     let handle = match init_rx.recv_timeout(Duration::from_secs(2)) {
         Ok(Ok(handle)) => handle,
-        Ok(Err(reason)) => {
-            let _ = ready_tx.send(Err(reason));
+        Ok(Err(failure)) => {
+            let _ = ready_tx.send(Err(failure));
             return;
         }
-        Err(err) => {
-            let _ = ready_tx.send(Err(format!("等待 macOS 主队列创建投屏窗口超时或失败: {err}")));
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            init_telemetry::log_stage_failed(
+                MirrorInitStage::ReadyForward,
+                t_main_wait.elapsed(),
+                "timeout",
+                &"timeout",
+            );
+            let _ = ready_tx.send(Err(MirrorInitFailure::new(
+                MirrorInitStage::ReadyForward,
+                "等待 macOS 主队列创建投屏窗口超时",
+            )));
+            return;
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            init_telemetry::log_stage_failed(
+                MirrorInitStage::ReadyForward,
+                t_main_wait.elapsed(),
+                "disconnected",
+                &"disconnected",
+            );
+            let _ = ready_tx.send(Err(MirrorInitFailure::new(
+                MirrorInitStage::ReadyForward,
+                "等待 macOS 主队列创建投屏窗口失败: disconnected",
+            )));
             return;
         }
     };
