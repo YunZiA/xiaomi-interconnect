@@ -313,7 +313,26 @@ fn diagnostics_skip_frequency_probes_but_direct_negotiation_measures_the_channel
     assert_eq!(driver.0.load(Ordering::Relaxed), 1);
 }
 
-/// role 4 即使具备并发 GC 能力也必须走传统 STA 入组，让驱动按 DHCP 获取地址。
+#[test]
+fn concurrent_only_offer_excludes_soft_ap_even_when_driver_supports_both_roles() {
+    let service = "fixture:transfer";
+    let policy = P2pPolicy::new(Arc::new(SoftApRoleDriver), P2pPreference::Auto)
+        .with_host(Arc::new(ConcurrentOnlyHost));
+    let frame = policy
+        .build_p2p_upgrade_query_frame_for_service(service, false)
+        .unwrap();
+    let query = frame.server_query.as_ref().unwrap();
+    assert!(query.can_be_client_enabled() && !query.can_be_server);
+    assert_eq!(
+        P2pPolicy::client_role_pair_types_in_reply(&frame),
+        [ROLE_PAIR_GC_GO]
+    );
+    assert_eq!(query.p2p_role_pair.as_ref().unwrap().role_pairs.len(), 1);
+    assert!(policy.allow_client_join_for_service_with_role(service, false, ROLE_PAIR_GC_GO));
+    assert!(!policy.allow_client_join_for_service_with_role(service, false, ROLE_PAIR_STA_SOFT_AP));
+}
+
+/// 角色 4 即使具备并发 GC 能力也必须走传统 STA 入组，让驱动按 DHCP 获取地址。
 #[test]
 fn soft_ap_role_forces_legacy_sta_action() {
     let policy = P2pPolicy::new(Arc::new(SoftApRoleDriver), P2pPreference::Auto);

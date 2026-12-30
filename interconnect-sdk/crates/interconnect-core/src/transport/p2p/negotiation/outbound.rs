@@ -112,6 +112,7 @@ mod tests {
     struct Driver {
         go: CapabilityState,
         gc: CapabilityState,
+        no_client_roles: bool,
         prompt: bool,
         unsafe_action: AtomicBool,
         lost_snapshot: AtomicBool,
@@ -127,6 +128,9 @@ mod tests {
             }
         }
         fn concurrent_join_requires_prompt(&self) -> bool { self.prompt }
+        fn supports_role_pair_type(&self, role: i32) -> bool {
+            !self.no_client_roles && matches!(role, ROLE_PAIR_GC_GO | ROLE_PAIR_STA_SOFT_AP)
+        }
         fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
             Some(WifiInterfaceInfo { state: WifiConnectionState::Connected, frequency_mhz: 5180, ..Default::default() })
         }
@@ -220,6 +224,54 @@ mod tests {
             assert!(!attempt.allow_client_join_for_service("fixture:other", false));
             assert!(!base.p2p_upgrade_allowed(true));
             assert!(!base.has_lan_alternative());
+        }
+    }
+
+    #[test]
+    fn unavailable_client_roles_never_hide_a_host_or_produce_an_empty_offer() {
+        for go in [CapabilityState::Verified, CapabilityState::Unsupported] {
+            let driver = Arc::new(Driver {
+                go,
+                gc: CapabilityState::Verified,
+                no_client_roles: true,
+                ..Default::default()
+            });
+            let base = policy(driver, WifiDirectMode::ConcurrentOnly, false, P2pPreference::Auto);
+            let attempt = base.concurrent_before_lan(SERVICE).unwrap();
+            let host = go == CapabilityState::Verified;
+            assert_eq!(attempt.allowed_outbound_p2p_roles(SERVICE, true), (false, host));
+            let frame = attempt.build_p2p_upgrade_query_frame_for_service(SERVICE, true);
+            assert_eq!(frame.is_some(), host);
+            if let Some(frame) = frame {
+                let query = frame.server_query.unwrap();
+                assert!(query.can_be_server && !query.can_be_client_enabled());
+                let roles = query.p2p_role_pair.unwrap().role_pairs;
+                assert_eq!(roles.len(), 1);
+                assert_eq!(roles[0].role_pair_type, ROLE_PAIR_GC_GO);
+                assert!(roles[0].can_be_server && !roles[0].can_be_client);
+            }
+        }
+    }
+
+    #[test]
+    fn same_lan_requery_preserves_non_disruptive_client_roles() {
+        let driver = Arc::new(Driver { gc: CapabilityState::Verified, ..Default::default() });
+        let base = policy(driver, WifiDirectMode::AllowSwitch, false, P2pPreference::Auto);
+        let attempt = base.concurrent_before_lan(SERVICE).unwrap();
+        let offer = attempt.build_p2p_upgrade_query_frame_for_service(SERVICE, true).unwrap();
+        assert_eq!(P2pPolicy::client_role_pair_types_in_reply(&offer), [ROLE_PAIR_GC_GO]);
+        let mut peer = base.build_p2p_upgrade_query_frame().server_query.unwrap();
+        peer.can_be_server = true;
+        let pairs = &mut peer.p2p_role_pair.as_mut().unwrap().role_pairs;
+        assert_eq!(pairs.len(), 2);
+        for role in pairs {
+            role.can_be_server = true;
+        }
+        for required in [false, true] {
+            let reply = attempt
+                .p2p_query_response_for_named_service(SERVICE, required, true, Some(&peer), "", true)
+                .unwrap();
+            assert_eq!(P2pPolicy::client_role_pair_types_in_reply(&reply), [ROLE_PAIR_GC_GO]);
         }
     }
 

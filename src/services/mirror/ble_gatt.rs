@@ -552,6 +552,9 @@ impl MirrorGattSession {
                             if let Some(peer_query) = upg.server_query.as_ref() {
                                 if p2p.allow_host_autonomous_go(&service_name, false)
                                     && peer_query.can_be_client_enabled()
+                                    && interconnect_core::sdk::P2pPolicy::local_go_role_pair_available(
+                                        Some(peer_query),
+                                    )
                                 {
                                     let keys = auth_state
                                         .active_keys
@@ -604,23 +607,20 @@ impl MirrorGattSession {
                                         learned_d2d,
                                     });
                                 }
-                                anyhow::ensure!(
-                                    p2p.allow_client_join_for_service(&service_name, false),
-                                    "当前策略不允许投屏切换主 Wi-Fi 入组，请接入同一局域网后重试"
-                                );
-                                let reply_upg =
-                                    p2p.build_p2p_upgrade_reply_for_query(
+                                let reply_upg = p2p
+                                    .p2p_query_response_for_named_service(
+                                        &service_name,
+                                        false,
+                                        true,
                                         Some(peer_query),
                                         "",
-                                    );
+                                        false,
+                                    )
+                                    .context("当前投屏策略与手机提供的 Wi-Fi 直连角色没有交集")?;
                                 negotiated_p2p_roles =
                                     interconnect_core::sdk::P2pPolicy::client_role_pair_types_in_reply(
                                         &reply_upg,
                                     );
-                                anyhow::ensure!(
-                                    !negotiated_p2p_roles.is_empty(),
-                                    "手机与本机驱动没有可用的 Wi-Fi 直连角色交集"
-                                );
                                 let mut ack_inner =
                                     crate::continuity::netbus::routes::accepted_response_ack();
                                 ack_inner.upgrade = Some(reply_upg);

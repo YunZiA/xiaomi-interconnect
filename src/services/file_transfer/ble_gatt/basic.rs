@@ -91,7 +91,7 @@ pub(super) fn client_reply(
         anyhow::bail!(super::DirectUnavailable);
     }
     let Some(upgrade) = policy.p2p_query_response_for_named_service(
-        service, true, true, Some(query), "", peer_on_lan,
+        service, false, true, Some(query), "", peer_on_lan,
     ) else {
         if !query.can_be_client_enabled() && query.can_be_server {
             debug!("互传 P2P 协商：手机仅声明建组角色，本机客户端角色不可用");

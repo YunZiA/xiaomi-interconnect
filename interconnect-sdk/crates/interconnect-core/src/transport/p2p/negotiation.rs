@@ -25,6 +25,7 @@ use tracing::{debug, info};
 
 mod guards;
 mod outbound;
+mod roles;
 
 pub use guards::SharedPeerLinkGuard;
 pub(crate) use guards::{P2pHandshakeGuard, P2pProtectionWatchdog};
@@ -1358,8 +1359,7 @@ impl P2pPolicy {
         }
     }
 
-    /// 按具体业务服务名应答对端 `ServerQuery`：同时校验服务升级策略与 `allow_client_join_for_service`，
-    /// 严禁在仅允许本地 GO 建组或禁止切网客户端入组时向手机回发 `can_be_client = true`。
+    /// 按具名服务和每种入组动作的实时授权应答 ServerQuery，无可用客户端角色时返回 `None`。
     pub fn p2p_query_response_for_named_service(
         &self,
         service: &str,
@@ -1369,25 +1369,21 @@ impl P2pPolicy {
         local_ip: &str,
         peer_on_lan: bool,
     ) -> Option<crate::wire::netbus_frame::LogiConnUpgradeFrame> {
+        // 同网并发任务允许发起 P2P，但仍有 WLAN 备选，不能套用协议强制直连的切网例外。
+        let peer_on_lan = peer_on_lan || self.has_lan_alternative();
+        let required_by_wire = requires_p2p_on_lan && !self.has_lan_alternative();
         if !needed
-            || !self.service_upgrade_allowed_for_wire(service, peer_on_lan, requires_p2p_on_lan)
-            || !self.allow_client_join_for_service_for_wire(
-                service,
+            || !self.service_upgrade_allowed_for_wire(service, peer_on_lan, required_by_wire)
+            || !self.p2p_upgrade_allowed_for_service(
+                required_by_wire || self.requires_p2p_data(),
                 peer_on_lan,
-                requires_p2p_on_lan,
             )
-        {
-            return None;
-        }
-        // 本次直连已通过具名服务和动作授权，不能再按无服务名的全局偏好拒绝客户端角色。
-        if !self.outbound.is_explicit()
-            && !self.p2p_upgrade_allowed_for_service(requires_p2p_on_lan, peer_on_lan)
         {
             return None;
         }
         let reply = self.build_p2p_upgrade_reply_for_service(
             service,
-            requires_p2p_on_lan,
+            required_by_wire,
             query,
             local_ip,
             peer_on_lan,
@@ -1437,15 +1433,12 @@ impl P2pPolicy {
             .client_role_pair_intersection(query)
             .into_iter()
             .filter(|(role_pair_type, _)| {
-                self.preferred_client_join_action_for_role(*role_pair_type, p2p_required_on_lan)
-                    .is_some_and(|action| {
-                        self.service_action_allowed_for_wire(
-                            service,
-                            peer_on_lan,
-                            action,
-                            p2p_required_on_lan,
-                        )
-                    })
+                self.allow_client_join_for_service_with_role_for_wire(
+                    service,
+                    peer_on_lan,
+                    *role_pair_type,
+                    p2p_required_on_lan,
+                )
             })
             .collect::<Vec<_>>();
         let info = self.local_wifi_info();
@@ -1720,113 +1713,6 @@ impl P2pPolicy {
             can_legacy_client_join,
             idle_wifi_non_disruptive,
         )
-    }
-
-    /// 根据单源策略引擎与动作级授权计算本机出站协商允许声明的 `(can_be_client, can_be_server)` 角色。
-    ///
-    /// 自动模式下本机可无损建组而客户端需要切网时，首轮仅声明服务端。
-    /// 用户单独选择直连时可同时声明客户端，兼容只能由手机建组的对端。
-    pub fn allowed_outbound_p2p_roles(&self, service: &str, peer_on_lan: bool) -> (bool, bool) {
-        let peer_on_lan = peer_on_lan || self.has_lan_alternative();
-        if !self.p2p_upgrade_allowed_for_service(self.requires_p2p_data(), peer_on_lan) {
-            return (false, false);
-        }
-        let paths = self.select_outbound_paths_for_service(
-            service,
-            false,
-            peer_on_lan,
-            false,
-            false,
-            false,
-        );
-        let can_host_go = paths.contains(&super::ConnectionPath::ConcurrentStaGoScc)
-            && self.allow_host_autonomous_go(service, peer_on_lan);
-        let has_concurrent_gc = paths.contains(&super::ConnectionPath::ConcurrentStaGc);
-        let has_legacy_client = paths.contains(&super::ConnectionPath::LegacySwitchToPhoneGo);
-        let can_join_client = (has_concurrent_gc || has_legacy_client)
-            && self.allow_client_join_for_service(service, peer_on_lan);
-
-        if can_host_go && !can_join_client {
-            return (false, true);
-        }
-        if can_host_go
-            && !self.outbound.is_explicit()
-            && !has_concurrent_gc
-            && self.switches_primary_wifi_for(P2pAction::JoinLegacySwitchSta)
-        {
-            return (false, true);
-        }
-        (can_join_client, can_host_go)
-    }
-
-    /// 按指定服务实际获准的 P2P 角色构造 `ServerQuery` 升级帧；若客户端与服务端角色均未获准返回 `None`。
-    pub fn build_p2p_upgrade_query_frame_for_service(
-        &self,
-        service: &str,
-        peer_on_lan: bool,
-    ) -> Option<crate::wire::netbus_frame::LogiConnUpgradeFrame> {
-        let (can_be_client, can_be_server) = self.allowed_outbound_p2p_roles(service, peer_on_lan);
-        if !can_be_client && !can_be_server {
-            return None;
-        }
-        Some(self.build_p2p_upgrade_query_frame_with_roles(can_be_client, can_be_server))
-    }
-
-    pub fn build_p2p_upgrade_query_frame(&self) -> crate::wire::netbus_frame::LogiConnUpgradeFrame {
-        self.build_p2p_upgrade_query_frame_with_roles(true, false)
-    }
-
-    fn build_p2p_upgrade_query_frame_with_roles(
-        &self,
-        can_be_client: bool,
-        can_be_server: bool,
-    ) -> crate::wire::netbus_frame::LogiConnUpgradeFrame {
-        use crate::wire::netbus_frame::{
-            ConnectMediumClientConfig, LogiConnP2pRolePairInfo, LogiConnQueryP2pRolePairFrame,
-            LogiConnServerQueryFrame, LogiConnUpgradeFrame,
-        };
-        let info = self.local_wifi_info();
-        LogiConnUpgradeFrame {
-            frame_type: 2, // ServerQuery (1 = ServerAvailable, 2 = ServerQuery, 3 = ClientIntro, 4 = ClientIntroAck)
-            server_available: None,
-            server_query: Some(LogiConnServerQueryFrame {
-                client_config: Some(ConnectMediumClientConfig {
-                    medium_type: 32,
-                    frequency: info.frequency_mhz,
-                    band_or_cap: self.wifi_capabilities(Some(false)),
-                    mac_addr: info.mac_addr,
-                    wlan_info: String::new(),
-                }),
-                can_be_server,
-                can_be_client: Some(can_be_client),
-                role_select_type: 1,
-                p2p_role_pair: Some(LogiConnQueryP2pRolePairFrame {
-                    medium_type: 32,
-                    sub_medium_type: 32,
-                    role_pairs: [
-                        (ROLE_PAIR_GC_GO, can_be_client, can_be_server),
-                        (ROLE_PAIR_STA_SOFT_AP, can_be_client, false),
-                    ]
-                    .into_iter()
-                    .filter(|(role, client, server)| {
-                        (*client || *server) && self.driver.supports_role_pair_type(*role)
-                    })
-                    .map(|(role_pair_type, can_be_client, can_be_server)| LogiConnP2pRolePairInfo {
-                        role_pair_type,
-                        priority: 100,
-                        can_be_client,
-                        can_be_server,
-                        client_network_card_type: 0,
-                        client_link_trans_mode: 1,
-                        server_network_card_type: 0,
-                        server_link_trans_mode: 1,
-                    })
-                    .collect(),
-                }),
-            }),
-            client_introduction: None,
-            client_introduction_ack: None,
-        }
     }
 }
 

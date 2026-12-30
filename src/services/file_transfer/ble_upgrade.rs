@@ -154,6 +154,7 @@ impl Upgrade {
             if let Some(query) = &upgrade.server_query {
                 if policy.allow_host_autonomous_go(&pending.request.service_name, false)
                     && query.can_be_client_enabled()
+                    && P2pPolicy::local_go_role_pair_available(Some(query))
                 {
                     return Ok(None);
                 }
