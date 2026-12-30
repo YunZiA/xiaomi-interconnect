@@ -221,7 +221,8 @@ impl RemoteFileService {
                         share = %info.effective_share_name(),
                         "Received MiDFS SambaUserInfo from phone!"
                     );
-                    if !peer_ip.is_empty() {
+                    // Windows 仅能挂载默认端口；其余端口由应用内 Rust 客户端直连。
+                    if !peer_ip.is_empty() && (!cfg!(windows) || info.effective_port() == 445) {
                         // 在独立线程中异步预挂载，避免阻塞 RPC ACK 回传和单测流程。
                         #[cfg(not(test))]
                         {

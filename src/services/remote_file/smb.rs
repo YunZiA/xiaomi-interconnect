@@ -547,6 +547,7 @@ impl RemoteFileService {
         Ok(out)
     }
 
+    #[cfg(not(windows))]
     pub(super) fn run_smbclient_cmd(
         peer_ip: &str,
         samba: &RemoteSambaUserInfo,
@@ -574,6 +575,7 @@ impl RemoteFileService {
         Ok(String::from_utf8_lossy(&out.stdout).to_string())
     }
 
+    #[cfg(not(windows))]
     pub(super) fn list_via_smbclient(
         peer_ip: &str,
         samba: &RemoteSambaUserInfo,

@@ -29,6 +29,8 @@ ALLOWED_MANIFEST_PRERELEASES = {
 }
 ALLOWED_LOCK_PRERELEASES = {
     ("rsa", "0.10.0-rc.19"),
+    # Windows smb 0.10.2 经 sspi 0.16.1 引入，仅允许上游同版锁文件中的传递依赖。
+    ("picky", "7.0.0-rc.17"),
 }
 TREE_LINE = re.compile(r"^([\w-]+) v([^\s|]+).*?\|([^\n]*)$")
 LOCK_PACKAGE_SPLIT = re.compile(r"(?m)^\[\[package\]\]\s*$")

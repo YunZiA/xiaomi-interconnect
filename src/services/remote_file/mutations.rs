@@ -25,15 +25,19 @@ impl RemoteFileService {
             }
             if !created_remote {
                 if let (Some(samba), false) = (&state.samba_info, state.peer_ip.is_empty()) {
-                    let rel = Self::relative_to_sdcard(&norm);
-                    if Self::run_smbclient_cmd(
-                        &state.peer_ip,
-                        samba,
-                        &format!("mkdir \"{}\"", rel.replace('/', "\\")),
-                    )
-                    .is_ok()
+                    #[cfg(windows)]
                     {
+                        windows_smb::Share::connect(&state.peer_ip, samba)?.mkdir(&norm)?;
                         created_remote = true;
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let rel = Self::relative_to_sdcard(&norm);
+                        created_remote = Self::run_smbclient_cmd(
+                            &state.peer_ip,
+                            samba,
+                            &format!("mkdir \"{}\"", rel.replace('/', "\\")),
+                        ).is_ok();
                     }
                 }
             }
@@ -94,13 +98,18 @@ impl RemoteFileService {
                 }
                 deleted = true;
             } else if let (Some(samba), false) = (&state.samba_info, state.peer_ip.is_empty()) {
-                let rel = Self::relative_to_sdcard(&norm).replace('/', "\\");
-                let cmd = if is_dir {
-                    format!("rmdir \"{rel}\"")
-                } else {
-                    format!("del \"{rel}\"")
-                };
-                Self::run_smbclient_cmd(&state.peer_ip, samba, &cmd)?;
+                #[cfg(windows)]
+                windows_smb::Share::connect(&state.peer_ip, samba)?.remove(&norm, is_dir)?;
+                #[cfg(not(windows))]
+                {
+                    let rel = Self::relative_to_sdcard(&norm).replace('/', "\\");
+                    let cmd = if is_dir {
+                        format!("rmdir \"{rel}\"")
+                    } else {
+                        format!("del \"{rel}\"")
+                    };
+                    Self::run_smbclient_cmd(&state.peer_ip, samba, &cmd)?;
+                }
                 deleted = true;
             }
         }
@@ -157,14 +166,23 @@ impl RemoteFileService {
                     return Ok(dest_path);
                 }
             }
-            // 3. 尝试 smbclient get
+            // 3. 通过手机授权的共享连接下载。
             if let (Some(samba), false) = (&state.samba_info, state.peer_ip.is_empty()) {
-                let rel = Self::relative_to_sdcard(&norm).replace('/', "\\");
-                let cmd = format!("get \"{}\" \"{}\"", rel, dest_path.display());
-                if Self::run_smbclient_cmd(&state.peer_ip, samba, &cmd).is_ok()
-                    && dest_path.is_file()
-                {
+                #[cfg(windows)]
+                let result = windows_smb::Share::connect(&state.peer_ip, samba)
+                    .and_then(|share| share.download(&norm, &dest_path));
+                #[cfg(not(windows))]
+                let result = {
+                    let rel = Self::relative_to_sdcard(&norm).replace('/', "\\");
+                    let cmd = format!("get \"{}\" \"{}\"", rel, dest_path.display());
+                    Self::run_smbclient_cmd(&state.peer_ip, samba, &cmd)
+                };
+                if result.is_ok() && dest_path.is_file() {
                     return Ok(dest_path);
+                }
+                #[cfg(windows)]
+                if dest_path.exists() {
+                    bail!("下载位置已有同名文件");
                 }
             }
         }
@@ -226,11 +244,19 @@ impl RemoteFileService {
             }
             if !uploaded {
                 if let (Some(samba), false) = (&state.samba_info, state.peer_ip.is_empty()) {
-                    let rel = Self::relative_to_sdcard(&remote_path).replace('/', "\\");
-                    let cmd = format!("put \"{}\" \"{}\"", local_file.display(), rel);
-                    anyhow::ensure!(current(), "上传所属身份已变化");
-                    if Self::run_smbclient_cmd(&state.peer_ip, samba, &cmd).is_ok() {
+                    #[cfg(windows)]
+                    {
+                        let share = windows_smb::Share::connect(&state.peer_ip, samba)?;
+                        anyhow::ensure!(current(), "上传所属身份已变化");
+                        share.upload(&remote_path, local_file)?;
                         uploaded = true;
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let rel = Self::relative_to_sdcard(&remote_path).replace('/', "\\");
+                        let cmd = format!("put \"{}\" \"{}\"", local_file.display(), rel);
+                        anyhow::ensure!(current(), "上传所属身份已变化");
+                        uploaded = Self::run_smbclient_cmd(&state.peer_ip, samba, &cmd).is_ok();
                     }
                 }
             }

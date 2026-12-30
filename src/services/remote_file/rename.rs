@@ -30,16 +30,21 @@ impl RemoteFileService {
                 &Self::resolve_mount_target(root, &dst),
             )?;
         } else if let Some(samba) = state.samba_info.filter(|_| !state.peer_ip.is_empty()) {
-            let from = Self::relative_to_sdcard(&src).replace('/', "\\");
-            let to = Self::relative_to_sdcard(&dst).replace('/', "\\");
-            let output = Self::run_smbclient_cmd(
-                &state.peer_ip, &samba, &format!("rename \"{from}\" \"{to}\""),
-            )?;
-            if output.contains("NT_STATUS_OBJECT_NAME_COLLISION") {
-                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
-            }
-            if output.contains("NT_STATUS_") {
-                bail!("手机文件服务未确认重命名");
+            #[cfg(windows)]
+            windows_smb::Share::connect(&state.peer_ip, &samba)?.rename(&src, &dst)?;
+            #[cfg(not(windows))]
+            {
+                let from = Self::relative_to_sdcard(&src).replace('/', "\\");
+                let to = Self::relative_to_sdcard(&dst).replace('/', "\\");
+                let output = Self::run_smbclient_cmd(
+                    &state.peer_ip, &samba, &format!("rename \"{from}\" \"{to}\""),
+                )?;
+                if output.contains("NT_STATUS_OBJECT_NAME_COLLISION") {
+                    return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+                }
+                if output.contains("NT_STATUS_") {
+                    bail!("手机文件服务未确认重命名");
+                }
             }
         } else {
             bail!("手机端 SMB 文件服务尚未就绪，请点击右上角「连接」重试");
