@@ -111,6 +111,17 @@ Windows 在后台刷新与主动操作（直连协商、热点入网、无线网
 
 - 无线网卡诊断视图复制、诊断包 `environment` 字段与本机兼容性缓存均严格执行脱敏：仅记录脱敏硬件指纹（单向哈希）、厂商/总线枚举、驱动版本号、频段/信道、能力状态与聚合计数；**严禁**写入完整 MAC 地址、路由器或热点 SSID、真实设备 DID/短 ID、设备序列号或个人本地文件路径。
 
+### 投屏渲染窗口与 `--mirror-window` 握手分阶段打点
+
+`src/services/mirror/wgpu_window/init_telemetry.rs` 与 `window_ipc.rs` 中的 `MirrorInitStage` 统一提供独立投屏渲染子进程及 `WgpuMirrorRenderer::new` 的脱敏分阶段打点（不引入新的 JSON 顶层字段，全部复用 `metrics.elapsed_ms`、`metrics.code` 与 `metrics.status`）：
+
+- **阶段里程碑（独立静态文案 + `elapsed_ms`）**：按顺序记录宿主侧拉起子进程、IPC 握手完成、等待 `Ready` 完成，以及子进程侧 `IpcConnect`、`InitRecv`、`Decoder`、`NativeWindow`、`Surface`、`Adapter`（区分硬件适配器与软件回退适配器）、`Device`、`SurfaceConfigure`、`Pipeline`、`FirstFrame` 与就绪发送；若在任一阶段卡死并触发宿主超时，最后一条已落盘里程碑即可定位阻塞阶段。
+- **结构化失败归因**：`WindowEvent::Failed` 携带向后兼容的 `#[serde(default)] stage: MirrorInitStage`，宿主侧按阶段落盘独立静态失败文案与白名单 `code`；遇到 I/O 超时、EOF 或管道错误时，宿主会在 `child.kill()` 之前通过 `try_wait` 观测子进程是否已提前退出，从而区分“子进程仍在运行（超时/卡死）”与“子进程已退出（崩溃/异常退出）”。
+- **`metrics.status` 整数编码约定**：
+  - 适配器选型事件：`1 = Vulkan`、`2 = Metal`、`3 = Dx12`、`4 = Gl`、`5 = BrowserWebGpu`、`0 = Other`；
+  - `FirstFrame` 事件：`1 = Presented`、`2 = Reconfigured`、`3 = Skipped`、`0 = Deferred/未尝试`；
+  - 宿主握手失败且子进程已退出事件：Windows 异常/常规退出码（含 NTSTATUS，如 `0xC0000005` 对应的有符号 `i32`）按 `i64` 原样记录；Unix 信号终止按负信号值记录（如 `SIGSEGV = -11`）。
+
 ## 回归验证
 
 - `cargo test --locked --bin xiaomi_interconnect -- host::logging` 验证静态文案脱敏、过载、等级切换、轮转、清理、导出、链接拒绝和异步上下文隔离。

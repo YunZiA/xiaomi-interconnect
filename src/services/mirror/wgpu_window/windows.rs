@@ -2,9 +2,11 @@
 
 mod frame;
 
+use super::init_telemetry::{self, MirrorInitFailure};
 use super::input::{ChromeAction, MirrorInputHandler, Win32ResizeHit};
 use super::renderer::WgpuMirrorRenderer;
 use super::session_control::{query_protocol_video_aspect, MirrorWindowBackend};
+use super::super::window_ipc::MirrorInitStage;
 use super::windows_redraw::WindowsRedrawState;
 use super::windows_scroll::WheelScroll;
 use super::{notify_mirror_window_closed_backend, LatestFrameMailbox, WgpuReadyResult};
@@ -396,10 +398,21 @@ pub(super) fn run_platform_wgpu_window(
     // SAFETY: 本线程独占创建并驱动 Win32 投屏窗口：`class_name`/`title_wide` 均为 NUL 结尾 UTF-16，
     // `WgpuMirrorRenderer` 持有有效 `hwnd` 且在退出时严格按 `清零 GWLP_USERDATA -> drop(state) -> DestroyWindow(hwnd)` 顺序销毁。
     unsafe {
+        let t_win = Instant::now();
         let hinstance = match GetModuleHandleW(None) {
             Ok(h) => h,
             Err(err) => {
-                let _ = ready_tx.send(Err(format!("获取 Win32 模块句柄失败: {err}")));
+                let reason = format!("获取 Win32 模块句柄失败: {err}");
+                init_telemetry::log_stage_failed(
+                    MirrorInitStage::NativeWindow,
+                    t_win.elapsed(),
+                    "internal",
+                    &reason,
+                );
+                let _ = ready_tx.send(Err(MirrorInitFailure::new(
+                    MirrorInitStage::NativeWindow,
+                    reason,
+                )));
                 return;
             }
         };
@@ -447,7 +460,17 @@ pub(super) fn run_platform_wgpu_window(
         ) {
             Ok(h) => h,
             Err(err) => {
-                let _ = ready_tx.send(Err(format!("创建 Win32 投屏窗口失败: {err}")));
+                let reason = format!("创建 Win32 投屏窗口失败: {err}");
+                init_telemetry::log_stage_failed(
+                    MirrorInitStage::NativeWindow,
+                    t_win.elapsed(),
+                    "internal",
+                    &reason,
+                );
+                let _ = ready_tx.send(Err(MirrorInitFailure::new(
+                    MirrorInitStage::NativeWindow,
+                    reason,
+                )));
                 return;
             }
         };
@@ -458,15 +481,36 @@ pub(super) fn run_platform_wgpu_window(
         let mut client = RECT::default();
         if GetClientRect(hwnd, &mut client).is_err() || client.right <= 0 || client.bottom <= 0 {
             let _ = DestroyWindow(hwnd);
-            let _ = ready_tx.send(Err("获取 Win32 投屏窗口客户区失败".into()));
+            let reason = "获取 Win32 投屏窗口客户区失败";
+            init_telemetry::log_stage_failed(
+                MirrorInitStage::NativeWindow,
+                t_win.elapsed(),
+                "internal",
+                &reason,
+            );
+            let _ = ready_tx.send(Err(MirrorInitFailure::new(
+                MirrorInitStage::NativeWindow,
+                reason,
+            )));
             return;
         }
         let (init_w, init_h) = (client.right as u32, client.bottom as u32);
         let Some(hwnd_nz) = NonZeroIsize::new(hwnd.0 as isize) else {
             let _ = DestroyWindow(hwnd);
-            let _ = ready_tx.send(Err("Win32 投屏窗口句柄无效".into()));
+            let reason = "Win32 投屏窗口句柄无效";
+            init_telemetry::log_stage_failed(
+                MirrorInitStage::NativeWindow,
+                t_win.elapsed(),
+                "internal",
+                &reason,
+            );
+            let _ = ready_tx.send(Err(MirrorInitFailure::new(
+                MirrorInitStage::NativeWindow,
+                reason,
+            )));
             return;
         };
+        init_telemetry::log_stage_ok(MirrorInitStage::NativeWindow, t_win.elapsed());
         let mut win_handle = Win32WindowHandle::new(hwnd_nz);
         win_handle.hinstance = NonZeroIsize::new(hinstance.0 as isize);
 
@@ -478,7 +522,7 @@ pub(super) fn run_platform_wgpu_window(
             Err(err) => {
                 warn!(%err, "初始化 Windows WGPU 投屏渲染器失败");
                 let _ = DestroyWindow(hwnd);
-                let _ = ready_tx.send(Err(format!("初始化 Windows WGPU 投屏渲染器失败: {err}")));
+                let _ = ready_tx.send(Err(err.into_failure("初始化 Windows WGPU 投屏渲染器失败")));
                 return;
             }
         };
@@ -504,6 +548,7 @@ pub(super) fn run_platform_wgpu_window(
 
         // 显式触发同步 `WM_PAINT` 完成首帧呈现；若 `UpdateWindow` 未派发（如窗口尚未就绪）
         // 且仍处于待绘态，则直接补绘一次；若返回 `Skipped`/连续 `Reconfigured`，由主循环按退避重试。
+        let t_first = Instant::now();
         state.redraw.request_redraw();
         let _ = InvalidateRect(Some(hwnd), None, false);
         let _ = UpdateWindow(hwnd);
@@ -511,6 +556,7 @@ pub(super) fn run_platform_wgpu_window(
         if state.redraw.should_render(startup_now) {
             sync_client_size_and_present(hwnd, &mut state, startup_now);
         }
+        init_telemetry::log_first_frame(t_first.elapsed(), state.redraw.last_outcome());
         let _ = ready_tx.send(Ok(()));
 
         let mut last_seq = 0u64;

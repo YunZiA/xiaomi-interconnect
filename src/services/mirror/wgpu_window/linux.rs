@@ -4,6 +4,8 @@ use super::geometry::{compute_initial_window_geometry, compute_window_size_for_a
 use super::input::{ChromeAction, MirrorInputHandler};
 use super::renderer::WgpuMirrorRenderer;
 use super::session_control::{query_protocol_video_aspect, MirrorWindowBackend};
+use super::init_telemetry::{self, MirrorInitFailure};
+use super::super::window_ipc::MirrorInitStage;
 use super::{notify_mirror_window_closed_backend, LatestFrameMailbox, WgpuReadyResult};
 use crate::services::mirror::protocol::command_type;
 use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_LAZY};
@@ -634,10 +636,22 @@ pub(super) fn run_platform_wgpu_window(
     context: MirrorWindowBackend,
 ) {
     let initial_aspect = query_protocol_video_aspect(&context, &source_ip).unwrap_or(9.0 / 20.0);
+    let t_win = std::time::Instant::now();
     let Some(x11_win) = X11WindowSession::open(&title, initial_aspect) else {
-        let _ = ready_tx.send(Err("打开 X11 投屏窗口失败".into()));
+        let reason = "打开 X11 投屏窗口失败";
+        init_telemetry::log_stage_failed(
+            MirrorInitStage::NativeWindow,
+            t_win.elapsed(),
+            "service_unavailable",
+            &reason,
+        );
+        let _ = ready_tx.send(Err(MirrorInitFailure::new(
+            MirrorInitStage::NativeWindow,
+            reason,
+        )));
         return;
     };
+    init_telemetry::log_stage_ok(MirrorInitStage::NativeWindow, t_win.elapsed());
 
     let (raw_display, raw_window) = x11_win.raw_handles();
     // SAFETY: `x11_win` 在 `renderer` 释放之后才析构，保证 X11 Display 与 Window 句柄在渲染器整个生命周期内有效。
@@ -647,7 +661,7 @@ pub(super) fn run_platform_wgpu_window(
         Ok(r) => r,
         Err(err) => {
             warn!(%err, "初始化 Linux WGPU 投屏渲染器失败");
-            let _ = ready_tx.send(Err(format!("初始化 Linux WGPU 投屏渲染器失败: {err}")));
+            let _ = ready_tx.send(Err(err.into_failure("初始化 Linux WGPU 投屏渲染器失败")));
             return;
         }
     };
@@ -655,8 +669,10 @@ pub(super) fn run_platform_wgpu_window(
     renderer.context = context.clone();
     renderer.video_aspect = initial_aspect;
     context.register_window_open(&source_ip, stop_flag.clone());
+    let t_first = std::time::Instant::now();
+    let first_outcome = renderer.render_frame();
+    init_telemetry::log_first_frame(t_first.elapsed(), Some(first_outcome));
     let _ = ready_tx.send(Ok(()));
-    renderer.render_frame();
 
     let mut input = MirrorInputHandler::new(source_ip.clone(), context.clone());
     let mut last_seq = 0u64;
