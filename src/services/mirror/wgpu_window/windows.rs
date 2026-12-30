@@ -3,7 +3,7 @@
 mod frame;
 
 use super::input::{ChromeAction, MirrorInputHandler};
-use super::renderer::{RenderOutcome, WgpuMirrorRenderer};
+use super::renderer::WgpuMirrorRenderer;
 use super::session_control::{query_protocol_video_aspect, MirrorWindowBackend};
 use super::windows_redraw::WindowsRedrawState;
 use super::windows_scroll::WheelScroll;
@@ -15,24 +15,28 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 use tracing::warn;
+use windows::Win32::Graphics::Gdi::ValidateRect;
+use windows::Win32::UI::WindowsAndMessaging::{
+    WM_DISPLAYCHANGE, WM_DWMCOMPOSITIONCHANGED, WM_ERASEBKGND, WM_PAINT, WM_SHOWWINDOW,
+};
 
 #[cfg(target_os = "windows")]
 struct Win32WindowState {
     renderer: WgpuMirrorRenderer,
     input: MirrorInputHandler,
     wheel: WheelScroll,
-    redraw: WindowsRedrawState,
     alive: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    redraw: WindowsRedrawState,
 }
 
 #[cfg(target_os = "windows")]
 impl Win32WindowState {
     /// 唯一的 Win32 呈现出口：统一检查 `RenderOutcome`，在交换链刚重建时立即同步补绘一次，
     /// 若表面暂时不可绘制则保留脏标记并按阶梯退避调度重试。
-    fn present_now(&mut self, now: Instant) -> RenderOutcome {
+    fn present_now(&mut self, now: Instant) {
         let renderer = &mut self.renderer;
-        self.redraw.present_with(now, || renderer.render_frame())
+        self.redraw.present_with(now, || renderer.render_frame());
     }
 }
 
@@ -65,7 +69,7 @@ fn sync_client_size_and_present(
     if cw != state.renderer.surface_config.width || ch != state.renderer.surface_config.height {
         state.renderer.resize(cw, ch);
     }
-    let _ = state.present_now(now);
+    state.present_now(now);
 }
 
 #[cfg(target_os = "windows")]
@@ -76,24 +80,21 @@ unsafe extern "system" fn mirror_wnd_proc(
     lparam: windows::Win32::Foundation::LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::Foundation::{LRESULT, POINT};
-    use windows::Win32::Graphics::Gdi::{ScreenToClient, ValidateRect};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DefWindowProcW, GetWindowLongPtrW, IsIconic, IsZoomed, SetWindowPos, ShowWindow,
-        GWLP_USERDATA, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SW_MAXIMIZE,
-        SW_MINIMIZE, SW_RESTORE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
-        WM_DWMCOMPOSITIONCHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_KILLFOCUS, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
-        WM_SHOWWINDOW, WM_SIZE,
+        DefWindowProcW, GetWindowLongPtrW, IsZoomed, SetWindowPos, ShowWindow, GWLP_USERDATA,
+        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
+        WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ENTERSIZEMOVE, WM_KILLFOCUS, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SIZE,
     };
 
+    // SAFETY: `hwnd` 由 Win32 窗口过程在创建线程同步传入，查询关联的 `Win32WindowState` 指针。
+    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Win32WindowState };
     // 由 wgpu 绘制整个客户区，拦截 GDI 背景擦除避免建窗与缩放期闪白/闪透明。
     if msg == WM_ERASEBKGND {
         return LRESULT(1);
     }
-
-    // SAFETY: `hwnd` 由 Win32 窗口过程在创建线程同步传入，查询关联的 `Win32WindowState` 指针。
-    let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Win32WindowState };
     if state_ptr.is_null() {
         // SAFETY: 尚未绑定状态时按 Win32 契约转发给默认窗口过程 `DefWindowProcW`。
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
@@ -101,6 +102,24 @@ unsafe extern "system" fn mirror_wnd_proc(
     // SAFETY: `state_ptr` 指向 `run_platform_wgpu_window` 栈上 `Box<Win32WindowState>`，
     // 窗口过程与消息循环在同一线程串行运行，且释放 `state` 前已清零 `GWLP_USERDATA`。
     let state = unsafe { &mut *state_ptr };
+
+    match msg {
+        WM_PAINT => {
+            // 先清除失效区域，避免表面暂不可用时 Win32 持续重派 `WM_PAINT`。
+            // SAFETY: `hwnd` 为当前线程有效窗口句柄，`None` 表示校验整个客户区。
+            let _ = unsafe { ValidateRect(Some(hwnd), None) };
+            sync_client_size_and_present(hwnd, state, Instant::now());
+            return LRESULT(0);
+        }
+        WM_SHOWWINDOW | WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED => {
+            if msg != WM_SHOWWINDOW || wparam.0 != 0 {
+                state.redraw.request_redraw();
+            }
+            // SAFETY: 显隐和显示配置变更仍交给系统执行默认处理。
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+        _ => {}
+    }
 
     let mut point = POINT {
         x: lparam.0 as i16 as i32,
@@ -119,44 +138,16 @@ unsafe extern "system" fn mirror_wnd_proc(
     let win_h = state.renderer.surface_config.height as f32;
 
     match msg {
-        WM_PAINT => {
-            // 先校验客户区清除失效区域，避免 `Skipped`/`Reconfigured` 时 Win32 持续重派 `WM_PAINT`。
-            // SAFETY: `hwnd` 为当前线程有效窗口句柄，`None` 表示校验整个客户区。
-            let _ = unsafe { ValidateRect(Some(hwnd), None) };
-            sync_client_size_and_present(hwnd, state, Instant::now());
-            LRESULT(0)
-        }
-        WM_SHOWWINDOW => {
-            if wparam.0 != 0 {
-                state.redraw.request_redraw();
-            }
-            // SAFETY: 按 Win32 契约将窗口显隐通知继续交给 `DefWindowProcW`。
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
-        WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED => {
-            state.redraw.request_redraw();
-            // SAFETY: 按 Win32 契约将显示与合成器变更通知继续交给 `DefWindowProcW`。
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
         WM_SIZE => {
             state.wheel.finish(&state.input.control);
-            let nw = (lparam.0 & 0xFFFF) as u32;
-            let nh = ((lparam.0 >> 16) & 0xFFFF) as u32;
-            let now = Instant::now();
-            // SAFETY: `hwnd` 为当前线程有效窗口句柄，查询最小化状态避免对 0 尺寸表面呈现。
-            if nw > 0 && nh > 0 && !unsafe { IsIconic(hwnd) }.as_bool() {
-                state.renderer.resize(nw, nh);
-                let _ = state.present_now(now);
-            } else {
-                state.redraw.defer_until_available(now);
-            }
+            sync_client_size_and_present(hwnd, state, Instant::now());
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
             let rect = state.renderer.compute_video_rect();
             if state.input.on_pointer_move(x, y, win_w, win_h, rect) {
                 state.renderer.hover_id = state.input.hover_id;
-                let _ = state.present_now(Instant::now());
+                state.present_now(Instant::now());
             }
             LRESULT(0)
         }
@@ -202,7 +193,7 @@ unsafe extern "system" fn mirror_wnd_proc(
             }
             if action == ChromeAction::Redraw {
                 state.renderer.pressed_id = state.input.pressed_id;
-                let _ = state.present_now(Instant::now());
+                state.present_now(Instant::now());
             }
             // SAFETY: `hwnd` 为当前线程有效窗口句柄，按下左键后捕获鼠标以接收窗口外抬起事件。
             let _ = unsafe { SetCapture(hwnd) };
@@ -241,7 +232,7 @@ unsafe extern "system" fn mirror_wnd_proc(
                     } else {
                         HWND_NOTOPMOST
                     };
-                    let _ = state.present_now(Instant::now());
+                    state.present_now(Instant::now());
                     // SAFETY: `hwnd` 为当前线程有效窗口句柄，切换置顶 Z 序。
                     unsafe {
                         let _ = SetWindowPos(
@@ -256,7 +247,7 @@ unsafe extern "system" fn mirror_wnd_proc(
                     }
                 }
                 ChromeAction::Redraw => {
-                    let _ = state.present_now(Instant::now());
+                    state.present_now(Instant::now());
                 }
                 _ => {}
             }
@@ -418,9 +409,9 @@ pub(super) fn run_platform_wgpu_window(
             renderer,
             input: MirrorInputHandler::new(source_ip.clone(), context.clone()),
             wheel: WheelScroll::default(),
-            redraw: WindowsRedrawState::new(),
             alive: alive.clone(),
             stop_flag: stop_flag.clone(),
+            redraw: WindowsRedrawState::new(),
         });
         SetWindowLongPtrW(
             hwnd,
@@ -451,11 +442,11 @@ pub(super) fn run_platform_wgpu_window(
             state.wheel.tick(Instant::now(), &state.input.control);
             if state.input.tick_animation() {
                 state.renderer.chrome_anim = state.input.chrome_anim;
-                state.redraw.request_redraw();
+                state.redraw.mark_dirty();
             }
             if let Some(frame) = mailbox.take_if_newer(&mut last_seq) {
                 state.renderer.stage_frame(frame);
-                state.redraw.request_redraw();
+                state.redraw.mark_dirty();
             } else {
                 if let Some(proto_aspect) = query_protocol_video_aspect(&context, &source_ip) {
                     if !state.renderer.has_video
@@ -465,7 +456,7 @@ pub(super) fn run_platform_wgpu_window(
                     }
                 }
                 if state.renderer.poll_corner_radii_changed() {
-                    state.redraw.request_redraw();
+                    state.redraw.mark_dirty();
                 }
             }
             if (state.renderer.video_aspect - last_window_aspect).abs() > 0.06 {

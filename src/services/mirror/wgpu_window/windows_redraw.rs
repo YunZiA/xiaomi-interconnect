@@ -32,7 +32,12 @@ impl WindowsRedrawState {
         }
     }
 
-    /// 显式请求立即重绘（如 `WM_PAINT`、新视频帧、动画推进、窗口恢复可见等），并重置退避。
+    /// 新帧、动画和外观轮询只更新待绘内容。表面不可用时，保留已有重试期限和退避次数。
+    pub(super) fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    /// 显窗、显示配置变化等显式事件可打断退避，立即尝试呈现。
     pub(super) fn request_redraw(&mut self) {
         self.dirty = true;
         self.next_retry_at = None;
@@ -173,6 +178,41 @@ mod tests {
         assert_eq!(outcome, RenderOutcome::Skipped);
         assert!(!state.should_render(now + Duration::from_millis(15)));
         assert!(state.should_render(now + RETRY_BASE_INTERVAL));
+    }
+
+    #[test]
+    fn continuous_content_updates_preserve_skipped_frame_backoff() {
+        let start = Instant::now();
+        let mut state = WindowsRedrawState::new();
+        state.present_with(start, || RenderOutcome::Presented);
+        let mut attempts = Vec::new();
+        for ms in 0..100 {
+            let now = start + Duration::from_millis(ms);
+            state.mark_dirty();
+            if state.should_render(now) {
+                attempts.push(ms);
+                state.present_with(now, || RenderOutcome::Skipped);
+            }
+        }
+        assert_eq!(attempts, [0, 16, 48]);
+        assert!(state.is_dirty());
+        assert!(state.should_render(start + Duration::from_millis(112)));
+    }
+
+    #[test]
+    fn content_updates_wait_for_restore_when_minimized() {
+        let start = Instant::now();
+        let mut state = WindowsRedrawState::new();
+        state.defer_until_available(start);
+        for ms in 1..100 {
+            state.mark_dirty();
+            assert!(!state.should_render(start + Duration::from_millis(ms)));
+        }
+        let restored = start + Duration::from_millis(99);
+        state.request_redraw();
+        assert!(state.should_render(restored));
+        state.present_with(restored, || RenderOutcome::Presented);
+        assert!(!state.should_render(start + RETRY_MAX_INTERVAL));
     }
 
     #[test]
