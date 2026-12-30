@@ -17,23 +17,38 @@ impl RemoteFileService {
         let mut created_remote = false;
 
         if let Some(state) = &state_opt {
-            if let Some(mount_root) = &state.local_mount_path {
-                let local_target = Self::resolve_mount_target(mount_root, &norm);
-                if std::fs::create_dir_all(&local_target).is_ok() {
+            #[cfg(target_os = "windows")]
+            {
+                if state.samba_info.is_some() && !state.peer_ip.is_empty() {
+                    self.windows_smb_backend(device_id)?.create_directory(&norm)?;
                     created_remote = true;
+                } else if let Some(mount_root) = &state.local_mount_path {
+                    let local_target = Self::resolve_mount_target(mount_root, &norm);
+                    if std::fs::create_dir_all(&local_target).is_ok() {
+                        created_remote = true;
+                    }
                 }
             }
-            if !created_remote {
-                if let (Some(samba), false) = (&state.samba_info, state.peer_ip.is_empty()) {
-                    let rel = Self::relative_to_sdcard(&norm);
-                    if Self::run_smbclient_cmd(
-                        &state.peer_ip,
-                        samba,
-                        &format!("mkdir \"{}\"", rel.replace('/', "\\")),
-                    )
-                    .is_ok()
-                    {
+            #[cfg(not(target_os = "windows"))]
+            {
+                if let Some(mount_root) = &state.local_mount_path {
+                    let local_target = Self::resolve_mount_target(mount_root, &norm);
+                    if std::fs::create_dir_all(&local_target).is_ok() {
                         created_remote = true;
+                    }
+                }
+                if !created_remote {
+                    if let (Some(samba), false) = (&state.samba_info, state.peer_ip.is_empty()) {
+                        let rel = Self::relative_to_sdcard(&norm);
+                        if Self::run_smbclient_cmd(
+                            &state.peer_ip,
+                            samba,
+                            &format!("mkdir \"{}\"", rel.replace('/', "\\")),
+                        )
+                        .is_ok()
+                        {
+                            created_remote = true;
+                        }
                     }
                 }
             }
@@ -85,23 +100,43 @@ impl RemoteFileService {
             .map(|ctx| ctx.state.clone());
         let mut deleted = false;
         if let Some(state) = &state_opt {
-            if let Some(mount_root) = &state.local_mount_path {
-                let local_target = Self::resolve_mount_target(mount_root, &norm);
-                if is_dir {
-                    std::fs::remove_dir_all(&local_target)?;
-                } else {
-                    std::fs::remove_file(&local_target)?;
+            #[cfg(target_os = "windows")]
+            {
+                if state.samba_info.is_some() && !state.peer_ip.is_empty() {
+                    let backend = self.windows_smb_backend(device_id)?;
+                    backend::delete_tree(&*backend, &norm, is_dir)?;
+                    deleted = true;
+                } else if let Some(mount_root) = &state.local_mount_path {
+                    let local_target = Self::resolve_mount_target(mount_root, &norm);
+                    if is_dir {
+                        std::fs::remove_dir_all(&local_target)?;
+                    } else {
+                        std::fs::remove_file(&local_target)?;
+                    }
+                    deleted = true;
                 }
-                deleted = true;
-            } else if let (Some(samba), false) = (&state.samba_info, state.peer_ip.is_empty()) {
-                let rel = Self::relative_to_sdcard(&norm).replace('/', "\\");
-                let cmd = if is_dir {
-                    format!("rmdir \"{rel}\"")
-                } else {
-                    format!("del \"{rel}\"")
-                };
-                Self::run_smbclient_cmd(&state.peer_ip, samba, &cmd)?;
-                deleted = true;
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                if let Some(mount_root) = &state.local_mount_path {
+                    let local_target = Self::resolve_mount_target(mount_root, &norm);
+                    if is_dir {
+                        std::fs::remove_dir_all(&local_target)?;
+                    } else {
+                        std::fs::remove_file(&local_target)?;
+                    }
+                    deleted = true;
+                } else if let (Some(samba), false) = (&state.samba_info, state.peer_ip.is_empty())
+                {
+                    let rel = Self::relative_to_sdcard(&norm).replace('/', "\\");
+                    let cmd = if is_dir {
+                        format!("rmdir \"{rel}\"")
+                    } else {
+                        format!("del \"{rel}\"")
+                    };
+                    Self::run_smbclient_cmd(&state.peer_ip, samba, &cmd)?;
+                    deleted = true;
+                }
             }
         }
         // 未绑定 ADB 序列号，且异步 RPC 尚无结果确认；不能执行或伪造成功。
@@ -151,20 +186,37 @@ impl RemoteFileService {
             .get(device_id)
             .map(|ctx| ctx.state.clone());
         if let Some(state) = &state_opt {
-            if let Some(mount_root) = &state.local_mount_path {
-                let src = Self::resolve_mount_target(mount_root, &norm);
-                if src.is_file() && std::fs::copy(&src, &dest_path).is_ok() {
+            #[cfg(target_os = "windows")]
+            {
+                if state.samba_info.is_some() && !state.peer_ip.is_empty() {
+                    let backend = self.windows_smb_backend(device_id)?;
+                    backend::download_file_to_path(&*backend, &norm, &dest_path)?;
                     return Ok(dest_path);
                 }
+                if let Some(mount_root) = &state.local_mount_path {
+                    let src = Self::resolve_mount_target(mount_root, &norm);
+                    if src.is_file() && std::fs::copy(&src, &dest_path).is_ok() {
+                        return Ok(dest_path);
+                    }
+                }
             }
-            // 3. 尝试 smbclient get
-            if let (Some(samba), false) = (&state.samba_info, state.peer_ip.is_empty()) {
-                let rel = Self::relative_to_sdcard(&norm).replace('/', "\\");
-                let cmd = format!("get \"{}\" \"{}\"", rel, dest_path.display());
-                if Self::run_smbclient_cmd(&state.peer_ip, samba, &cmd).is_ok()
-                    && dest_path.is_file()
-                {
-                    return Ok(dest_path);
+            #[cfg(not(target_os = "windows"))]
+            {
+                if let Some(mount_root) = &state.local_mount_path {
+                    let src = Self::resolve_mount_target(mount_root, &norm);
+                    if src.is_file() && std::fs::copy(&src, &dest_path).is_ok() {
+                        return Ok(dest_path);
+                    }
+                }
+                // 3. 尝试 smbclient get
+                if let (Some(samba), false) = (&state.samba_info, state.peer_ip.is_empty()) {
+                    let rel = Self::relative_to_sdcard(&norm).replace('/', "\\");
+                    let cmd = format!("get \"{}\" \"{}\"", rel, dest_path.display());
+                    if Self::run_smbclient_cmd(&state.peer_ip, samba, &cmd).is_ok()
+                        && dest_path.is_file()
+                    {
+                        return Ok(dest_path);
+                    }
                 }
             }
         }
@@ -213,24 +265,45 @@ impl RemoteFileService {
         let mut uploaded = false;
 
         if let Some(state) = &state_opt {
-            if let Some(mount_root) = &state.local_mount_path {
-                let dst = Self::resolve_mount_target(mount_root, &remote_path);
-                anyhow::ensure!(current(), "上传所属身份已变化");
-                if let Some(parent) = dst.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                anyhow::ensure!(current(), "上传所属身份已变化");
-                if std::fs::copy(local_file, &dst).is_ok() {
+            #[cfg(target_os = "windows")]
+            {
+                if state.samba_info.is_some() && !state.peer_ip.is_empty() {
+                    let backend = self.windows_smb_backend(device_id)?;
+                    backend::upload_file_from_path(&*backend, local_file, &remote_path, &current)?;
                     uploaded = true;
+                } else if let Some(mount_root) = &state.local_mount_path {
+                    let dst = Self::resolve_mount_target(mount_root, &remote_path);
+                    anyhow::ensure!(current(), "上传所属身份已变化");
+                    if let Some(parent) = dst.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    anyhow::ensure!(current(), "上传所属身份已变化");
+                    if std::fs::copy(local_file, &dst).is_ok() {
+                        uploaded = true;
+                    }
                 }
             }
-            if !uploaded {
-                if let (Some(samba), false) = (&state.samba_info, state.peer_ip.is_empty()) {
-                    let rel = Self::relative_to_sdcard(&remote_path).replace('/', "\\");
-                    let cmd = format!("put \"{}\" \"{}\"", local_file.display(), rel);
+            #[cfg(not(target_os = "windows"))]
+            {
+                if let Some(mount_root) = &state.local_mount_path {
+                    let dst = Self::resolve_mount_target(mount_root, &remote_path);
                     anyhow::ensure!(current(), "上传所属身份已变化");
-                    if Self::run_smbclient_cmd(&state.peer_ip, samba, &cmd).is_ok() {
+                    if let Some(parent) = dst.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    anyhow::ensure!(current(), "上传所属身份已变化");
+                    if std::fs::copy(local_file, &dst).is_ok() {
                         uploaded = true;
+                    }
+                }
+                if !uploaded {
+                    if let (Some(samba), false) = (&state.samba_info, state.peer_ip.is_empty()) {
+                        let rel = Self::relative_to_sdcard(&remote_path).replace('/', "\\");
+                        let cmd = format!("put \"{}\" \"{}\"", local_file.display(), rel);
+                        anyhow::ensure!(current(), "上传所属身份已变化");
+                        if Self::run_smbclient_cmd(&state.peer_ip, samba, &cmd).is_ok() {
+                            uploaded = true;
+                        }
                     }
                 }
             }

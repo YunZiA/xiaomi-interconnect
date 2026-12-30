@@ -1226,6 +1226,50 @@ then
     FAILED=1
 fi
 
+# Windows 远程文件单一原生 SMB2 数据面防回退门禁：
+# 1. 禁止重新引入 SmbClientBackend、backend_smb2.rs、windows_smb.rs 或 windows/backend.rs 平行副本；
+# 2. 禁止在 src/services/remote_file/windows/ 中重复定义 trait RemoteFsBackend / RemoteFsFile；
+# 3. 校验 smb.rs 中 run_smbclient_cmd 与 list_via_smbclient 保持 #[cfg(not(windows))]，避免 Windows 回退命令行 smbclient。
+if ! python3 - <<'PY'
+import pathlib, re, sys
+
+errors = []
+for forbidden_file in (
+    "src/services/remote_file/backend_smb2.rs",
+    "src/services/remote_file/windows_smb.rs",
+    "src/services/remote_file/windows/backend.rs",
+):
+    if pathlib.Path(forbidden_file).exists():
+        errors.append(f"禁止重新引入平行 SMB 数据面文件: {forbidden_file}")
+
+remote_root = pathlib.Path("src/services/remote_file")
+for path in sorted(remote_root.rglob("*.rs")):
+    rel = path.as_posix()
+    text = path.read_text(encoding="utf-8")
+    if "SmbClientBackend" in text:
+        errors.append(f"{rel}: 禁止重新引入 SmbClientBackend，Windows 须统一走 smb2_windows::WindowsSmbBackend")
+    if rel.startswith("src/services/remote_file/windows/"):
+        if re.search(r'\btrait\s+RemoteFs(?:Backend|File)\b', text):
+            errors.append(f"{rel}: 禁止在 windows 子模块重复定义 RemoteFsBackend/RemoteFsFile，须复用 backend.rs")
+
+smb_rs = pathlib.Path("src/services/remote_file/smb.rs")
+if smb_rs.is_file():
+    smb_text = smb_rs.read_text(encoding="utf-8")
+    for fn_name in ("run_smbclient_cmd", "list_via_smbclient"):
+        pattern = rf'#\[cfg\(not\(windows\)\)\]\s*\n\s*pub\(super\)\s+fn\s+{fn_name}\b'
+        if not re.search(pattern, smb_text):
+            errors.append(f"src/services/remote_file/smb.rs: {fn_name} 必须保持 #[cfg(not(windows))] 隔离")
+
+if errors:
+    print("[门禁失败] Windows 远程文件单一 SMB2 数据面门禁未通过：", file=sys.stderr)
+    for err in errors:
+        print("  " + err, file=sys.stderr)
+    sys.exit(1)
+PY
+then
+    FAILED=1
+fi
+
 if [[ "$FAILED" -ne 0 ]]; then
     echo "架构防回退门禁检查未通过。" >&2
     exit 1

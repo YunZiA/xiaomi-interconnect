@@ -215,6 +215,12 @@ pub fn err_internal_code(code: &str) -> &'static str {
 /// 快照与手动连接错误共用同一条固定提示，显示时再按界面语言翻译。
 pub(crate) const REMOTE_FILE_UNREGISTERED: &str =
     "手机未注册跨设备文件服务（15021）。请检查「跨设备文件」设置或改用小米互传";
+/// 手机端 `onInitResult` 返回 522（`ERR_SERVER_INIT_FAIL`），SMB 服务未就绪但索引通道仍可用。
+pub(crate) const REMOTE_FILE_SMB_INIT_FAILED: &str =
+    "手机端 SMB 文件服务未就绪（522），已切换为只读目录索引，暂无法读写或挂载";
+/// 手机端 `onInitResult` 返回其他非 0 状态码，SMB 服务未就绪但索引通道仍可用。
+pub(crate) const REMOTE_FILE_SMB_UNAVAILABLE: &str =
+    "手机端 SMB 文件服务未就绪，已切换为只读目录索引，暂无法读写或挂载";
 
 /// 将已知远程文件错误提示按当前语言映射；未命中已知模板时原样返回。
 pub fn localize_remote_file_hint(raw: &str) -> String {
@@ -222,6 +228,16 @@ pub fn localize_remote_file_hint(raw: &str) -> String {
         REMOTE_FILE_UNREGISTERED => tr(
             REMOTE_FILE_UNREGISTERED,
             "The phone hasn't registered its file service (15021). Check Cross-device files or use Mi Share.",
+        )
+        .to_owned(),
+        REMOTE_FILE_SMB_INIT_FAILED => tr(
+            REMOTE_FILE_SMB_INIT_FAILED,
+            "Phone SMB file service is unavailable (522). Showing read-only file index; direct read/write and mounting are unavailable.",
+        )
+        .to_owned(),
+        REMOTE_FILE_SMB_UNAVAILABLE => tr(
+            REMOTE_FILE_SMB_UNAVAILABLE,
+            "Phone SMB file service is unavailable. Showing read-only file index; direct read/write and mounting are unavailable.",
         )
         .to_owned(),
         "尚未与手机建立局域网连接，请确认两台设备在同一网络" => tr(

@@ -98,6 +98,12 @@ fn connection_hint(detail: &str) -> &'static str {
         "请在手机上确认文件访问请求"
     } else if detail.contains("通道断开") || detail.contains("主动断开") {
         "手机文件服务连接已断开，请重新连接"
+    } else if detail.contains("SMB 文件服务未就绪") {
+        if detail.contains("code=522") {
+            crate::i18n::errors::REMOTE_FILE_SMB_INIT_FAILED
+        } else {
+            crate::i18n::errors::REMOTE_FILE_SMB_UNAVAILABLE
+        }
     } else {
         "无法连接手机文件服务，请检查网络和手机互联设置后重试"
     }
@@ -405,6 +411,8 @@ mod tests {
             ("error", true, "通道协商超时", "不支持"),
             ("rejected", false, "拒绝", "权限"),
             ("waiting_phone_confirm", false, "确认", "手机上确认"),
+            ("rejected(522)", false, "手机端 SMB 文件服务未就绪 (code=522)，已自动使用索引通道", "522"),
+            ("rejected(521)", false, "手机端 SMB 文件服务未就绪 (code=521)，已自动使用索引通道", "只读目录索引"),
             ("error", false, "未知故障", "无法连接"),
         ] {
             let projected = devices(vec![service::RemoteDeviceFileState {
@@ -417,5 +425,33 @@ mod tests {
             assert!(hint.contains(expected), "{hint}");
             assert!(!hint.contains("fixture-private-detail"));
         }
+    }
+
+    #[test]
+    fn smb_unavailable_hint_localizes_for_522_and_generic_codes() {
+        use crate::i18n::{with_test_locale, Locale};
+
+        let projected_522 = devices(vec![service::RemoteDeviceFileState {
+            auth_status: "rejected(522)".into(),
+            last_error: Some("手机端 SMB 文件服务未就绪 (code=522)，已自动使用索引通道".into()),
+            ..Default::default()
+        }]);
+        let projected_other = devices(vec![service::RemoteDeviceFileState {
+            auth_status: "rejected(523)".into(),
+            last_error: Some("手机端 SMB 文件服务未就绪 (code=523)，已自动使用索引通道".into()),
+            ..Default::default()
+        }]);
+        with_test_locale(Locale::ZhCn, || {
+            let h522 = projected_522[0].localized_error().unwrap();
+            let hother = projected_other[0].localized_error().unwrap();
+            assert!(h522.contains("522") && h522.contains("只读目录索引"), "{h522}");
+            assert!(!hother.contains("522") && hother.contains("只读目录索引"), "{hother}");
+        });
+        with_test_locale(Locale::EnUs, || {
+            let h522 = projected_522[0].localized_error().unwrap();
+            let hother = projected_other[0].localized_error().unwrap();
+            assert!(h522.contains("522") && h522.contains("read-only"), "{h522}");
+            assert!(!hother.contains("522") && hother.contains("read-only"), "{hother}");
+        });
     }
 }

@@ -596,6 +596,10 @@ impl Runtime {
                 .peers
                 .teardown(|peers| peers.ble_learned_d2d.clear());
         }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = self.plugin_host.virtual_drive_manager.clear();
+        }
         self.plugin_host.remote_file.clear_account_state();
         if !user_id.is_empty() {
             crate::services::micloud::clear_cached_cloud_tokens(&self.config.data_dir, user_id);

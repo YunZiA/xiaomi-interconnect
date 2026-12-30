@@ -7,7 +7,7 @@
 //!    `android_type_monitor_folder` 实时目录变更监听、`copyFile`/`moveFile`/`removeDirectory`/`isExist`/`getFileMd5`）。
 //! 2. **引擎一B (`midfs_smb`)**：通过 `distributedfile.init` 触发手机端 `DFSManager` 拉起系统级
 //!    `DistributedFileService` (`xiaomi.midfs.IMiDfs` / `smbd`)，获取动态 `SambaUserInfo(userName, 16位随机密码, port)`，
-//!    支持系统级原生挂载（Linux `gio mount` / GVFS 直读直写、Windows `net use`）与 `smbclient` 直接命令操作。
+//!    Windows 统一经原生 SMB2 数据面直连协商端口（应用内操作与 Dokan 2 虚拟盘共享同一后端），其他平台保留原生挂载与 `smbclient` 命令。
 //! 3. **妙享远程内容服务 (`mirror_65538`)**：已有查询、文件操作的报文模型和复合帧编解码。
 //!    连接类型 `65538` 依赖独立的资源连接，目录浏览尚未接入。投屏握手声明端口不能证明查询成功。
 //! 4. **引擎三 (`mirror_api_v1`)**：`com.xiaomi.mirror` `/api/1.0/*` 资源通道（`V3.V`），支持跨屏单文件
@@ -60,6 +60,7 @@ pub(crate) mod orchestrator;
 pub use types::*;
 mod wire;
 pub use wire::*;
+pub(crate) mod backend;
 mod index;
 mod index_store;
 mod mutations;
@@ -68,6 +69,11 @@ mod rename;
 mod resource_http;
 mod rpc;
 mod smb;
+#[cfg(target_os = "windows")]
+pub(crate) mod smb2_windows;
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub mod windows;
 
 /// 单个账号生命周期内的远程文件会话状态，按规范化 `device_id` 聚合所有设备上下文。
 #[derive(Default)]
@@ -94,6 +100,9 @@ pub(super) struct DeviceRemoteContext {
     pub(super) last_connect_ms: Option<i64>,
     /// 最近一次建立 `com.milink.service:DistributedFileServer` 数据通道的时间戳。
     pub(super) data_channel_ready: Option<Instant>,
+    /// Windows 端按当前 `(peer_ip, samba_info)` 凭据快照缓存的唯一原生 SMB2 后端。
+    #[cfg(target_os = "windows")]
+    pub(super) smb_backend: Option<Arc<smb2_windows::WindowsSmbBackend>>,
 }
 
 impl DeviceRemoteContext {
@@ -107,6 +116,8 @@ impl DeviceRemoteContext {
             outbound_rpc: VecDeque::new(),
             last_connect_ms: None,
             data_channel_ready: None,
+            #[cfg(target_os = "windows")]
+            smb_backend: None,
         }
     }
 
@@ -126,6 +137,8 @@ impl DeviceRemoteContext {
 pub struct RemoteFileService {
     cache_dir: PathBuf,
     connect_handler: LatchMutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    #[cfg(target_os = "windows")]
+    mount_disconnect_handler: LatchMutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
     cache_lock: CriticalMutex<()>,
     local_device_id: LatchMutex<String>,
     next_rpc_id: AtomicU64,
@@ -138,6 +151,8 @@ impl RemoteFileService {
         Self {
             cache_dir: data_dir.join("xiaomi/remote_fs"),
             connect_handler: LatchMutex::new(None),
+            #[cfg(target_os = "windows")]
+            mount_disconnect_handler: LatchMutex::new(None),
             cache_lock: CriticalMutex::new((), "远程文件索引磁盘锁"),
             local_device_id: LatchMutex::new(local_device_id.into()),
             next_rpc_id: AtomicU64::new(1000),
@@ -151,6 +166,81 @@ impl RemoteFileService {
     /// 由宿主注入已认证设备的连接请求入口。
     pub(crate) fn set_connect_handler(&self, handler: Arc<dyn Fn(&str) + Send + Sync>) {
         self.connect_handler.with(|slot| *slot = Some(handler));
+    }
+
+    /// 由 Windows 虚拟盘管理器注入卸载回调；通道失效或凭据轮换时在锁外触发卸载。
+    #[cfg(target_os = "windows")]
+    pub(crate) fn set_mount_disconnect_handler(&self, handler: Arc<dyn Fn(&str) + Send + Sync>) {
+        self.mount_disconnect_handler
+            .with(|slot| *slot = Some(handler));
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(crate) fn notify_mount_disconnect(&self, raw_device_id: &str) {
+        let device_id = canonical_peer_key(raw_device_id);
+        if device_id.is_empty() {
+            return;
+        }
+        if let Some(handler) = self.mount_disconnect_handler.with(|slot| slot.clone()) {
+            handler(&device_id);
+        }
+    }
+
+    /// 获取或复用指定设备的 Windows 唯一原生 SMB2 后端（按 `(peer_ip, samba_info)` 凭据快照隔离）。
+    #[cfg(target_os = "windows")]
+    pub(crate) fn windows_smb_backend(
+        &self,
+        raw_device_id: &str,
+    ) -> std::io::Result<Arc<dyn backend::RemoteFsBackend>> {
+        let device_id = canonical_peer_key(raw_device_id);
+        if device_id.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "远程文件设备标识为空",
+            ));
+        }
+        let mut session = self
+            .session
+            .write()
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        let ctx = session.devices.get_mut(&device_id).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "未找到远程文件设备")
+        })?;
+        let peer_ip = ctx.state.peer_ip.trim().to_string();
+        let Some(samba) = ctx.state.samba_info.clone() else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "手机端 SMB 文件服务尚未就绪，请点击右上角「连接」重试",
+            ));
+        };
+        if peer_ip.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotConnected,
+                "当前未建立与手机的局域网连接",
+            ));
+        }
+        if let Some(existing) = ctx.smb_backend.as_ref() {
+            if existing.matches(&peer_ip, &samba) {
+                return Ok(Arc::clone(existing) as Arc<dyn backend::RemoteFsBackend>);
+            }
+        }
+        let fresh = Arc::new(smb2_windows::WindowsSmbBackend::new(&peer_ip, samba)?);
+        ctx.smb_backend = Some(Arc::clone(&fresh));
+        Ok(fresh)
+    }
+
+    /// 记录虚拟盘挂载路径；该路径仅表示盘符展示位置，不会取代原生 SMB2 凭据数据面。
+    #[cfg(target_os = "windows")]
+    pub(crate) fn set_local_mount_path(&self, raw_device_id: &str, path: Option<String>) {
+        let device_id = canonical_peer_key(raw_device_id);
+        if device_id.is_empty() {
+            return;
+        }
+        if let Ok(mut session) = self.session.write() {
+            let state = &mut session.device_mut(&device_id).state;
+            state.local_mount_path = path;
+            state.updated_at_ms = unix_ms_i64();
+        }
     }
 
     fn request_connect(&self, device_id: &str) {
@@ -360,12 +450,23 @@ impl RemoteFileService {
         if norm_id.is_empty() {
             return;
         }
+        #[cfg(target_os = "windows")]
+        let mut disconnected = false;
         if let Ok(mut session) = self.session.write() {
             if let Some(ctx) = session.devices.get_mut(&norm_id) {
                 if ctx.data_channel_ready == Some(ready_at) {
                     ctx.data_channel_ready = None;
+                    #[cfg(target_os = "windows")]
+                    {
+                        ctx.smb_backend = None;
+                        disconnected = true;
+                    }
                 }
             }
+        }
+        #[cfg(target_os = "windows")]
+        if disconnected {
+            self.notify_mount_disconnect(&norm_id);
         }
     }
 
@@ -1104,6 +1205,130 @@ mod tests {
             .last_error
             .as_deref()
             .is_some_and(|e| e.contains("-32601") && e.contains("Method not found")));
+    }
+
+    #[test]
+    fn auth_ing_and_tip_events_transition_cleanly_before_on_init_result_522() {
+        let root = std::env::temp_dir().join(format!(
+            "remote-file-authing-522-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let svc = RemoteFileService::new("LOCAL001", &root);
+        let dev = "AABBCCDD";
+        svc.register_peer(dev, "FixturePhone", "192.0.2.10");
+
+        // 1. 手机发送真实协议事件名 `authIng`（含大写 I）应进入 waiting_phone_confirm。
+        let auth_ing = json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "serverstatuslistener@1.onNotifyEvent",
+            "params": [dev, "authIng", 0, ""]
+        });
+        assert!(svc
+            .handle_rpc_packet(dev, &serde_json::to_vec(&auth_ing).unwrap())
+            .is_some());
+        let st = svc.device_states().into_iter().next().unwrap();
+        assert_eq!(st.auth_status, "waiting_phone_confirm");
+        assert!(st
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("请在手机上点击允许")));
+
+        // 2. 用户确认后收到 `authTipPhonePin`，应清除确认中状态回到 connecting。
+        let tip = json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "serverstatuslistener@1.onNotifyEvent",
+            "params": [dev, "authTipPhonePin", 0, ""]
+        });
+        assert!(svc
+            .handle_rpc_packet(dev, &serde_json::to_vec(&tip).unwrap())
+            .is_some());
+        let st = svc.device_states().into_iter().next().unwrap();
+        assert_eq!(st.auth_status, "connecting");
+        assert_eq!(st.last_error, None);
+
+        // 3. 即使没有中间提示事件，从 `authIng` 直接收到终态 `onInitResult(522)` 也不得滞留 waiting_phone_confirm。
+        assert!(svc
+            .handle_rpc_packet(dev, &serde_json::to_vec(&auth_ing).unwrap())
+            .is_some());
+        let init_522 = json!({
+            "jsonrpc": "2.0",
+            "id": 23,
+            "method": "serverstatuslistener@1.onInitResult",
+            "params": [dev, 522, Value::Null]
+        });
+        assert!(svc
+            .handle_rpc_packet(dev, &serde_json::to_vec(&init_522).unwrap())
+            .is_some());
+        let st = svc.device_states().into_iter().next().unwrap();
+        assert_eq!(st.auth_status, "rejected(522)");
+        assert!(st
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("SMB 文件服务未就绪 (code=522)")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn remote_file_rpc_logs_capture_status_and_event_without_leaking_peer_strings() {
+        use crate::host::logging::{tests as log_tests, Reason};
+
+        let temp = tempfile::tempdir().unwrap();
+        let svc = RemoteFileService::new("LOCAL001", temp.path());
+        let private_peer = "fixture-private-peer";
+        let unknown_event = "fixture-private-unknown-event";
+        svc.register_peer(private_peer, "FixturePhone", "192.0.2.10");
+
+        let rows = log_tests::capture(|| {
+            for payload in [
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "serverstatuslistener@1.onNotifyEvent",
+                    "params": [private_peer, "authIng", 0, ""]
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "serverstatuslistener@1.onNotifyEvent",
+                    "params": [private_peer, unknown_event, 0, ""]
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "serverstatuslistener@1.onInitResult",
+                    "params": [private_peer, 522, Value::Null]
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "serverstatuslistener@1.onNotifyEvent",
+                    "params": [private_peer, "authGuide", 0, ""]
+                }),
+            ] {
+                let bytes = serde_json::to_vec(&payload).unwrap();
+                let _ = svc.handle_rpc_packet(private_peer, &bytes);
+            }
+        });
+
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0].message, "收到手机 DistributedFile onNotifyEvent: authIng");
+        assert_eq!(rows[0].metrics.status, Some(1));
+        assert_eq!(rows[1].message, "收到手机 DistributedFile onNotifyEvent: 未知事件");
+        assert_eq!(rows[1].metrics.status, Some(-1));
+        assert_eq!(rows[2].message, "DistributedFile onInitResult 返回非成功状态");
+        assert_eq!(rows[2].metrics.status, Some(522));
+        assert_eq!(rows[3].message, "收到手机 DistributedFile onNotifyEvent: authGuide");
+        assert_eq!(rows[3].metrics.status, Some(10));
+        assert_eq!(rows[3].metrics.code, Some(Reason::Authentication));
+
+        let serialized = serde_json::to_string(&rows).unwrap();
+        assert!(!serialized.contains(private_peer));
+        assert!(!serialized.contains(unknown_event));
+        for row in &rows {
+            assert!(log_tests::checked_record(&serde_json::to_vec(row).unwrap()).is_some());
+        }
     }
 
     #[test]

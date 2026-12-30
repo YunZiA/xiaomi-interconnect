@@ -291,6 +291,42 @@ fn phone_confirmation_waits_and_authorized_errors_allow_retry(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn smb_522_with_synced_index_reloads_and_renders_hint_above_directory(cx: &mut TestAppContext) {
+    let backend = TestBackend::new();
+    backend.client.system().shutdown();
+    let (page, cx) = open_page(&backend, cx);
+    let generation = page.update(cx, |page, cx| {
+        let mut waiting = page.remote_file_states[0].clone();
+        waiting.auth_status = "waiting_phone_confirm".into();
+        waiting.last_error = Some("请在手机上确认文件访问请求".into());
+        let id = waiting.device_id.clone();
+        let current = page.request_generation;
+        assert!(page.apply_connection_snapshot(current, &id, Ok(vec![waiting.clone()]), false, cx));
+
+        // SMB 初始化返回 522 但索引已同步完成，应自动触发一次目录刷新而非停留在空页。
+        let mut smb_failed = waiting;
+        smb_failed.auth_status = "rejected(522)".into();
+        smb_failed.indexed_file_count = 42;
+        smb_failed.last_error = Some(crate::i18n::errors::REMOTE_FILE_SMB_INIT_FAILED.into());
+        assert!(!page.apply_connection_snapshot(current, &id, Ok(vec![smb_failed]), false, cx));
+        assert_eq!(page.request_generation, current + 1);
+        page.set_entries_for_test(vec![cached_directory()]);
+        page.remote_file_loading = false;
+        cx.notify();
+        current
+    });
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
+    cx.run_until_parked();
+    let hint = cx.debug_bounds("rf-connection-hint").unwrap();
+    let row = cx.debug_bounds("rf-rename-0").unwrap();
+    assert!(hint.bottom() <= row.top());
+    assert!(cx.debug_bounds("rf-retry").is_some());
+    page.read_with(cx, |page, _| {
+        assert_eq!(page.request_generation, generation + 1);
+    });
+}
+
+#[gpui::test]
 fn connection_watch_ignores_stale_results_and_stops_on_timeout(cx: &mut TestAppContext) {
     let backend = TestBackend::new();
     let (page, cx) = open_page(&backend, cx);

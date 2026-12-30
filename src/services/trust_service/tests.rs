@@ -590,3 +590,26 @@ fn quickauth_enforces_same_account_policy_and_explicit_unlock_gate() {
     assert_eq!(auth_calls.load(Ordering::SeqCst), 0);
     assert!(recv_pending_timeout(&same_route, Duration::from_millis(50)).is_none());
 }
+
+#[test]
+fn shared_file_status_requires_same_account_and_reports_actual_binding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (ctx, _route) = fixture_ctx();
+    let (other, _other_route) = fixture_ctx_with_trust(AuthenticatedTrust::D2d);
+    let service = TrustService::new("FIXTURE_LOCAL_01", tmp.path().to_path_buf());
+    service.update_identity(
+        Some("1000001".to_owned()),
+        "FIXTURE_LOCAL_01",
+        tmp.path().to_path_buf(),
+    );
+    let channel = TrustServiceChannel { service };
+    let query = json!({"event_name": 66, "shared_auth_id_B": "11".repeat(32)});
+    let bytes = serde_json::to_vec(&query).unwrap();
+    assert!(channel.on_message(&other, &bytes).unwrap().is_empty());
+    let replies = channel.on_message(&ctx, &bytes).unwrap();
+    assert_eq!(replies.len(), 1);
+    let result: Value = serde_json::from_slice(&replies[0]).unwrap();
+    assert_eq!(result["event_name"], 65);
+    assert_eq!(result["shared_auth_status_A"], false);
+    assert!(result.get("pubkey_hash_A").is_none());
+}
