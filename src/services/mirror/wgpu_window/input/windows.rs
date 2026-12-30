@@ -220,6 +220,53 @@ mod tests {
     }
 
     #[test]
+    fn visible_toolbar_buttons_keep_distinct_targets_on_narrow_shells() {
+        use super::super::super::geometry::{toolbar_scale, video_rect_for_window};
+
+        let input = MirrorInputHandler::new("fixture", Default::default());
+        for size in [
+            [220.0, 220.0],
+            [220.0, 260.0],
+            [220.0, 1800.0],
+            [384.0, 890.0],
+            [1200.0, 1800.0],
+        ] {
+            let [w, h] = size;
+            let rect = video_rect_for_window(size, 9.0 / 20.0, 0.0);
+            let bar = chrome_bar_height_for_window(h);
+            let scale = toolbar_scale(w, bar, rect);
+            let left = rect[0] - 2.0;
+            let right = w - left;
+            let y = (rect[1] - bar + bar * 0.52).round();
+            let radii = [24.0; 4];
+            let buttons = [
+                (left + 24.0 * scale, 21),
+                (left + 58.0 * scale, 20),
+                (left + 92.0 * scale, 22),
+                (right - 92.0 * scale, 11),
+                (right - 58.0 * scale, 12),
+                (right - 24.0 * scale, 10),
+            ];
+            for (center, id) in buttons {
+                for dx in [-10.0, 0.0, 10.0] {
+                    let x = (center + dx * scale).round();
+                    assert_eq!(
+                        input.windows_nchittest(x, y, size, rect, radii, false),
+                        Win32ResizeHit::Client,
+                        "{size:?} x={x} id={id}"
+                    );
+                    assert_eq!(
+                        input.windows_target(x, y, size, rect, radii),
+                        id,
+                        "{size:?} x={x}"
+                    );
+                }
+            }
+            assert_eq!(input.windows_target(w * 0.5, y, size, rect, radii), 30);
+        }
+    }
+
+    #[test]
     fn windows_nchittest_covers_eight_directions_and_preserves_buttons_and_maximize() {
         let mut input = MirrorInputHandler::new("fixture", Default::default());
         let size = [384.0, 890.0];

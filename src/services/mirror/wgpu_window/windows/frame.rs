@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 
-/// 最小窗口宽高（物理像素），确保自绘顶栏按钮与底部导航栏不重叠。
+/// 最小窗口宽高（物理像素）。竖屏视频可能比客户区更窄，顶栏另按可见外壳宽度缩放。
 const MIN_WINDOW_WIDTH: i32 = 220;
 const MIN_WINDOW_HEIGHT: i32 = 220;
 
@@ -53,19 +53,19 @@ pub(super) fn configure_frameless_shell(hwnd: HWND) {
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_NCRENDERING_POLICY,
-            (&ncrp as *const _).cast(),
+            std::ptr::from_ref(&ncrp).cast(),
             std::mem::size_of_val(&ncrp) as u32,
         );
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE,
-            (&corner as *const _).cast(),
+            std::ptr::from_ref(&corner).cast(),
             std::mem::size_of_val(&corner) as u32,
         );
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWA_BORDER_COLOR,
-            (&border_color as *const _).cast(),
+            std::ptr::from_ref(&border_color).cast(),
             std::mem::size_of_val(&border_color) as u32,
         );
         let _ = SetWindowPos(

@@ -72,7 +72,6 @@ impl MirrorInputHandler {
         native_titlebar_height: f32,
     ) -> i32 {
         let bar_h = chrome_bar_height_for_window(win_h);
-        let s = (bar_h / 42.0).clamp(1.0, 2.2);
         let vx0 = video_rect[0];
         let vy0 = video_rect[1];
         let vw = video_rect[2].max(1.0);
@@ -95,7 +94,8 @@ impl MirrorInputHandler {
                 let scale = native_titlebar_height / 42.0;
                 (win_w - 92.0 * scale, native_titlebar_height * 0.5, scale)
             } else {
-                (sx0 + 24.0 * s, sy0 + (vy0 - sy0) * 0.52, s)
+                let scale = super::geometry::toolbar_scale(win_w, bar_h, video_rect);
+                (sx0 + 24.0 * scale, sy0 + (vy0 - sy0) * 0.52, scale)
             };
             for (offset, id) in [(0.0, 21), (34.0, 20), (68.0, 22)] {
                 if (x - (first + offset * scale)).abs() <= 15.0 * scale
@@ -107,10 +107,10 @@ impl MirrorInputHandler {
             if native {
                 return 30;
             }
-            let hit_r = 12.5 * s;
+            let hit_r = 12.5 * scale;
             // 右侧窗口控制：最小化（11）、缩放（12）、关闭（10）。
             for (offset, id) in [(92.0, 11), (58.0, 12), (24.0, 10)] {
-                if (x - (sx1 - offset * s)).hypot(y - cy) <= hit_r {
+                if (x - (sx1 - offset * scale)).hypot(y - cy) <= hit_r {
                     return id;
                 }
             }

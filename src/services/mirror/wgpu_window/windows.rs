@@ -43,9 +43,9 @@ unsafe extern "system" fn mirror_wnd_proc(
         HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
         HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, MINMAXINFO, NCCALCSIZE_PARAMS, SWP_NOMOVE,
         SWP_NOSIZE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
-        WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KILLFOCUS, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
-        WM_NCHITTEST, WM_NCMOUSEMOVE, WM_NCPAINT, WM_RBUTTONDOWN, WM_SIZE,
+        WM_ENTERSIZEMOVE, WM_GETMINMAXINFO, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
+        WM_NCMOUSEMOVE, WM_NCPAINT, WM_RBUTTONDOWN, WM_SIZE,
     };
 
     // 建窗期（`GWLP_USERDATA` 尚未绑定前）就会派发的非客户区与尺寸约束消息，必须优先拦截。
@@ -66,7 +66,6 @@ unsafe extern "system" fn mirror_wnd_proc(
                 return LRESULT(0);
             }
         }
-        WM_ERASEBKGND => return LRESULT(1),
         WM_NCPAINT => return LRESULT(0),
         WM_NCACTIVATE => return LRESULT(1),
         _ => {}
@@ -128,15 +127,6 @@ unsafe extern "system" fn mirror_wnd_proc(
             };
             LRESULT(code as isize)
         }
-        WM_NCMOUSEMOVE => {
-            let rect = state.renderer.compute_video_rect();
-            if state.input.on_pointer_move(x, y, win_w, win_h, rect) {
-                state.renderer.hover_id = state.input.hover_id;
-                state.renderer.render_frame();
-            }
-            // SAFETY: 按 Win32 契约将非客户区移动事件继续交由 `DefWindowProcW` 维持系统缩放反馈。
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
         WM_SIZE => {
             state.wheel.finish(&state.input.control);
             let nw = (lparam.0 & 0xFFFF) as u32;
@@ -147,8 +137,8 @@ unsafe extern "system" fn mirror_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_MOUSEMOVE => {
-            if !state.tracking_mouse_leave {
+        WM_MOUSEMOVE | WM_NCMOUSEMOVE | WM_MOUSELEAVE => {
+            if msg == WM_MOUSEMOVE && !state.tracking_mouse_leave {
                 let mut tme = TRACKMOUSEEVENT {
                     cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE,
@@ -160,18 +150,20 @@ unsafe extern "system" fn mirror_wnd_proc(
                     state.tracking_mouse_leave = true;
                 }
             }
-            let rect = state.renderer.compute_video_rect();
-            if state.input.on_pointer_move(x, y, win_w, win_h, rect) {
+            let changed = if msg == WM_MOUSELEAVE {
+                state.tracking_mouse_leave = false;
+                state.input.on_pointer_leave()
+            } else {
+                let rect = state.renderer.compute_video_rect();
+                state.input.on_pointer_move(x, y, win_w, win_h, rect)
+            };
+            if changed {
                 state.renderer.hover_id = state.input.hover_id;
                 state.renderer.render_frame();
             }
-            LRESULT(0)
-        }
-        WM_MOUSELEAVE => {
-            state.tracking_mouse_leave = false;
-            if state.input.on_pointer_leave() {
-                state.renderer.hover_id = state.input.hover_id;
-                state.renderer.render_frame();
+            if msg == WM_NCMOUSEMOVE {
+                // SAFETY: 非客户区移动仍交由 `DefWindowProcW` 维持系统缩放反馈。
+                return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
             }
             LRESULT(0)
         }
@@ -440,14 +432,14 @@ pub(super) fn run_platform_wgpu_window(
             (&mut *state as *mut Win32WindowState) as isize,
         );
 
-        // 先提交首帧透明自绘壳，再显示窗口，彻底消除冷启动空白帧闪现。
-        state.renderer.render_frame();
-        let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = ready_tx.send(Ok(()));
+        state.renderer.render_frame();
 
         let mut last_seq = 0u64;
         let mut last_window_aspect = initial_aspect;
         let mut msg = MSG::default();
+        // 首次尝试提交自绘壳后再显窗，避免提前暴露空白客户区。
+        let _ = ShowWindow(hwnd, SW_SHOW);
         while alive.load(Ordering::Acquire) && !stop_flag.load(Ordering::Acquire) {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);

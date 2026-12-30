@@ -14,6 +14,40 @@ pub(super) fn video_side_inset() -> f32 {
     2.0
 }
 
+/// 按上下栏与左右描边留白等比居中，返回客户区物理像素坐标和尺寸。
+/// `native_titlebar_height` 为 0 时，上下栏同高。
+pub(super) fn video_rect_for_window(
+    [win_w, win_h]: [f32; 2],
+    video_aspect: f32,
+    native_titlebar_height: f32,
+) -> [f32; 4] {
+    let win_w = win_w.max(1.0);
+    let bar_h = chrome_bar_height_for_window(win_h);
+    let top_h = if native_titlebar_height > 0.0 {
+        native_titlebar_height
+    } else {
+        bar_h
+    };
+    let avail_w = (win_w - video_side_inset() * 2.0).max(1.0);
+    let avail_h = (win_h - top_h - bar_h).max(1.0);
+    let (vw, vh) = if avail_w / avail_h > video_aspect {
+        (avail_h * video_aspect, avail_h)
+    } else {
+        (avail_w, avail_w / video_aspect)
+    };
+    let vx0 = (win_w - vw) * 0.5;
+    let vy0 = top_h + (avail_h - vh) * 0.5;
+    [vx0, vy0, vw.max(1.0), vh.max(1.0)]
+}
+
+/// 自绘顶栏的绘制与命中共用比例。两组按钮各占 92 + 15 像素，中间留 6 像素间隔。
+pub(super) fn toolbar_scale(win_w: f32, bar_h: f32, rect: [f32; 4]) -> f32 {
+    let left = (rect[0] - video_side_inset()).max(0.0);
+    let right = (rect[0] + rect[2] + video_side_inset()).min(win_w);
+    let shell_width = (right - left).max(1.0);
+    (bar_h / 42.0).clamp(1.0, 2.2).min(shell_width / 220.0)
+}
+
 /// 计算给定逻辑窗口高度对应的顶部与底部装饰栏逻辑高度，严格匹配渲染器物理像素公式。
 fn chrome_heights_logical(
     win_h_logical: f32,

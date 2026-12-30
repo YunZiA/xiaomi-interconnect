@@ -12,7 +12,7 @@ struct Uniforms {
     chrome_anim: f32,
     is_audio_on: u32,
     native_titlebar_height: f32,
-    _pad2: u32,
+    toolbar_scale: f32,
 };
 
 @group(0) @binding(0) var tex_y: texture_2d<f32>;
@@ -215,16 +215,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             return vec4<f32>(0.0, 0.0, 0.0, 0.0);
         }
         let cy = (vy0 - sy0) * 0.52;
+        let scale = u.toolbar_scale;
         // 中心与按钮编号对应 input.rs 的 hit_test_chrome_with_rect。
         let top = vec2<f32>(px, top_py);
         // 置顶、刷新 IDR、声音。
-        col = toolbar_button(col, top - vec2<f32>(sx0 + 24.0 * s, cy), s, 21);
-        col = toolbar_button(col, top - vec2<f32>(sx0 + 58.0 * s, cy), s, 20);
-        col = toolbar_button(col, top - vec2<f32>(sx0 + 92.0 * s, cy), s, 22);
+        col = toolbar_button(col, top - vec2<f32>(sx0 + 24.0 * scale, cy), scale, 21);
+        col = toolbar_button(col, top - vec2<f32>(sx0 + 58.0 * scale, cy), scale, 20);
+        col = toolbar_button(col, top - vec2<f32>(sx0 + 92.0 * scale, cy), scale, 22);
         // 最小化、缩放、关闭。
-        col = toolbar_button(col, top - vec2<f32>(sx1 - 92.0 * s, cy), s, 11);
-        col = toolbar_button(col, top - vec2<f32>(sx1 - 58.0 * s, cy), s, 12);
-        col = toolbar_button(col, top - vec2<f32>(sx1 - 24.0 * s, cy), s, 10);
+        col = toolbar_button(col, top - vec2<f32>(sx1 - 92.0 * scale, cy), scale, 11);
+        col = toolbar_button(col, top - vec2<f32>(sx1 - 58.0 * scale, cy), scale, 12);
+        col = toolbar_button(col, top - vec2<f32>(sx1 - 24.0 * scale, cy), scale, 10);
 
         return format_shell_pixel_anim(col, outer_d, ease_alpha);
     }
