@@ -29,7 +29,7 @@ ALLOWED_MANIFEST_PRERELEASES = {
 }
 ALLOWED_LOCK_PRERELEASES = {
     ("rsa", "0.10.0-rc.19"),
-    # Windows smb 0.10.2 经 sspi 0.16.1 引入，仅允许上游同版锁文件中的传递依赖。
+    # Windows smb 0.10.2 经 sspi 引入的传递依赖，仅允许锁文件中对应预发布版本。
     ("picky", "7.0.0-rc.17"),
 }
 TREE_LINE = re.compile(r"^([\w-]+) v([^\s|]+).*?\|([^\n]*)$")

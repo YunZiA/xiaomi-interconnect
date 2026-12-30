@@ -7734,9 +7734,9 @@ dependencies = [
 
 [[package]]
 name = "smb-dtyp"
-version = "0.10.2"
+version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b73e6cf408be4652ba7ef0e318c81842c96a6351cc20d7f13ef8ff6eb6b0371c"
+checksum = "93c841e39256a1ce8498d13db3632e03728d81314b3be30ba988c5fcfcda1cb5"
 dependencies = [
  "binrw",
  "modular-bitfield",
@@ -7747,9 +7747,9 @@ dependencies = [
 
 [[package]]
 name = "smb-fscc"
-version = "0.10.2"
+version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac8c5b8c7e8ff63ad161f30528218a7c4751e43ee177f6743fa0019d20edbdc4"
+checksum = "dacd239590004fbb1825a732285486ab6a3c4bba4d43f69f824631cfe1689128"
 dependencies = [
  "binrw",
  "modular-bitfield",
@@ -7761,9 +7761,9 @@ dependencies = [
 
 [[package]]
 name = "smb-msg"
-version = "0.10.2"
+version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1cbf5564fb068c7786d027c54aa07793476f643845d0a7c9e3071e0776eba0ad"
+checksum = "90da146e01c066c325d3be075d01bf71896fe7552f423bf38bc597723e54812a"
 dependencies = [
  "binrw",
  "modular-bitfield",
@@ -7776,9 +7776,9 @@ dependencies = [
 
 [[package]]
 name = "smb-rpc"
-version = "0.10.2"
+version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ec6b673767d02907f444d131f0c4d7b0fbbdc4199765054f650643bf551ceb89"
+checksum = "7a9774152cdcb9780e856a4bb6d041bb07dd6d31947df0ed32a3d4e486b8c20b"
 dependencies = [
  "binrw",
  "maybe-async",
@@ -7791,9 +7791,9 @@ dependencies = [
 
 [[package]]
 name = "smb-transport"
-version = "0.10.2"
+version = "0.10.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e19b0ff9b464efc253fedf1d7205d1b936530fb44a3e57d9fbd5101dac58ff39"
+checksum = "45533ad50054338ccabd66201bf01423b9d6830c59db0fae6b25d45a403bdae1"
 dependencies = [
  "binrw",
  "log",

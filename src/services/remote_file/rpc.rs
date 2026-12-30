@@ -166,11 +166,16 @@ impl RemoteFileService {
                         !s.user_name.is_empty() && !s.password.is_empty()
                     });
                 let mut peer_ip = String::new();
+                #[cfg(target_os = "windows")]
+                let mut should_unmount_windows = false;
                 {
                     let Ok(mut session) = self.session.write() else {
                         return;
                     };
-                    let state = &mut session.device_mut(device_id).state;
+                    let ctx = session.device_mut(device_id);
+                    #[cfg(target_os = "windows")]
+                    let prev_samba = ctx.state.samba_info.clone();
+                    let state = &mut ctx.state;
                     if code == 0 {
                         if let Some(info) = &samba_info {
                             state.local_mount_path = None;
@@ -179,6 +184,11 @@ impl RemoteFileService {
                             state.active_engine = Some(RemoteFileEngineKind::MiDfsSmb);
                             state.last_error = None;
                             peer_ip = state.peer_ip.clone();
+                            #[cfg(target_os = "windows")]
+                            if prev_samba.as_ref() != Some(info) {
+                                ctx.smb_backend = None;
+                                should_unmount_windows = prev_samba.is_some();
+                            }
                         } else {
                             state.local_mount_path = None;
                             state.samba_info = None;
@@ -186,6 +196,11 @@ impl RemoteFileService {
                             state.last_error = Some(
                                 "手机端文件服务已初始化，但未返回有效的 SMB 凭据".to_string(),
                             );
+                            #[cfg(target_os = "windows")]
+                            {
+                                ctx.smb_backend = None;
+                                should_unmount_windows = true;
+                            }
                             warn!(
                                 %device_id,
                                 code,
@@ -196,6 +211,11 @@ impl RemoteFileService {
                     } else {
                         state.local_mount_path = None;
                         state.samba_info = None;
+                        #[cfg(target_os = "windows")]
+                        {
+                            ctx.smb_backend = None;
+                            should_unmount_windows = true;
+                        }
                         // 若本次连接周期中 `onNotifyEvent` 已记录更具体原因（如 `authGuide` / `authReject`），保留该原因。
                         let has_specific_notify_error = state.last_error.is_some()
                             && matches!(
@@ -213,6 +233,10 @@ impl RemoteFileService {
                     Self::recompute_engines(state);
                     state.updated_at_ms = unix_ms_i64();
                 }
+                #[cfg(target_os = "windows")]
+                if should_unmount_windows {
+                    self.notify_mount_disconnect(device_id);
+                }
                 if let Some(info) = &samba_info {
                     info!(
                         %device_id,
@@ -221,7 +245,7 @@ impl RemoteFileService {
                         share = %info.effective_share_name(),
                         "Received MiDFS SambaUserInfo from phone!"
                     );
-                    // Windows 仅能挂载默认端口；其余端口由应用内 Rust 客户端直连。
+                    // Windows 仅默认 445 端口允许原生 net use 预挂载；动态端口统一由原生 SMB2 数据面直连。
                     if !peer_ip.is_empty() && (!cfg!(windows) || info.effective_port() == 445) {
                         // 在独立线程中异步预挂载，避免阻塞 RPC ACK 回传和单测流程。
                         #[cfg(not(test))]
@@ -279,7 +303,22 @@ impl RemoteFileService {
                 let Ok(mut session) = self.session.write() else {
                     return;
                 };
-                let state = &mut session.device_mut(device_id).state;
+                let ctx = session.device_mut(device_id);
+                #[cfg(target_os = "windows")]
+                let should_unmount = matches!(
+                    event,
+                    "authGuide"
+                        | "authReject"
+                        | "userReject"
+                        | "authFail"
+                        | "authFailPin"
+                        | "serverDead"
+                );
+                #[cfg(target_os = "windows")]
+                if should_unmount {
+                    ctx.smb_backend = None;
+                }
+                let state = &mut ctx.state;
                 match event {
                     "authing" => {
                         state.auth_status = "waiting_phone_confirm".to_string();
@@ -320,6 +359,11 @@ impl RemoteFileService {
                     _ => {}
                 }
                 state.updated_at_ms = unix_ms_i64();
+                drop(session);
+                #[cfg(target_os = "windows")]
+                if should_unmount {
+                    self.notify_mount_disconnect(device_id);
+                }
             }
             _ => {
                 debug!(%device_id, %method, "Unhandled DistributedFile ServerStatusListener callback");

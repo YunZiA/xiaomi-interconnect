@@ -24,27 +24,35 @@ impl RemoteFileService {
             .map(|ctx| ctx.state.clone())
             .context("手机文件服务尚未连接")?;
         let mount = state.local_mount_path.as_deref();
+        #[cfg(target_os = "windows")]
+        if state.samba_info.is_some() && !state.peer_ip.is_empty() {
+            // Windows 端直走统一原生 SMB2 数据面，避免经由 Dokan 虚拟盘回环并保留 AlreadyExists 映射。
+            self.windows_smb_backend(&device)?.rename(&src, &dst, false)?;
+        } else if let Some(root) = mount {
+            rename_exclusive(
+                &Self::resolve_mount_target(root, &src),
+                &Self::resolve_mount_target(root, &dst),
+            )?;
+        } else {
+            bail!("手机端 SMB 文件服务尚未就绪，请点击右上角「连接」重试");
+        }
+        #[cfg(not(target_os = "windows"))]
         if let Some(root) = mount {
             rename_exclusive(
                 &Self::resolve_mount_target(root, &src),
                 &Self::resolve_mount_target(root, &dst),
             )?;
         } else if let Some(samba) = state.samba_info.filter(|_| !state.peer_ip.is_empty()) {
-            #[cfg(windows)]
-            windows_smb::Share::connect(&state.peer_ip, &samba)?.rename(&src, &dst)?;
-            #[cfg(not(windows))]
-            {
-                let from = Self::relative_to_sdcard(&src).replace('/', "\\");
-                let to = Self::relative_to_sdcard(&dst).replace('/', "\\");
-                let output = Self::run_smbclient_cmd(
-                    &state.peer_ip, &samba, &format!("rename \"{from}\" \"{to}\""),
-                )?;
-                if output.contains("NT_STATUS_OBJECT_NAME_COLLISION") {
-                    return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
-                }
-                if output.contains("NT_STATUS_") {
-                    bail!("手机文件服务未确认重命名");
-                }
+            let from = Self::relative_to_sdcard(&src).replace('/', "\\");
+            let to = Self::relative_to_sdcard(&dst).replace('/', "\\");
+            let output = Self::run_smbclient_cmd(
+                &state.peer_ip, &samba, &format!("rename \"{from}\" \"{to}\""),
+            )?;
+            if output.contains("NT_STATUS_OBJECT_NAME_COLLISION") {
+                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+            }
+            if output.contains("NT_STATUS_") {
+                bail!("手机文件服务未确认重命名");
             }
         } else {
             bail!("手机端 SMB 文件服务尚未就绪，请点击右上角「连接」重试");
@@ -99,22 +107,24 @@ pub(super) fn relocate(entry: &mut RemoteFileEntry, src: &str, dst: &str, mount:
 
 /// 检查存在性再调用普通 rename 会留下覆盖窗口。挂载点不支持原子拒绝覆盖时返回错误。
 #[cfg(target_os = "linux")]
-fn rename_exclusive(from: &Path, to: &Path) -> Result<()> {
+pub(super) fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
-    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
-    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
     // SAFETY: `from` 与 `to` 为以 NUL 结尾的有效 C 字符串指针，在 `renameat2` 返回前保持存活，`RENAME_NOREPLACE` 原子拒绝覆盖已有目标。
     let result = unsafe {
         libc::renameat2(libc::AT_FDCWD, from.as_ptr(), libc::AT_FDCWD, to.as_ptr(), libc::RENAME_NOREPLACE)
     };
     if result != 0 {
-        return Err(std::io::Error::last_os_error().into());
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
 
 #[cfg(windows)]
-fn rename_exclusive(from: &Path, to: &Path) -> Result<()> {
+pub(super) fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
     use windows::{
         core::HSTRING,
         Win32::{
@@ -138,19 +148,24 @@ fn rename_exclusive(from: &Path, to: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn rename_exclusive(from: &Path, to: &Path) -> Result<()> {
+pub(super) fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
-    let from = std::ffi::CString::new(from.as_os_str().as_bytes())?;
-    let to = std::ffi::CString::new(to.as_os_str().as_bytes())?;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes())
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
+    let to = std::ffi::CString::new(to.as_os_str().as_bytes())
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err))?;
     // SAFETY: 两个以 NUL 结尾的路径在系统调用返回前均保持有效，`RENAME_EXCL` 保证原子拒绝覆盖已有目标。
     let result = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) };
     if result != 0 {
-        return Err(std::io::Error::last_os_error().into());
+        return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn rename_exclusive(_: &Path, _: &Path) -> Result<()> {
-    bail!("当前平台不支持无覆盖重命名")
+pub(super) fn rename_exclusive(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "当前平台不支持无覆盖重命名",
+    ))
 }

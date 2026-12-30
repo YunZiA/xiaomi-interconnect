@@ -382,6 +382,61 @@ impl Runtime {
                 .remote_file
                 .connect_and_authorize(&resolved_id);
         }
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(Some(crate::services::remote_file::windows::DriveMountState::Mounted {
+                mount_path,
+                ..
+            })) = self.plugin_host.virtual_drive_manager.state(&resolved_id)
+            {
+                let _ = std::process::Command::new("explorer.exe")
+                    .arg(&mount_path)
+                    .spawn();
+                return Ok(mount_path);
+            }
+            let backend = self
+                .plugin_host
+                .remote_file
+                .windows_smb_backend(&resolved_id)
+                .map_err(|error| {
+                    let code = if self.has_remote_file_wlan_route(&resolved_id) {
+                        "remote_file_mount_failed"
+                    } else {
+                        "device_offline"
+                    };
+                    CommandError::new(code, error.to_string())
+                })?;
+            let state = self
+                .plugin_host
+                .virtual_drive_manager
+                .mount_device_auto(resolved_id.clone(), backend)
+                .map_err(|error| {
+                    let message = if error.kind() == std::io::ErrorKind::Unsupported {
+                        "未检测到 Dokan 2 虚拟盘驱动，无法挂载到资源管理器；仍可在应用内直接浏览和传输手机文件".to_string()
+                    } else {
+                        error.to_string()
+                    };
+                    CommandError::new("remote_file_mount_failed", message)
+                })?;
+            let crate::services::remote_file::windows::DriveMountState::Mounted {
+                mount_path,
+                ..
+            } = state
+            else {
+                return Err(CommandError::new(
+                    "remote_file_mount_failed",
+                    "虚拟盘未进入 Mounted 状态",
+                ));
+            };
+            self.plugin_host
+                .remote_file
+                .set_local_mount_path(&resolved_id, Some(mount_path.clone()));
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(&mount_path)
+                .spawn();
+            return Ok(mount_path);
+        }
+        #[cfg(not(target_os = "windows"))]
         self.plugin_host
             .remote_file
             .mount_and_open_in_system_file_manager(&resolved_id)

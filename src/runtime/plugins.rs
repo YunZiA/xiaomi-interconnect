@@ -101,6 +101,9 @@ pub struct PluginHost {
     pub hotspot: Arc<HotspotService>,
     /// `com.milink.service:DistributedFile` + `MiDFS/SMB` + `Mirror 65538` 远程文件管理服务。
     pub remote_file: Arc<RemoteFileService>,
+    /// Windows Dokan 2 虚拟盘挂载与卸载生命周期管理器。
+    #[cfg(target_os = "windows")]
+    pub virtual_drive_manager: Arc<crate::services::remote_file::windows::VirtualDriveManager>,
     /// 如实向对端设备上报的本地 Networking 属性表。
     pub properties: Arc<PropertyRegistry>,
     /// 投屏与应用流转有效开关（受总开关与投屏分项开关共同控制）。
@@ -278,6 +281,21 @@ impl PluginHost {
         let aiot = Arc::new(AiotActionService::new());
         aiot.set_mirror_bridge(Arc::new(CastSessionBridge::new(Arc::clone(&cast))));
         let remote_file = Arc::new(RemoteFileService::new(local_device_id.clone(), data_dir));
+        #[cfg(target_os = "windows")]
+        let virtual_drive_manager = Arc::new(
+            crate::services::remote_file::windows::VirtualDriveManager::new(),
+        );
+        #[cfg(target_os = "windows")]
+        {
+            let manager_for_disconnect = virtual_drive_manager.clone();
+            let remote_for_disconnect = Arc::downgrade(&remote_file);
+            remote_file.set_mount_disconnect_handler(Arc::new(move |device_id| {
+                let _ = manager_for_disconnect.unmount_device(device_id);
+                if let Some(remote) = remote_for_disconnect.upgrade() {
+                    remote.set_local_mount_path(device_id, None);
+                }
+            }));
+        }
         let remote_feedback = Arc::downgrade(&remote_file);
         let mirror_for_remote = mirror_cast.clone();
         remote_file.set_connect_handler(Arc::new(move |device_id| {
@@ -419,6 +437,8 @@ impl PluginHost {
             synergy: Arc::new(SynergyService::new()),
             hotspot,
             remote_file,
+            #[cfg(target_os = "windows")]
+            virtual_drive_manager,
             properties: Arc::new(PropertyRegistry::for_linux(&local_caps)),
             mirror_relay_enabled: std::sync::atomic::AtomicBool::new(true),
             sessions: LatchMutex::new(SessionHandle::new(route_policy.clone())),
