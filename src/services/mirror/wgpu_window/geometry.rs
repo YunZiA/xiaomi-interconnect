@@ -9,13 +9,9 @@ pub(super) fn chrome_bar_height_for_window(win_h: f32) -> f32 {
     (win_h * 0.040).round().clamp(42.0, 72.0)
 }
 
-/// Win32 的缩放框在客户区之外，客户区内另留可抓取的侧边，单位为物理像素。
+/// 三端统一的视频左右外壳描边留白（物理像素），与 `mirror.wgsl` 的 `sx0 = vx0 - 2.0` 严格对齐。
 pub(super) fn video_side_inset() -> f32 {
-    if cfg!(target_os = "windows") {
-        12.0
-    } else {
-        2.0
-    }
+    2.0
 }
 
 /// 计算给定逻辑窗口高度对应的顶部与底部装饰栏逻辑高度，严格匹配渲染器物理像素公式。
@@ -142,4 +138,25 @@ pub(super) fn compute_initial_window_geometry(
     initial_aspect: f32,
 ) -> (u32, u32, i32, i32) {
     compute_initial_window_geometry_for_display(screen_w, screen_h, initial_aspect, 1.0, 0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn side_inset_is_uniform_without_dead_gutter() {
+        assert_eq!(video_side_inset(), 2.0);
+        for aspect in [1200.0 / 2670.0, 2670.0 / 1200.0] {
+            let (win_w, win_h) = compute_window_size_for_aspect(1920, 1080, aspect, 1.0);
+            let bar_h = chrome_bar_height_for_window(win_h as f32);
+            let avail_w = (win_w as f32) - 2.0 * video_side_inset();
+            let avail_h = (win_h as f32) - 2.0 * bar_h;
+            let fitted_w = (avail_h * aspect).min(avail_w);
+            assert!(
+                (avail_w - fitted_w).abs() <= 1.5,
+                "aspect {aspect:.4}: 窗口宽 {win_w} 扣除 4px 描边后应紧贴视频宽 {fitted_w:.1}"
+            );
+        }
+    }
 }

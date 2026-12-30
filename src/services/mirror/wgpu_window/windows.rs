@@ -1,8 +1,8 @@
-//! Win32 原生窗口及消息循环。
+//! Win32 无边框透明原生窗口及消息循环。
 
 mod frame;
 
-use super::input::{ChromeAction, MirrorInputHandler};
+use super::input::{ChromeAction, MirrorInputHandler, Win32ResizeHit};
 use super::renderer::WgpuMirrorRenderer;
 use super::session_control::{query_protocol_video_aspect, MirrorWindowBackend};
 use super::windows_scroll::WheelScroll;
@@ -20,6 +20,7 @@ struct Win32WindowState {
     renderer: WgpuMirrorRenderer,
     input: MirrorInputHandler,
     wheel: WheelScroll,
+    tracking_mouse_leave: bool,
     alive: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
 }
@@ -33,13 +34,43 @@ unsafe extern "system" fn mirror_wnd_proc(
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::Foundation::{LRESULT, POINT};
     use windows::Win32::Graphics::Gdi::ScreenToClient;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
+    use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
         DefWindowProcW, GetWindowLongPtrW, IsZoomed, SetWindowPos, ShowWindow, GWLP_USERDATA,
-        HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-        WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_ENTERSIZEMOVE, WM_KILLFOCUS, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_SIZE,
+        HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+        HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, MINMAXINFO, NCCALCSIZE_PARAMS, SWP_NOMOVE,
+        SWP_NOSIZE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
+        WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_KILLFOCUS, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
+        WM_NCHITTEST, WM_NCMOUSEMOVE, WM_NCPAINT, WM_RBUTTONDOWN, WM_SIZE,
     };
+
+    // 建窗期（`GWLP_USERDATA` 尚未绑定前）就会派发的非客户区与尺寸约束消息，必须优先拦截。
+    match msg {
+        WM_NCCALCSIZE => {
+            if wparam.0 != 0 && lparam.0 != 0 {
+                // SAFETY: `WM_NCCALCSIZE` 在 `wparam != 0` 时由 Win32 保证 `lparam` 指向可写 `NCCALCSIZE_PARAMS`。
+                let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
+                frame::adjust_maximized_client_rect(hwnd, &mut params.rgrc[0]);
+            }
+            return LRESULT(0);
+        }
+        WM_GETMINMAXINFO => {
+            if lparam.0 != 0 {
+                // SAFETY: `WM_GETMINMAXINFO` 由 Win32 保证 `lparam` 指向可写 `MINMAXINFO`。
+                let info = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
+                frame::apply_minmax_info(hwnd, info);
+                return LRESULT(0);
+            }
+        }
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_NCPAINT => return LRESULT(0),
+        WM_NCACTIVATE => return LRESULT(1),
+        _ => {}
+    }
 
     // SAFETY: `hwnd` 由 Win32 窗口过程在创建线程同步传入，查询关联的 `Win32WindowState` 指针。
     let state_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Win32WindowState };
@@ -55,11 +86,15 @@ unsafe extern "system" fn mirror_wnd_proc(
         x: lparam.0 as i16 as i32,
         y: (lparam.0 >> 16) as i16 as i32,
     };
-    // Microsoft Learn 的 WM_MOUSEWHEEL 契约使用屏幕坐标，其余客户区鼠标消息已是本地坐标。
-    if msg == WM_MOUSEWHEEL {
+    // Microsoft Learn 契约中 `WM_MOUSEWHEEL`、`WM_NCHITTEST` 与 `WM_NCMOUSEMOVE` 使用屏幕坐标，
+    // 其余客户区鼠标消息已是本地坐标。
+    if matches!(msg, WM_MOUSEWHEEL | WM_NCHITTEST | WM_NCMOUSEMOVE) {
         // SAFETY: `hwnd` 为当前有效窗口句柄，`&mut point` 为栈上坐标结构。
         let converted = unsafe { ScreenToClient(hwnd, &mut point) }.as_bool();
         if !converted {
+            if msg == WM_NCHITTEST {
+                return LRESULT(HTCLIENT as isize);
+            }
             return LRESULT(0);
         }
     }
@@ -68,6 +103,40 @@ unsafe extern "system" fn mirror_wnd_proc(
     let win_h = state.renderer.surface_config.height as f32;
 
     match msg {
+        WM_NCHITTEST => {
+            // SAFETY: `hwnd` 为当前线程有效窗口句柄，查询最大化状态。
+            let is_maximized = unsafe { IsZoomed(hwnd) }.as_bool();
+            let rect = state.renderer.compute_video_rect();
+            let hit = state.input.windows_nchittest(
+                x,
+                y,
+                [win_w, win_h],
+                rect,
+                state.renderer.last_corner_radii,
+                is_maximized,
+            );
+            let code = match hit {
+                Win32ResizeHit::Client => HTCLIENT,
+                Win32ResizeHit::Left => HTLEFT,
+                Win32ResizeHit::Right => HTRIGHT,
+                Win32ResizeHit::Top => HTTOP,
+                Win32ResizeHit::Bottom => HTBOTTOM,
+                Win32ResizeHit::TopLeft => HTTOPLEFT,
+                Win32ResizeHit::TopRight => HTTOPRIGHT,
+                Win32ResizeHit::BottomLeft => HTBOTTOMLEFT,
+                Win32ResizeHit::BottomRight => HTBOTTOMRIGHT,
+            };
+            LRESULT(code as isize)
+        }
+        WM_NCMOUSEMOVE => {
+            let rect = state.renderer.compute_video_rect();
+            if state.input.on_pointer_move(x, y, win_w, win_h, rect) {
+                state.renderer.hover_id = state.input.hover_id;
+                state.renderer.render_frame();
+            }
+            // SAFETY: 按 Win32 契约将非客户区移动事件继续交由 `DefWindowProcW` 维持系统缩放反馈。
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_SIZE => {
             state.wheel.finish(&state.input.control);
             let nw = (lparam.0 & 0xFFFF) as u32;
@@ -79,8 +148,28 @@ unsafe extern "system" fn mirror_wnd_proc(
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
+            if !state.tracking_mouse_leave {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                // SAFETY: `hwnd` 为当前线程有效窗口句柄，`tme.cbSize` 已按 Win32 契约初始化。
+                if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
+                    state.tracking_mouse_leave = true;
+                }
+            }
             let rect = state.renderer.compute_video_rect();
             if state.input.on_pointer_move(x, y, win_w, win_h, rect) {
+                state.renderer.hover_id = state.input.hover_id;
+                state.renderer.render_frame();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            state.tracking_mouse_leave = false;
+            if state.input.on_pointer_leave() {
                 state.renderer.hover_id = state.input.hover_id;
                 state.renderer.render_frame();
             }
@@ -240,7 +329,7 @@ pub(super) fn run_platform_wgpu_window(
         CreateWindowExW, DestroyWindow, DispatchMessageW, GetClientRect, LoadCursorW, LoadImageW,
         PeekMessageW, RegisterClassW, SetWindowLongPtrW, ShowWindow, TranslateMessage,
         GWLP_USERDATA, HICON, IDC_ARROW, IMAGE_ICON, LR_DEFAULTSIZE, LR_SHARED, MSG, PM_REMOVE,
-        SW_SHOW, WINDOW_EX_STYLE, WNDCLASSW,
+        SW_SHOW, WNDCLASSW,
     };
 
     // SAFETY: 本线程独占创建并驱动 Win32 投屏窗口：`class_name`/`title_wide` 均为 NUL 结尾 UTF-16，
@@ -282,7 +371,7 @@ pub(super) fn run_platform_wgpu_window(
         let (left, top, width, height) = frame::initial_bounds(initial_aspect);
         let title_wide: Vec<u16> = format!("{title}\0").encode_utf16().collect();
         let hwnd = match CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
+            frame::ex_style(),
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title_wide.as_ptr()),
             frame::style(),
@@ -302,7 +391,8 @@ pub(super) fn run_platform_wgpu_window(
             }
         };
 
-        let _ = ShowWindow(hwnd, SW_SHOW);
+        // 显窗前先清除 DWM 外框/外圆角并刷新 `WM_NCCALCSIZE`，避免系统边框闪烁或尺寸偏差。
+        frame::configure_frameless_shell(hwnd);
 
         let mut client = RECT::default();
         if GetClientRect(hwnd, &mut client).is_err() || client.right <= 0 || client.bottom <= 0 {
@@ -340,6 +430,7 @@ pub(super) fn run_platform_wgpu_window(
             renderer,
             input: MirrorInputHandler::new(source_ip.clone(), context.clone()),
             wheel: WheelScroll::default(),
+            tracking_mouse_leave: false,
             alive: alive.clone(),
             stop_flag: stop_flag.clone(),
         });
@@ -349,8 +440,10 @@ pub(super) fn run_platform_wgpu_window(
             (&mut *state as *mut Win32WindowState) as isize,
         );
 
-        let _ = ready_tx.send(Ok(()));
+        // 先提交首帧透明自绘壳，再显示窗口，彻底消除冷启动空白帧闪现。
         state.renderer.render_frame();
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = ready_tx.send(Ok(()));
 
         let mut last_seq = 0u64;
         let mut last_window_aspect = initial_aspect;

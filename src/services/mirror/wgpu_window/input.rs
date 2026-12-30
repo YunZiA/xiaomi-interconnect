@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 
 #[cfg(any(target_os = "windows", test))]
 mod windows;
+#[cfg(target_os = "windows")]
+pub(super) use windows::Win32ResizeHit;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ChromeAction {

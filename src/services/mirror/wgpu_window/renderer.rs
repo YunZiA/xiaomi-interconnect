@@ -77,13 +77,27 @@ impl WgpuMirrorRenderer {
         win_width: u32,
         win_height: u32,
     ) -> anyhow::Result<Self> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN
+        // Windows 投屏窗口使用 WS_EX_NOREDIRECTIONBITMAP，通过 DX12 DirectComposition 视觉对象
+        // （CreateSwapChainForComposition）提供每像素预乘透明合成，避免误选不走 DirectComposition 的后端。
+        #[cfg(target_os = "windows")]
+        let (backends, backend_options) = {
+            let mut opts = wgpu::BackendOptions::default();
+            opts.dx12.presentation_system = wgpu::Dx12SwapchainKind::DxgiFromVisual;
+            (wgpu::Backends::DX12, opts)
+        };
+        #[cfg(not(target_os = "windows"))]
+        let (backends, backend_options) = (
+            wgpu::Backends::VULKAN
                 | wgpu::Backends::DX12
                 | wgpu::Backends::METAL
                 | wgpu::Backends::GL,
+            wgpu::BackendOptions::default(),
+        );
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
             flags: wgpu::InstanceFlags::default(),
-            backend_options: wgpu::BackendOptions::default(),
+            backend_options,
             memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
             display: None,
         });
@@ -150,7 +164,17 @@ impl WgpuMirrorRenderer {
             .unwrap_or(caps.formats[0]);
         let is_srgb_surface = format.is_srgb();
 
-        // 在桌面合成器环境下优先选用 `Immediate` 直接提交，避免 `Mailbox` 交换链额外等待一个 VBlank 周期。
+        // Windows DirectComposition 组合交换链优先选用 `Mailbox`（Present(0, 0) 无撕裂标志且免等待 VBlank），
+        // 避免 `Immediate` 携带 `DXGI_PRESENT_ALLOW_TEARING` 与组合交换链冲突；其余平台优先 `Immediate`。
+        #[cfg(target_os = "windows")]
+        let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {
+            wgpu::PresentMode::Mailbox
+        } else if caps.present_modes.contains(&wgpu::PresentMode::Fifo) {
+            wgpu::PresentMode::Fifo
+        } else {
+            wgpu::PresentMode::Immediate
+        };
+        #[cfg(not(target_os = "windows"))]
         let present_mode = if caps.present_modes.contains(&wgpu::PresentMode::Immediate) {
             wgpu::PresentMode::Immediate
         } else if caps.present_modes.contains(&wgpu::PresentMode::Mailbox) {

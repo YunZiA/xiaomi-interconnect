@@ -511,6 +511,36 @@ if ! python3 scripts/check_pe_icon.py --self-test >/dev/null; then
     FAILED=1
 fi
 
+# Windows 投屏无边框透明自绘壳防回退门禁
+check_absent \
+    "Windows 投屏窗口禁止恢复系统原生标题栏样式 WS_OVERLAPPEDWINDOW / WS_CAPTION" \
+    '\b(WS_OVERLAPPEDWINDOW|WS_CAPTION)\b' \
+    src/services/mirror/wgpu_window/windows.rs \
+    src/services/mirror/wgpu_window/windows/frame.rs
+
+if ! rg -q 'WM_NCCALCSIZE' src/services/mirror/wgpu_window/windows.rs \
+    || ! rg -q 'WM_NCHITTEST' src/services/mirror/wgpu_window/windows.rs; then
+    echo "[门禁失败] Windows 投屏窗口必须处理 WM_NCCALCSIZE 与 WM_NCHITTEST 以消除原生外框并支持八向缩放"
+    echo "src/services/mirror/wgpu_window/windows.rs"
+    echo
+    FAILED=1
+fi
+
+if ! rg -q 'WS_EX_NOREDIRECTIONBITMAP' src/services/mirror/wgpu_window/windows/frame.rs \
+    || ! rg -q 'DwmSetWindowAttribute' src/services/mirror/wgpu_window/windows/frame.rs; then
+    echo "[门禁失败] Windows 投屏窗口必须启用 WS_EX_NOREDIRECTIONBITMAP 并通过 DwmSetWindowAttribute 关闭 DWM 外框与系统圆角"
+    echo "src/services/mirror/wgpu_window/windows/frame.rs"
+    echo
+    FAILED=1
+fi
+
+if ! rg -q 'DxgiFromVisual' src/services/mirror/wgpu_window/renderer.rs; then
+    echo "[门禁失败] Windows 投屏渲染器必须配置 DxgiFromVisual（DirectComposition）以支持每像素透明合成"
+    echo "src/services/mirror/wgpu_window/renderer.rs"
+    echo
+    FAILED=1
+fi
+
 # Windows D3D11 预编译着色器防回退门禁
 if ! python3 - <<'PY'
 import pathlib, re, struct, sys
