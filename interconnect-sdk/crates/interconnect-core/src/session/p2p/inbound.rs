@@ -86,6 +86,8 @@ impl P2pClient {
 pub(super) struct Upgrade {
     pub client: P2pClient,
     pub config: WifiP2pConfig,
+    pub p2p_required_on_lan: bool,
+    pub wire_service: String,
     pub local_id: u8,
     pub peer_id: u8,
     pub id: u32,
@@ -97,11 +99,14 @@ pub(super) struct Upgrade {
     pub keys: DirectionalD2dKeys,
     pub peer: Option<PeerIdentity>,
     pub request: LogiConnRequestFrame,
+    pub role_pair_type: i32,
 }
 
 /// 由已认证 WLAN 子路由移交的 P2P 升级参数；在引擎追踪的工作线程上同步执行。
 pub(crate) struct WlanP2pUpgradeRun {
     pub peer_on_lan: bool,
+    pub p2p_required_on_lan: bool,
+    pub wire_service: String,
     pub client: P2pClient,
     pub config: WifiP2pConfig,
     pub local_id: u8,
@@ -115,6 +120,7 @@ pub(crate) struct WlanP2pUpgradeRun {
     pub keys: DirectionalD2dKeys,
     pub peer: PeerIdentity,
     pub request: LogiConnRequestFrame,
+    pub role_pair_type: i32,
 }
 
 /// 同步执行由已认证 WLAN 会话移交的 Wi-Fi Direct 升级，复用统一 P2P 协议状态机与入组守卫。
@@ -129,12 +135,19 @@ pub(crate) fn run_wlan_upgrade(mut run: WlanP2pUpgradeRun) -> anyhow::Result<()>
             && run
                 .client
                 .policy
-                .allow_client_join_for_service(&run.request.service_name, run.peer_on_lan),
+                .allow_client_join_for_service_with_role_for_wire(
+                    &run.wire_service,
+                    run.peer_on_lan,
+                    run.role_pair_type,
+                    run.p2p_required_on_lan,
+                ),
         "Wi-Fi Direct 客户端升级不可用"
     );
     Upgrade {
         client: run.client,
         config: run.config,
+        p2p_required_on_lan: run.p2p_required_on_lan,
+        wire_service: run.wire_service,
         local_id: run.local_id,
         peer_id: run.peer_id,
         id: run.id,
@@ -146,6 +159,7 @@ pub(crate) fn run_wlan_upgrade(mut run: WlanP2pUpgradeRun) -> anyhow::Result<()>
         keys: run.keys,
         peer: Some(run.peer),
         request: run.request,
+        role_pair_type: run.role_pair_type,
     }
     .run(endpoint, run.peer_on_lan)
 }
@@ -155,11 +169,18 @@ impl Upgrade {
         self.client.stop.check()?;
         let endpoint = server_endpoint(&self.config)?;
         anyhow::ensure!(
-            self.client.policy.p2p_upgrade_allowed(false)
+            self.client
+                .policy
+                .p2p_upgrade_allowed_for_service(self.p2p_required_on_lan, false)
                 && self
                     .client
                     .policy
-                    .allow_client_join_for_service(&self.request.service_name, false),
+                    .allow_client_join_for_service_with_role_for_wire(
+                        &self.wire_service,
+                        false,
+                        self.role_pair_type,
+                        self.p2p_required_on_lan,
+                    ),
             "Wi-Fi Direct 客户端升级不可用"
         );
         let id = self.id;
@@ -179,13 +200,22 @@ impl Upgrade {
         let policy = &self.client.policy;
         let stop = &self.client.stop;
         let action = policy
-            .preferred_client_join_action()
-            .unwrap_or(P2pAction::JoinLegacySwitchSta);
+            .preferred_client_join_action_for_role(
+                self.role_pair_type,
+                self.p2p_required_on_lan,
+            )
+            .ok_or_else(|| anyhow::anyhow!("本机没有可执行协商角色 {} 的 Wi-Fi 直连入组动作", self.role_pair_type))?;
         let mut protection = policy.begin_network_protection_for(action);
         let mut user_switched_wifi = false;
         let handshake = policy.begin_p2p_handshake();
-        let association = policy.join_for_service(
-            &self.request.service_name, peer_on_lan, &self.config, stop, || Ok(()),
+        let association = policy.join_for_service_with_role_for_wire(
+            &self.wire_service,
+            peer_on_lan,
+            &self.config,
+            self.role_pair_type,
+            self.p2p_required_on_lan,
+            stop,
+            || Ok(()),
         )?;
         let primary_lease = self
             .peer

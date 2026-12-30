@@ -34,6 +34,11 @@ impl Drop for P2pSessionToken {
     }
 }
 
+/// 原生 `gc:go` 角色组合。手机建立 GO，电脑作为客户端入组。
+pub const ROLE_PAIR_GC_GO: i32 = 1;
+/// 原生 `sta:soft-ap` 角色组合。手机 SoftAP 入组使用 DHCP 获取本机地址。
+pub const ROLE_PAIR_STA_SOFT_AP: i32 = 4;
+
 /// 手机下发的网络关联参数；协议层负责解析控制帧及网段。
 #[derive(Clone, Default)]
 pub struct P2pJoinConfig {
@@ -45,6 +50,8 @@ pub struct P2pJoinConfig {
     pub local_ip: String,
     pub mac_addr: String,
     pub peer_ipv4: Option<Ipv4Addr>,
+    /// 已完成角色协商的线路类型。零表示旧调用方未携带角色，驱动按角色 1 兼容处理。
+    pub role_pair_type: i32,
 }
 
 /// 本机 Wi-Fi P2P 驱动能力声明。
@@ -137,7 +144,21 @@ pub struct P2pAssociation {
 pub trait WifiP2pDriver: Send + Sync + 'static {
     /// 返回驱动静态/运行时探测的 P2P 能力。
     fn capabilities(&self) -> P2pCapabilities;
-    /// 查询本机无线接口当前状态与工作频率；不可用时返回 `None`。
+
+    /// 判断驱动是否能按指定 `role_pair_type` 完成客户端入组。
+    ///
+    /// 角色 1 是传统 GC:GO 入组。角色 4 是接入手机 SoftAP，除了关联热点外还要求
+    /// 驱动能取得并确认 DHCP 地址。默认实现只承诺角色 1，平台驱动必须为确实支持
+    /// SoftAP 入组的实现显式返回角色 4。
+    fn supports_role_pair_type(&self, role_pair_type: i32) -> bool {
+        role_pair_type == ROLE_PAIR_GC_GO
+            && (self.capabilities().join_legacy_ap
+                || self
+                    .concurrency_capabilities()
+                    .sta_gc
+                    .is_usable_for_concurrent())
+    }
+    /// 直连协商或自检时查询本机无线接口与工作频率，可能触发系统位置权限；不可用时返回 `None`。
     fn local_wifi_info(&self) -> Option<WifiInterfaceInfo>;
 
     /// 供设备发现、蓝牙广播与诊断快照使用。若查询频率需要位置权限，驱动必须覆盖此方法，

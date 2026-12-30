@@ -179,6 +179,12 @@ impl WifiP2pDriver for WindowsWifiP2pDriver {
         }
     }
 
+    fn supports_role_pair_type(&self, role_pair_type: i32) -> bool {
+        let capabilities = self.capabilities();
+        matches!(role_pair_type, ROLE_PAIR_GC_GO | ROLE_PAIR_STA_SOFT_AP)
+            && capabilities.join_legacy_ap
+    }
+
     fn concurrency_capabilities(&self) -> WifiConcurrencyCapabilities {
         let status = self.status();
         let mut caps = self.hardware_capabilities(&status);

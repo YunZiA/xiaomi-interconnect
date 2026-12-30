@@ -6,7 +6,9 @@
 use super::{client_request::valid_bssid, nl80211::frequency_to_band_and_channel};
 use super::{P2pSessionToken, DEFAULT_P2P_CLIENT_IP};
 use anyhow::{bail, Context, Result};
-use interconnect_core::driver_api::wifi_p2p::P2pJoinConfig;
+use interconnect_core::driver_api::wifi_p2p::{
+    P2pJoinConfig, ROLE_PAIR_GC_GO, ROLE_PAIR_STA_SOFT_AP,
+};
 use interconnect_core::driver_api::StopToken;
 use std::net::Ipv4Addr;
 use std::process::{Command, Output, Stdio};
@@ -320,6 +322,48 @@ pub(super) fn connect_staged(
     ))
 }
 
+fn parse_nmcli_ipv4(text: &str) -> Vec<(Ipv4Addr, u8)> {
+    text.lines()
+        .flat_map(|line| line.split('|'))
+        .filter_map(|entry| {
+            let (address, prefix) = entry.trim().split_once('/')?;
+            let address = address.trim().parse::<Ipv4Addr>().ok()?;
+            let prefix = prefix.trim().parse::<u8>().ok()?;
+            (prefix <= 32).then_some((address, prefix))
+        })
+        .collect()
+}
+
+fn same_subnet(address: Ipv4Addr, peer: Ipv4Addr, prefix: u8) -> bool {
+    let mask = if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) };
+    (u32::from(address) & mask) == (u32::from(peer) & mask)
+}
+
+fn select_nmcli_ipv4(text: &str, peer: Ipv4Addr) -> Option<Ipv4Addr> {
+    parse_nmcli_ipv4(text)
+        .into_iter()
+        .find(|(address, prefix)| *address != peer && same_subnet(*address, peer, *prefix))
+        .map(|(address, _)| address)
+}
+
+fn read_interface_ipv4(
+    runner: &dyn Nmcli,
+    iface: &str,
+    peer: Ipv4Addr,
+    stop: &StopToken,
+) -> Result<Ipv4Addr> {
+    let out = runner.run_cancellable(
+        &["-g", "IP4.ADDRESS", "device", "show", iface],
+        COMMAND_TIMEOUT,
+        stop,
+    )?;
+    if !out.status.success() {
+        bail!("读取接口 {iface} 的 DHCP IPv4 地址失败");
+    }
+    select_nmcli_ipv4(&String::from_utf8_lossy(&out.stdout), peer)
+        .with_context(|| format!("接口 {iface} 未获取到与手机 KCP 地址同网段的 IPv4 地址"))
+}
+
 fn activate_staged(
     cfg: &P2pJoinConfig,
     iface: String,
@@ -329,15 +373,25 @@ fn activate_staged(
     will_associate: &dyn Fn() -> bool,
 ) -> Result<(Ipv4Addr, TemporaryConnection)> {
     stop.check()?;
-    let local_ip = if cfg.local_ip.trim().is_empty() {
-        DEFAULT_P2P_CLIENT_IP
-    } else {
-        cfg.local_ip
-            .trim()
-            .parse::<Ipv4Addr>()
-            .context("无效的 P2P IPv4 地址")?
-    };
-    let address = format!("{local_ip}/24");
+    let role_pair_type = (cfg.role_pair_type != 0)
+        .then_some(cfg.role_pair_type)
+        .unwrap_or(ROLE_PAIR_GC_GO);
+    anyhow::ensure!(
+        matches!(role_pair_type, ROLE_PAIR_GC_GO | ROLE_PAIR_STA_SOFT_AP),
+        "Linux Wi-Fi 入组收到未知角色 {role_pair_type}"
+    );
+    let peer_ipv4 = cfg
+        .peer_ipv4
+        .context("Linux Wi-Fi 入组缺少手机 KCP IPv4 地址")?;
+    let use_dhcp = role_pair_type == ROLE_PAIR_STA_SOFT_AP;
+    let static_ip = DEFAULT_P2P_CLIENT_IP;
+    anyhow::ensure!(
+        use_dhcp || same_subnet(static_ip, peer_ipv4, 24),
+        "角色 1 要求手机 KCP 地址处于传统 P2P 网段"
+    );
+    // 角色 1 的本机地址由驱动使用固定客户端地址生成，ServerAvailable.local_ip 是手机 GO 地址，
+    // 不能直接写入本机接口。角色 4 则完全交给 DHCP，并在激活后按 KCP 对端网段选地址。
+    let address = format!("{static_ip}/24");
     let mut connection = TemporaryConnection {
         runner,
         profile: format!("xiaomi-p2p-gc-{}", uuid::Uuid::new_v4()),
@@ -374,10 +428,6 @@ fn activate_staged(
         "wpa-psk",
         "wifi-sec.psk",
         cfg.pwd.trim(),
-        "ipv4.method",
-        "manual",
-        "ipv4.addresses",
-        &address,
         "ipv4.never-default",
         "yes",
         "ipv4.ignore-auto-dns",
@@ -389,6 +439,18 @@ fn activate_staged(
     ];
     if valid_bssid(cfg.mac_addr.trim()) {
         add.extend(["wifi.bssid", cfg.mac_addr.trim()]);
+    }
+    if use_dhcp {
+        add.extend([
+            "ipv4.method",
+            "auto",
+            "ipv4.may-fail",
+            "no",
+            "ipv4.dhcp-timeout",
+            "10",
+        ]);
+    } else {
+        add.extend(["ipv4.method", "manual", "ipv4.addresses", &address]);
     }
     if let Some((band, _)) = band_channel {
         // 手机已给出 GO 频道，避免首次激活仍遍历所有频段。
@@ -464,6 +526,11 @@ fn activate_staged(
         "Associated with phone's Wi-Fi Direct P2P Group Owner"
     );
     stop.check()?;
+    let local_ip = if use_dhcp {
+        read_interface_ipv4(connection.runner.as_ref(), &connection.iface, peer_ipv4, stop)?
+    } else {
+        static_ip
+    };
     Ok((local_ip, connection))
 }
 
@@ -527,8 +594,42 @@ mod tests {
         P2pJoinConfig {
             ssid: "DIRECT-example-phone".into(),
             pwd: "example-passphrase".into(),
+            peer_ipv4: Some("192.168.49.1".parse().unwrap()),
+            role_pair_type: ROLE_PAIR_GC_GO,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn dhcp_address_selection_uses_the_cidr_containing_the_phone_kcp_endpoint() {
+        let addresses = "10.0.0.8/24\n192.168.49.2/24\n172.16.4.9/16\n";
+        assert_eq!(
+            select_nmcli_ipv4(addresses, "192.168.49.1".parse().unwrap()),
+            Some("192.168.49.2".parse().unwrap())
+        );
+        assert_eq!(
+            select_nmcli_ipv4(addresses, "172.16.99.1".parse().unwrap()),
+            Some("172.16.4.9".parse().unwrap())
+        );
+        assert_eq!(
+            select_nmcli_ipv4(addresses, "192.168.50.1".parse().unwrap()),
+            None
+        );
+    }
+
+    #[test]
+    fn dhcp_address_selection_ignores_malformed_and_invalid_prefixes() {
+        let addresses = "not-an-address\n192.168.49.2/33\n192.168.49.3/x\n192.168.49.4/24\n";
+        assert_eq!(
+            select_nmcli_ipv4(addresses, "192.168.49.1".parse().unwrap()),
+            Some("192.168.49.4".parse().unwrap())
+        );
+        // 兼容部分 NetworkManager 版本在单行用 `|` 分隔多个 IPv4，并排除与对端相同的地址。
+        let piped = "192.168.49.1/24 | 10.0.0.8/24 | 192.168.49.9/24";
+        assert_eq!(
+            select_nmcli_ipv4(piped, "192.168.49.1".parse().unwrap()),
+            Some("192.168.49.9".parse().unwrap())
+        );
     }
 
     #[test]

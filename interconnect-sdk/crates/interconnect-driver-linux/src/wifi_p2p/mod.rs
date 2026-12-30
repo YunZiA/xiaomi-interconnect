@@ -81,6 +81,19 @@ impl WifiP2pDriver for LinuxWifiP2pDriver {
         caps
     }
 
+    fn supports_role_pair_type(&self, role_pair_type: i32) -> bool {
+        let capabilities = self.capabilities();
+        match role_pair_type {
+            ROLE_PAIR_GC_GO => capabilities.join_legacy_ap
+                || self
+                    .concurrency_capabilities()
+                    .sta_gc
+                    .is_usable_for_concurrent(),
+            ROLE_PAIR_STA_SOFT_AP => capabilities.join_legacy_ap,
+            _ => false,
+        }
+    }
+
     fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
         let (mac_addr, frequency_mhz, detected_iface) = linux_wifi_mac_and_freq();
         let status = self.status();

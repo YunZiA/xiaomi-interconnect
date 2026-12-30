@@ -320,6 +320,7 @@ impl Runtime {
                 }
                 MirrorBleNegotiatedEndpoint::P2p {
                     p2p_config,
+                    role_pair_type,
                     kcp_addr,
                     cast_local_id,
                     peer_logical_id,
@@ -351,9 +352,10 @@ impl Runtime {
                         device_name: &local.device_name,
                         device_type: identity.as_ref().map_or(local.device_type, |id| id.device_type),
                     };
-                    let channel = dial.connect(
+                    let channel = dial.connect_with_role(
                         &self.p2p_policy,
                         &p2p_config,
+                        role_pair_type,
                         kcp_addr,
                         stop,
                         || self.check_native_mirror_run(stop),

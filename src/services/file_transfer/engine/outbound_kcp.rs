@@ -25,6 +25,7 @@ impl FileTransferEngine {
     pub(in crate::services::file_transfer) fn send_file_via_p2p_kcp_with_progress(
         &self,
         config: &WifiP2pConfig,
+        role_pair_type: i32,
         file_path: &Path,
         meta: &super::protocol::FileTransferMetaRequest,
         approval: Option<super::super::ble_upgrade::Approval>,
@@ -77,9 +78,10 @@ impl FileTransferEngine {
             device_name: crate::paths::device_name_or_default(local_device_name),
             device_type: identity.device_type,
         };
-        let mut connection = dial.connect(
+        let mut connection = dial.connect_with_role(
             policy,
             config,
+            role_pair_type,
             endpoint,
             stop,
             || {

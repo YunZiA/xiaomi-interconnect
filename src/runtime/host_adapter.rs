@@ -11,13 +11,14 @@ use crate::host::lock_policy::LatchMutex;
 use crate::services::file_transfer::FileTransferEngine;
 use crate::host::lock_policy::CriticalMutex;
 use sha2::{Digest, Sha256};
+
+const PCMANAGER_TRANSFER_SERVICE: &str = "pcmanager:miLyraShareTransfer";
 use std::path::PathBuf;
 use std::sync::Arc;
 use interconnect_core::driver_api::wifi_p2p::{
     AdapterCompatibilityRecord, P2pAction, WifiP2pDriver,
 };
 
-const PCMANAGER_TRANSFER_SERVICE: &str = "pcmanager:miLyraShareTransfer";
 
 fn direct_mode_permits_action(mode: WifiDirectMode, switches_primary_wifi: bool) -> bool {
     match mode {
@@ -366,8 +367,8 @@ impl HostAdapter for ApplicationHostAdapter {
         {
             return false;
         }
-        // §5.4：小米电脑入站 pcmanager:miLyraShareTransfer 在手机侧无 52020 WLAN 回退分支；
-        // ConcurrentOnly 下即使同网也允许无损 HostAutonomousGo/JoinConcurrentGc，但严禁 JoinLegacySwitchSta。
+        // 小米电脑互传的手机端协议没有可靠的同网 WLAN 回退，保留原有的无损 P2P 线路。
+        // MacBook 使用完整的 com.miui.mishare.connectivity 线路，不命中此兼容分支。
         if service == PCMANAGER_TRANSFER_SERVICE && config.device_mode == DeviceMode::XiaomiPc {
             return true;
         }

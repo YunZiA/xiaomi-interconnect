@@ -67,6 +67,7 @@ pub(super) struct PreparingLocalP2pGo {
     pub(super) request: LogiConnRequestFrame,
     pub(super) server_query: Option<LogiConnServerQueryFrame>,
     pub(super) peer_on_lan: bool,
+    pub(super) p2p_required_on_lan: bool,
     pub(super) started_at: Instant,
     pub(super) prep_stop: StopToken,
     pub(super) rx: std::sync::mpsc::Receiver<Result<PreparedLocalP2pGo>>,
@@ -237,6 +238,8 @@ pub(super) struct Route {
     pub(super) wire_timeout_ms: u32,
     pub(super) compatible_socket_response: bool,
     pub(super) accept_p2p_upgrade_fallback: bool,
+    /// 当前路由已回发给对端的客户端角色集合，用于校验后续 ServerAvailable。
+    pub(super) p2p_roles: Vec<i32>,
     pub(super) keys: DirectionalD2dKeys,
     pub(super) request: Option<LogiConnRequestFrame>,
     pub(super) used_fallback_auth: bool,
@@ -266,12 +269,14 @@ pub(super) struct LogicalTransitionOutput {
     pub(super) p2p_server_handoff: Option<WlanP2pServerUpgrade>,
 }
 
-pub(super) fn extract_p2p_config(upgrade: Option<LogiConnUpgradeFrame>) -> Result<WifiP2pConfig> {
-    upgrade
+/// 提取 ServerAvailable 的入组参数和已选择的角色。角色缺失时兼容旧版默认角色 1。
+pub(super) fn extract_p2p_offer(
+    upgrade: Option<LogiConnUpgradeFrame>,
+) -> Result<(WifiP2pConfig, i32)> {
+    let available = upgrade
         .and_then(|frame| frame.server_available)
-        .and_then(|available| available.server_config)
-        .and_then(|config| config.wifi_p2p_config)
-        .ok_or_else(|| anyhow::anyhow!("P2P ServerAvailable 缺少 Wi-Fi Direct 入组配置"))
+        .ok_or_else(|| anyhow::anyhow!("P2P ServerAvailable 缺少服务端配置"))?;
+    P2pPolicy::extract_server_offer(&available)
 }
 
 /// 校验入站 `Request` 的服务名、信任等级、超时与介质参数；不提前绑定数据 Socket，
@@ -430,11 +435,13 @@ pub(super) fn admit_and_respond_inbound_request(
             server_query,
         } => {
             let p2p_arc = p2p.expect("PrepareLocalGo 必须具备 P2pPolicy");
+            let p2p_required_on_lan = profile.requires_p2p_on_lan(&route.wire_service);
             let prep_stop = StopToken::default();
             match spawn_local_p2p_go_prep(
                 Arc::clone(p2p_arc),
                 request.service_name.clone(),
                 peer_on_lan,
+                p2p_required_on_lan,
                 server_query.clone(),
                 local_device_type,
                 prep_stop.clone(),
@@ -449,6 +456,7 @@ pub(super) fn admit_and_respond_inbound_request(
                             request,
                             server_query,
                             peer_on_lan,
+                            p2p_required_on_lan,
                             started_at: Instant::now(),
                             prep_stop,
                             rx,
@@ -499,11 +507,22 @@ pub(super) fn admit_and_respond_inbound_request(
                         }
                         return Ok(InboundRequestOutcome::DropRoute);
                     }
-                    if p2p_arc.allow_client_join_for_service(&request.service_name, peer_on_lan) {
-                        let upgrade_reply = p2p_arc.build_p2p_upgrade_reply_for_query(
+                    if p2p_arc.allow_client_join_for_service_for_wire(
+                        &route.wire_service,
+                        peer_on_lan,
+                        profile.requires_p2p_on_lan(&route.wire_service),
+                    ) {
+                        let upgrade_reply = p2p_arc.build_p2p_upgrade_reply_for_service(
+                            &route.wire_service,
+                            profile.requires_p2p_on_lan(&route.wire_service),
                             server_query.as_ref(),
                             &local_info.ip,
+                            peer_on_lan,
                         );
+                        route.p2p_roles = P2pPolicy::client_role_pair_types_in_reply(&upgrade_reply);
+                        if route.p2p_roles.is_empty() {
+                            return Ok(InboundRequestOutcome::DropRoute);
+                        }
                         send_subroute_accept_response_with_upgrade(
                             auth.transport(),
                             route.local_id,
@@ -525,6 +544,10 @@ pub(super) fn admit_and_respond_inbound_request(
             }
         }
         InboundP2pDecision::ClientReply(upgrade_reply) => {
+            route.p2p_roles = P2pPolicy::client_role_pair_types_in_reply(&upgrade_reply);
+            if route.p2p_roles.is_empty() {
+                return Ok(InboundRequestOutcome::DropRoute);
+            }
             send_subroute_accept_response_with_upgrade(
                 auth.transport(),
                 route.local_id,
@@ -551,14 +574,18 @@ pub(super) fn admit_and_respond_inbound_request(
         InboundP2pDecision::None => {
             // P2P 请求不能降级成 `Response(status=0, upgrade=None)`。手机会把这组帧
             // 当成应答成功，继续等待 `ServerAvailable`，直到 15 秒后才报 15006。
-            // 开启 `accept_p2p_upgrade_fallback` 的服务允许把这种探询留在当前 WLAN
-            // 线路，继续由下面的普通通道应答完成回退。未开启回退时必须结束当前子路由。
+            // 仅允许普通回退且非同网必需 P2P 的服务留在当前 WLAN 线路继续普通通道应答；
+            // 未开启回退、同网必需 P2P（如 `pcmanager:miNfcShare`）或后端不可用时必须立即丢弃子路由。
             let requested_p2p = request.request_conn_type == P2P_MEDIUM_TYPE
                 || upgrade
                     .as_ref()
                     .is_some_and(|frame| frame.server_query.is_some());
             let p2p_backend_unavailable = p2p.is_some_and(|policy| !policy.p2p_supported());
-            if requested_p2p && (!profile.accept_p2p_upgrade_fallback || p2p_backend_unavailable) {
+            if requested_p2p
+                && (!profile.accept_p2p_upgrade_fallback
+                    || profile.requires_p2p_on_lan(&route.wire_service)
+                    || p2p_backend_unavailable)
+            {
                 tracing::warn!(
                     service = %route.service,
                     wire_service = %route.wire_service,
@@ -765,15 +792,23 @@ pub(super) fn poll_local_p2p_go_routes(
                                 });
                             }
                         } else if let Some(p2p) = p2p.filter(|p| {
-                            p.allow_client_join_for_service(
-                                &prep.request.service_name,
+                            p.allow_client_join_for_service_for_wire(
+                                &route.wire_service,
                                 prep.peer_on_lan,
+                                prep.p2p_required_on_lan,
                             )
                         }) {
-                            let reply = p2p.build_p2p_upgrade_reply_for_query(
+                            let reply = p2p.build_p2p_upgrade_reply_for_service(
+                                &route.wire_service,
+                                prep.p2p_required_on_lan,
                                 prep.server_query.as_ref(),
                                 &local_info.ip,
+                                prep.peer_on_lan,
                             );
+                            route.p2p_roles = P2pPolicy::client_role_pair_types_in_reply(&reply);
+                            if route.p2p_roles.is_empty() {
+                                continue;
+                            }
                             send_subroute_accept_response_with_upgrade(
                                 auth.transport(),
                                 route.local_id,
@@ -1066,7 +1101,14 @@ pub(super) fn transition_route_logical_frame(
         ) => {
             ensure!(encrypted && ack.status == 0, "对端拒绝或未认证 P2P 升级确认");
             if is_p2p_server_available(&upgrade) {
-                let config = extract_p2p_config(upgrade)?;
+                let (config, role_pair_type) = extract_p2p_offer(upgrade)?;
+                anyhow::ensure!(
+                    route.p2p_roles.contains(&role_pair_type),
+                    "ServerAvailable 选择了未协商的 Wi-Fi 直连角色 {role_pair_type}"
+                );
+                let profile = registry
+                    .wlan_profile(&route.service)
+                    .context("缺少 WLAN 线路配置")?;
                 tracing::info!(
                     service = %route.service,
                     wire_service = %route.wire_service,
@@ -1074,11 +1116,13 @@ pub(super) fn transition_route_logical_frame(
                     "WLAN RPC 在 ResponseAck 中收到加密 P2P ServerAvailable，交接至 Wi-Fi Direct 升级"
                 );
                 let interfaces = host.map(HostAdapter::local_interfaces).unwrap_or_default();
+                let p2p_required_on_lan = profile.requires_p2p_on_lan(&route.wire_service);
                 p2p_handoff = Some(WlanP2pUpgrade {
                     peer_on_lan: crate::transport::p2p::session_peer_on_local_lan(
                         auth.transport(),
                         &interfaces,
                     ),
+                    p2p_required_on_lan,
                     service_name: route.service.clone(),
                     wire_service: route.wire_service.clone(),
                     local_id: route.local_id,
@@ -1087,6 +1131,7 @@ pub(super) fn transition_route_logical_frame(
                     keys: route.keys.clone(),
                     request,
                     config,
+                    role_pair_type,
                 });
                 keep_route = false;
             } else {
@@ -1327,7 +1372,14 @@ pub(super) fn transition_route_logical_frame(
                 }
                 InboundAuthTarget::P2pClient(orig_req) => {
                     if is_p2p_server_available(&upgrade) {
-                        let config = extract_p2p_config(upgrade)?;
+                        let (config, role_pair_type) = extract_p2p_offer(upgrade)?;
+                        anyhow::ensure!(
+                            route.p2p_roles.contains(&role_pair_type),
+                            "ServerAvailable 选择了未协商的 Wi-Fi 直连角色 {role_pair_type}"
+                        );
+                        let profile = registry
+                            .wlan_profile(&route.service)
+                            .context("缺少 WLAN 线路配置")?;
                         tracing::info!(
                             service = %route.service,
                             wire_service = %route.wire_service,
@@ -1336,11 +1388,13 @@ pub(super) fn transition_route_logical_frame(
                         );
                         let interfaces =
                             host.map(HostAdapter::local_interfaces).unwrap_or_default();
+                        let p2p_required_on_lan = profile.requires_p2p_on_lan(&route.wire_service);
                         p2p_handoff = Some(WlanP2pUpgrade {
                             peer_on_lan: crate::transport::p2p::session_peer_on_local_lan(
                                 auth.transport(),
                                 &interfaces,
                             ),
+                            p2p_required_on_lan,
                             service_name: route.service.clone(),
                             wire_service: route.wire_service.clone(),
                             local_id: route.local_id,
@@ -1349,6 +1403,7 @@ pub(super) fn transition_route_logical_frame(
                             keys: route.keys.clone(),
                             request: orig_req,
                             config,
+                            role_pair_type,
                         });
                         keep_route = false;
                     } else {
@@ -1531,7 +1586,7 @@ pub(in crate::session) fn is_accepted_route_request_params(
     if !request.field7_enabled || !profile.permits_wire_service(&request.service_name) {
         return false;
     }
-    if profile.accept_p2p_upgrade_fallback {
+    if profile.accepts_p2p_upgrade_request(&request.service_name) {
         let medium_ok = if exact_direct_root_medium {
             (request.request_conn_type & (WIFI_LAN_MEDIUM_GROUP | P2P_MEDIUM_TYPE)) != 0
         } else {
@@ -1547,5 +1602,41 @@ pub(in crate::session) fn is_accepted_route_request_params(
             request.request_conn_type == 0 || (request.request_conn_type & WIFI_LAN_MEDIUM_GROUP) != 0
         };
         medium_ok && upgrade.is_none() && request.options.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extract_p2p_offer;
+    use crate::transport::p2p::ROLE_PAIR_GC_GO;
+    use crate::wire::netbus_frame::{
+        ConnectMediumServerConfig, KcpConfig, LogiConnServerAvailableFrame,
+        LogiConnUpgradeFrame, WifiP2pConfig,
+    };
+
+    #[test]
+    fn p2p_offer_uses_outer_kcp_endpoint_when_nested_endpoint_is_missing() {
+        let frame = LogiConnUpgradeFrame {
+            frame_type: 1,
+            server_available: Some(LogiConnServerAvailableFrame {
+                server_config: Some(ConnectMediumServerConfig {
+                    kcp_config: Some(KcpConfig {
+                        ip_addr: "192.0.2.1".into(),
+                        port: 12345,
+                    }),
+                    wifi_p2p_config: Some(WifiP2pConfig::default()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let (config, role_pair_type) = extract_p2p_offer(Some(frame)).unwrap();
+        assert_eq!(role_pair_type, ROLE_PAIR_GC_GO);
+        assert_eq!(
+            config.kcp_server.unwrap().ip_addr,
+            "192.0.2.1"
+        );
     }
 }

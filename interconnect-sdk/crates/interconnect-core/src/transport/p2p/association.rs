@@ -1,6 +1,6 @@
 //! 互联协议入组配置与通用无线关联契约之间的适配。
 
-use super::ProtectionVerdict;
+use super::{ProtectionVerdict, ROLE_PAIR_GC_GO};
 use crate::driver_api::{
     wifi_p2p::{
         P2pAction, P2pAssociation, P2pHostConfig, P2pHostedGroup, P2pJoinConfig, WifiP2pDriver,
@@ -18,9 +18,54 @@ impl super::P2pPolicy {
         stop: &StopToken,
         check: impl Fn() -> anyhow::Result<()>,
     ) -> anyhow::Result<P2pAssociation> {
+        self.join_for_service_with_role(
+            service,
+            peer_on_lan,
+            cfg,
+            ROLE_PAIR_GC_GO,
+            stop,
+            check,
+        )
+    }
+
+    /// 使用已经由 `ServerQuery` / `ServerAvailable` 协商出的角色完成客户端入组。
+    pub(crate) fn join_for_service_with_role(
+        &self,
+        service: &str,
+        peer_on_lan: bool,
+        cfg: &crate::wire::netbus_frame::WifiP2pConfig,
+        role_pair_type: i32,
+        stop: &StopToken,
+        check: impl Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<P2pAssociation> {
+        self.join_for_service_with_role_for_wire(
+            service,
+            peer_on_lan,
+            cfg,
+            role_pair_type,
+            false,
+            stop,
+            check,
+        )
+    }
+
+    /// 按完整 WLAN 线路执行已协商角色的客户端入组。
+    pub(crate) fn join_for_service_with_role_for_wire(
+        &self,
+        service: &str,
+        peer_on_lan: bool,
+        cfg: &crate::wire::netbus_frame::WifiP2pConfig,
+        role_pair_type: i32,
+        p2p_required_on_lan: bool,
+        stop: &StopToken,
+        check: impl Fn() -> anyhow::Result<()>,
+    ) -> anyhow::Result<P2pAssociation> {
+        let role_pair_type = (role_pair_type != 0)
+            .then_some(role_pair_type)
+            .unwrap_or(ROLE_PAIR_GC_GO);
         let action = self
-            .preferred_client_join_action()
-            .unwrap_or(P2pAction::JoinLegacySwitchSta);
+            .preferred_client_join_action_for_role(role_pair_type, p2p_required_on_lan)
+            .ok_or_else(|| anyhow::anyhow!("本机没有可执行协商角色 {role_pair_type} 的 Wi-Fi 直连入组动作"))?;
         let target_ssid = cfg.ssid.trim();
         // 分阶段实时读取网卡关联状态（绕过驱动短期缓存），既防止授权/扫描期间用户刚连上其他 Wi-Fi 被打断，
         // 又在关联提交后区分「目标 P2P GO」与「其他 Wi-Fi」，避免连上手机 GO 后误触发自我撤销。
@@ -52,14 +97,26 @@ impl super::P2pPolicy {
                 return false;
             }
             self.p2p_upgrade_allowed_for_service(true, peer_on_lan)
-                && self.service_action_allowed_with_impact(service, peer_on_lan, action, switches)
+                && self.service_action_allowed_with_impact_for_wire(
+                    service,
+                    peer_on_lan,
+                    action,
+                    switches,
+                    p2p_required_on_lan,
+                )
         };
         let active = || stop.check().is_ok() && check().is_ok() && allowed();
         stop.check()?;
         anyhow::ensure!(allowed(), "当前策略禁止 Wi-Fi 直连，请连接同一局域网");
         let initial_switches = current_switches();
         anyhow::ensure!(
-            self.authorize_action_with_impact(service, action, initial_switches, &active),
+            self.authorize_action_with_impact_for_wire(
+                service,
+                action,
+                initial_switches,
+                &active,
+                p2p_required_on_lan,
+            ),
             "未允许临时切换 Wi-Fi"
         );
         if initial_switches {
@@ -70,11 +127,12 @@ impl super::P2pPolicy {
         let post_auth_switches = current_switches();
         anyhow::ensure!(
             self.p2p_upgrade_allowed_for_service(true, peer_on_lan)
-                && self.service_action_allowed_with_impact(
+                && self.service_action_allowed_with_impact_for_wire(
                     service,
                     peer_on_lan,
                     action,
                     post_auth_switches,
+                    p2p_required_on_lan,
                 ),
             "Wi-Fi 直连许可已撤销"
         );
@@ -82,7 +140,13 @@ impl super::P2pPolicy {
             && !authorized_wifi_switch.load(std::sync::atomic::Ordering::Acquire)
         {
             anyhow::ensure!(
-                self.authorize_action_with_impact(service, action, true, &active),
+                self.authorize_action_with_impact_for_wire(
+                    service,
+                    action,
+                    true,
+                    &active,
+                    p2p_required_on_lan,
+                ),
                 "未允许临时切换 Wi-Fi"
             );
             authorized_wifi_switch.store(true, std::sync::atomic::Ordering::Release);
@@ -99,11 +163,12 @@ impl super::P2pPolicy {
                 return false;
             }
             if !self.p2p_upgrade_allowed_for_service(true, peer_on_lan)
-                || !self.service_action_allowed_with_impact(
+                || !self.service_action_allowed_with_impact_for_wire(
                     service,
                     peer_on_lan,
                     action,
                     switches_now,
+                    p2p_required_on_lan,
                 )
             {
                 return false;
@@ -119,7 +184,12 @@ impl super::P2pPolicy {
         if let Some(guard) = &protection {
             self.require_lan_baseline(guard)?;
         }
-        let platform_cfg = platform_join_config(cfg);
+        anyhow::ensure!(
+            matches!(role_pair_type, super::ROLE_PAIR_GC_GO | super::ROLE_PAIR_STA_SOFT_AP)
+                && self.driver().supports_role_pair_type(role_pair_type),
+            "本机驱动不支持协商出的 Wi-Fi 直连角色 {role_pair_type}"
+        );
+        let platform_cfg = platform_join_config(cfg, role_pair_type);
         let mut joined = match action {
             P2pAction::JoinConcurrentGc => {
                 stop.check()?;
@@ -141,6 +211,7 @@ impl super::P2pPolicy {
                 connect_to_phone_p2p_group(
                     self.driver(),
                     cfg,
+                    role_pair_type,
                     stop.clone(),
                     &active,
                     &will_associate,
@@ -177,17 +248,35 @@ impl super::P2pPolicy {
         config: &P2pHostConfig,
         stop: &StopToken,
     ) -> anyhow::Result<P2pHostedGroup> {
+        self.host_for_service_for_wire(service, peer_on_lan, false, config, stop)
+    }
+
+    /// 按完整 WLAN 线路执行本机 Autonomous GO 建组。
+    pub(crate) fn host_for_service_for_wire(
+        &self,
+        service: &str,
+        peer_on_lan: bool,
+        p2p_required_on_lan: bool,
+        config: &P2pHostConfig,
+        stop: &StopToken,
+    ) -> anyhow::Result<P2pHostedGroup> {
         let action = P2pAction::HostAutonomousGo;
         let switches_primary_wifi = self.switches_primary_wifi_for(action);
         let allowed = || {
-            self.allow_host_autonomous_go(service, peer_on_lan)
+            self.allow_host_autonomous_go_for_wire(service, peer_on_lan, p2p_required_on_lan)
                 && self.p2p_upgrade_allowed_for_service(true, peer_on_lan)
         };
         let active = || stop.check().is_ok() && allowed();
         stop.check()?;
         anyhow::ensure!(allowed(), "当前策略或平台不支持本地 Autonomous GO 建组");
         anyhow::ensure!(
-            self.authorize_action_with_impact(service, action, switches_primary_wifi, &active),
+            self.authorize_action_with_impact_for_wire(
+                service,
+                action,
+                switches_primary_wifi,
+                &active,
+                p2p_required_on_lan,
+            ),
             "未允许建立 Wi-Fi Direct 组"
         );
         stop.check()?;
@@ -227,6 +316,7 @@ impl super::P2pPolicy {
 fn connect_to_phone_p2p_group(
     driver: &dyn WifiP2pDriver,
     cfg: &crate::wire::netbus_frame::WifiP2pConfig,
+    role_pair_type: i32,
     stop: StopToken,
     active: &dyn Fn() -> bool,
     will_associate: &dyn Fn() -> bool,
@@ -234,14 +324,22 @@ fn connect_to_phone_p2p_group(
 ) -> anyhow::Result<P2pAssociation> {
     stop.check()?;
     let joined =
-        driver.join_group_staged(&platform_join_config(cfg), stop.clone(), active, will_associate)?;
+        driver.join_group_staged(
+            &platform_join_config(cfg, role_pair_type),
+            stop.clone(),
+            active,
+            will_associate,
+        )?;
     associating_target.store(true, std::sync::atomic::Ordering::Release);
     stop.check()?;
     anyhow::ensure!(active(), "入组期间已取消或撤销许可");
     Ok(joined)
 }
 
-fn platform_join_config(cfg: &crate::wire::netbus_frame::WifiP2pConfig) -> P2pJoinConfig {
+fn platform_join_config(
+    cfg: &crate::wire::netbus_frame::WifiP2pConfig,
+    role_pair_type: i32,
+) -> P2pJoinConfig {
     P2pJoinConfig {
         ssid: cfg.ssid.clone(),
         pwd: cfg.pwd.clone(),
@@ -254,6 +352,7 @@ fn platform_join_config(cfg: &crate::wire::netbus_frame::WifiP2pConfig) -> P2pJo
             .kcp_server
             .as_ref()
             .and_then(|server| server.ip_addr.trim().parse().ok()),
+        role_pair_type,
     }
 }
 
@@ -318,6 +417,7 @@ pub(super) mod tests {
         assert!(connect_to_phone_p2p_group(
             &driver,
             &WifiP2pConfig::default(),
+            ROLE_PAIR_GC_GO,
             StopToken::default(),
             &|| true,
             &|| true,
@@ -339,6 +439,7 @@ pub(super) mod tests {
         let association = connect_to_phone_p2p_group(
             &driver,
             &WifiP2pConfig::default(),
+            ROLE_PAIR_GC_GO,
             StopToken::default(),
             &|| true,
             &|| true,
@@ -446,7 +547,7 @@ pub(super) mod tests {
             }),
             ..Default::default()
         };
-        let joined = platform_join_config(&cfg);
+        let joined = platform_join_config(&cfg, ROLE_PAIR_GC_GO);
         assert_eq!(joined.ssid, cfg.ssid);
         assert_eq!(joined.pwd, cfg.pwd);
         assert_eq!(joined.auth_type, cfg.auth_type);
@@ -462,7 +563,7 @@ pub(super) mod tests {
             }),
             ..cfg
         };
-        assert_eq!(platform_join_config(&invalid).peer_ipv4, None);
+        assert_eq!(platform_join_config(&invalid, ROLE_PAIR_GC_GO).peer_ipv4, None);
     }
 
     #[test]

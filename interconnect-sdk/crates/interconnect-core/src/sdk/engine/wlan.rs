@@ -486,6 +486,8 @@ impl EngineInner {
                             );
                             let outcome = run_wlan_upgrade(WlanP2pUpgradeRun {
                                 peer_on_lan: upgrade.peer_on_lan,
+                                p2p_required_on_lan: upgrade.p2p_required_on_lan,
+                                wire_service: upgrade.wire_service,
                                 client,
                                 config: upgrade.config,
                                 local_id: upgrade.local_id,
@@ -499,6 +501,7 @@ impl EngineInner {
                                 keys: upgrade.keys,
                                 peer,
                                 request: upgrade.request,
+                                role_pair_type: upgrade.role_pair_type,
                             });
                             if let Err(error) = outcome {
                                 let elapsed_ms =

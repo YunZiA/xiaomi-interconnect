@@ -44,6 +44,7 @@ pub use crate::transport::p2p::{
     ChannelConcurrency, ChannelPlanRejectReason, ConnectionPath, EffectiveCompatibilityPolicy,
     InboundProtocolVerdict, NetworkProtectionGuard, OutboundRouteContext, P2pPolicy, P2pPreference,
     ProtectionVerdict, SharedPeerLinkGuard, TransferRateCoordinator, WifiChannelPlan,
+    ROLE_PAIR_GC_GO, ROLE_PAIR_STA_SOFT_AP,
     WifiCompatibilityRule,
 };
 pub use crate::netbus::session_registry::RoutePolicy;

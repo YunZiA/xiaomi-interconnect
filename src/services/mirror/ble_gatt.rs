@@ -89,6 +89,7 @@ pub enum MirrorBleNegotiatedEndpoint {
     /// 手机已建立 Wi-Fi Direct Group Owner，桌面端以客户端入组并续接投屏。
     P2p {
         p2p_config: WifiP2pConfig,
+        role_pair_type: i32,
         kcp_addr: SocketAddr,
         cast_local_id: u8,
         peer_logical_id: u8,
@@ -273,6 +274,11 @@ impl MirrorGattSession {
         let mut peer_logical_id = 0_u8;
         let cast_local_id: u8 = if open_mc_first { 2 } else { 1 };
         let mut cast_route_requested = !open_mc_first;
+        let mut negotiated_p2p_roles = initial_p2p_query
+            .as_ref()
+            .filter(|_| !open_mc_first)
+            .map(interconnect_core::sdk::P2pPolicy::client_role_pair_types_in_reply)
+            .unwrap_or_default();
         let start = Instant::now();
         let deadline = start + Duration::from_secs(18);
 
@@ -405,6 +411,10 @@ impl MirrorGattSession {
                         else {
                             bail!("局域网连接不可达，且当前策略不允许或不支持 Wi-Fi Direct (P2P) 投屏回退");
                         };
+                        negotiated_p2p_roles =
+                            interconnect_core::sdk::P2pPolicy::client_role_pair_types_in_reply(
+                                &cast_p2p_query,
+                            );
                         cast_route_requested = true;
                         if let Some(update_pkt) = &phys_update_packet {
                             let _ = self.write_payload(update_pkt).await;
@@ -462,58 +472,75 @@ impl MirrorGattSession {
 
                         if let Some(upg) = &inner.upgrade {
                             if let Some(avail) = &upg.server_available {
-                                anyhow::ensure!(
-                                    p2p.allow_client_join_for_service(&service_name, false),
-                                    "未授权的投屏客户端切网入组请求，请接入同一局域网后重试"
-                                );
-                                if let Some(srv_cfg) = &avail.server_config {
-                                    if let Some(p2p_cfg) = &srv_cfg.wifi_p2p_config {
-                                        let Some(resolved_peer_id) = validate_cast_p2p_offer_frame(
-                                            logi,
-                                            &inner,
-                                            is_mc_frame,
-                                            cast_local_id,
-                                            logi_conn_id_cast,
-                                            peer_logical_id,
-                                            auth_state.active_keys.is_some(),
-                                        )? else {
-                                            continue;
-                                        };
-                                        peer_logical_id = resolved_peer_id;
-                                        let remote_ip: IpAddr = p2p_cfg
-                                            .kcp_server
-                                            .as_ref()
-                                            .and_then(|k| k.ip_addr.trim().parse().ok())
-                                            .unwrap_or(IpAddr::V4(Ipv4Addr::new(192, 168, 49, 1)));
-                                        let remote_port = p2p_cfg
-                                            .kcp_server
-                                            .as_ref()
-                                            .map(|k| k.port as u16)
-                                            .filter(|&p| p > 0)
-                                            .unwrap_or(
-                                                crate::continuity::discovery::mdns::FIXED_INBOUND_KCP_PORT,
-                                            );
-                                        let kcp_addr = SocketAddr::new(remote_ip, remote_port);
-                                        info!(
-                                            %self.endpoint,
-                                            ssid = %p2p_cfg.ssid,
-                                            %kcp_addr,
-                                            channel = p2p_cfg.channel,
-                                            band_type = p2p_cfg.band_type,
-                                            auth_type = p2p_cfg.auth_type,
-                                            has_bssid = !p2p_cfg.mac_addr.trim().is_empty(),
-                                            "Phone created Wi-Fi Direct P2P Group Owner for MirrorCast!"
+                                if avail
+                                    .server_config
+                                    .as_ref()
+                                    .and_then(|srv_cfg| srv_cfg.wifi_p2p_config.as_ref())
+                                    .is_some()
+                                {
+                                    let Some(resolved_peer_id) = validate_cast_p2p_offer_frame(
+                                        logi,
+                                        &inner,
+                                        is_mc_frame,
+                                        cast_local_id,
+                                        logi_conn_id_cast,
+                                        peer_logical_id,
+                                        auth_state.active_keys.is_some(),
+                                    )? else {
+                                        continue;
+                                    };
+                                    let (p2p_cfg, role_pair_type) =
+                                        interconnect_core::sdk::P2pPolicy::extract_server_offer(
+                                            avail,
+                                        )?;
+                                    anyhow::ensure!(
+                                        negotiated_p2p_roles.contains(&role_pair_type),
+                                        "ServerAvailable 选择了未协商的 Wi-Fi 直连角色 {role_pair_type}"
+                                    );
+                                    anyhow::ensure!(
+                                        p2p.allow_client_join_for_service_with_role(
+                                            &service_name,
+                                            false,
+                                            role_pair_type,
+                                        ),
+                                        "未授权的投屏客户端切网入组请求，请接入同一局域网后重试"
+                                    );
+                                    peer_logical_id = resolved_peer_id;
+                                    let remote_ip: IpAddr = p2p_cfg
+                                        .kcp_server
+                                        .as_ref()
+                                        .and_then(|k| k.ip_addr.trim().parse().ok())
+                                        .unwrap_or(IpAddr::V4(Ipv4Addr::new(192, 168, 49, 1)));
+                                    let remote_port = p2p_cfg
+                                        .kcp_server
+                                        .as_ref()
+                                        .map(|k| k.port as u16)
+                                        .filter(|&p| p > 0)
+                                        .unwrap_or(
+                                            crate::continuity::discovery::mdns::FIXED_INBOUND_KCP_PORT,
                                         );
-                                        return Ok(MirrorBleNegotiatedEndpoint::P2p {
-                                            p2p_config: p2p_cfg.clone(),
-                                            kcp_addr,
-                                            cast_local_id,
-                                            peer_logical_id,
-                                            logi_conn_id_cast,
-                                            channel_client: channel,
-                                            learned_d2d,
-                                        });
-                                    }
+                                    let kcp_addr = SocketAddr::new(remote_ip, remote_port);
+                                    info!(
+                                        %self.endpoint,
+                                        ssid = %p2p_cfg.ssid,
+                                        %kcp_addr,
+                                        role_pair_type,
+                                        channel = p2p_cfg.channel,
+                                        band_type = p2p_cfg.band_type,
+                                        auth_type = p2p_cfg.auth_type,
+                                        has_bssid = !p2p_cfg.mac_addr.trim().is_empty(),
+                                        "Phone created Wi-Fi Direct P2P Group Owner for MirrorCast!"
+                                    );
+                                    return Ok(MirrorBleNegotiatedEndpoint::P2p {
+                                        p2p_config: p2p_cfg,
+                                        role_pair_type,
+                                        kcp_addr,
+                                        cast_local_id,
+                                        peer_logical_id,
+                                        logi_conn_id_cast,
+                                        channel_client: channel,
+                                        learned_d2d,
+                                    });
                                 }
                             }
                             if upg.frame_type == 5 {
@@ -586,6 +613,14 @@ impl MirrorGattSession {
                                         Some(peer_query),
                                         "",
                                     );
+                                negotiated_p2p_roles =
+                                    interconnect_core::sdk::P2pPolicy::client_role_pair_types_in_reply(
+                                        &reply_upg,
+                                    );
+                                anyhow::ensure!(
+                                    !negotiated_p2p_roles.is_empty(),
+                                    "手机与本机驱动没有可用的 Wi-Fi 直连角色交集"
+                                );
                                 let mut ack_inner =
                                     crate::continuity::netbus::routes::accepted_response_ack();
                                 ack_inner.upgrade = Some(reply_upg);
@@ -657,6 +692,10 @@ impl MirrorGattSession {
                                         else {
                                             bail!("当前策略不允许或不支持 Wi-Fi Direct (P2P) 投屏直连");
                                         };
+                                        negotiated_p2p_roles =
+                                            interconnect_core::sdk::P2pPolicy::client_role_pair_types_in_reply(
+                                                &query,
+                                            );
                                         build_cast_request_inner(&channel, &query)
                                     };
                                     auth_state.open_authenticated(self, route, &req_in).await?;
@@ -677,6 +716,10 @@ impl MirrorGattSession {
                                     else {
                                         bail!("局域网连接不可达，且当前策略不允许或不支持 Wi-Fi Direct (P2P) 投屏回退");
                                     };
+                                    negotiated_p2p_roles =
+                                        interconnect_core::sdk::P2pPolicy::client_role_pair_types_in_reply(
+                                            &cast_p2p_query,
+                                        );
                                     cast_route_requested = true;
                                     if let Some(update_pkt) = &phys_update_packet {
                                         let _ = self.write_payload(update_pkt).await;

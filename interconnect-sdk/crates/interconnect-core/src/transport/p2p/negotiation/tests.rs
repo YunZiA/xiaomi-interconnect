@@ -3,6 +3,9 @@ use crate::driver_api::{
     wifi_p2p::{P2pAssociation, P2pCapabilities, P2pJoinConfig, WifiConnectionState},
     StopToken,
 };
+use crate::wire::netbus_frame::{
+    LogiConnP2pRolePairInfo, LogiConnQueryP2pRolePairFrame, LogiConnServerQueryFrame,
+};
 use std::net::SocketAddr;
 use std::sync::Mutex;
 
@@ -26,6 +29,64 @@ impl WifiP2pDriver for MockDriver {
 
     fn join_group(&self, _: &P2pJoinConfig, _: StopToken) -> anyhow::Result<P2pAssociation> {
         anyhow::bail!("mock only tests negotiation")
+    }
+}
+
+struct SoftApRoleDriver;
+
+impl WifiP2pDriver for SoftApRoleDriver {
+    fn capabilities(&self) -> P2pCapabilities {
+        P2pCapabilities {
+            join_legacy_ap: true,
+            discover_group: true,
+            host_autonomous_go: false,
+        }
+    }
+
+    fn concurrency_capabilities(&self) -> WifiConcurrencyCapabilities {
+        WifiConcurrencyCapabilities {
+            sta_gc: CapabilityState::Advertised,
+            ..Default::default()
+        }
+    }
+
+    fn supports_role_pair_type(&self, role_pair_type: i32) -> bool {
+        matches!(role_pair_type, ROLE_PAIR_GC_GO | ROLE_PAIR_STA_SOFT_AP)
+    }
+
+    fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
+        Some(WifiInterfaceInfo {
+            state: WifiConnectionState::Connected,
+            ..Default::default()
+        })
+    }
+
+    fn join_group(&self, _: &P2pJoinConfig, _: StopToken) -> anyhow::Result<P2pAssociation> {
+        anyhow::bail!("mock only tests role action selection")
+    }
+}
+
+struct ConcurrentOnlyHost;
+
+impl crate::host_api::HostAdapter for ConcurrentOnlyHost {
+    fn snapshot(&self) -> crate::host_api::HostSnapshot {
+        unreachable!()
+    }
+
+    fn hardware_descriptor(&self) -> crate::domain::hardware::HardwareDescriptor {
+        unreachable!()
+    }
+
+    fn local_interfaces(&self) -> Vec<crate::host_api::LocalInterfaceInfo> {
+        Vec::new()
+    }
+
+    fn local_network_identity(&self) -> crate::host_api::LocalNetworkIdentity {
+        Default::default()
+    }
+
+    fn wifi_direct_mode(&self) -> WifiDirectMode {
+        WifiDirectMode::ConcurrentOnly
     }
 }
 
@@ -193,6 +254,7 @@ fn auto_keeps_wlan_for_clipboard_but_allows_mishare_p2p_on_lan() {
         // 已证实对端同网即不升级；本机 Wi-Fi 状态未知不应改变此规则。
         assert!(!policy.p2p_upgrade_allowed(true));
         assert!(policy.p2p_upgrade_allowed(false));
+        assert!(!policy.p2p_upgrade_allowed_for_service(false, true));
         assert!(policy.p2p_upgrade_allowed_for_service(true, true));
         assert!(policy.p2p_upgrade_allowed_for_service(true, false));
         policy.note_lan_peer_visible();
@@ -249,6 +311,47 @@ fn diagnostics_skip_frequency_probes_but_direct_negotiation_measures_the_channel
     let query = policy.build_p2p_upgrade_query_frame().server_query.unwrap();
     assert_eq!(query.client_config.unwrap().frequency, 5955);
     assert_eq!(driver.0.load(Ordering::Relaxed), 1);
+}
+
+/// role 4 即使具备并发 GC 能力也必须走传统 STA 入组，让驱动按 DHCP 获取地址。
+#[test]
+fn soft_ap_role_forces_legacy_sta_action() {
+    let policy = P2pPolicy::new(Arc::new(SoftApRoleDriver), P2pPreference::Auto);
+
+    assert_eq!(
+        policy.preferred_client_join_action_for_wire(true),
+        Some(P2pAction::JoinConcurrentGc)
+    );
+    assert_eq!(
+        policy.preferred_client_join_action_for_role(ROLE_PAIR_STA_SOFT_AP, true),
+        Some(P2pAction::JoinLegacySwitchSta)
+    );
+    // 旧帧没有角色字段时仍沿用 role 1 的并发优先策略。
+    assert_eq!(
+        policy.preferred_client_join_action_for_role(0, true),
+        Some(P2pAction::JoinConcurrentGc)
+    );
+
+    let query = LogiConnServerQueryFrame {
+        p2p_role_pair: Some(LogiConnQueryP2pRolePairFrame {
+            role_pairs: vec![LogiConnP2pRolePairInfo {
+                role_pair_type: ROLE_PAIR_STA_SOFT_AP,
+                can_be_server: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let constrained = policy.with_host(Arc::new(ConcurrentOnlyHost));
+    let reply = constrained.build_p2p_upgrade_reply_for_service(
+        "pcmanager:miNfcShare",
+        true,
+        Some(&query),
+        "",
+        true,
+    );
+    assert!(P2pPolicy::client_role_pair_types_in_reply(&reply).is_empty());
 }
 
 #[test]
@@ -449,9 +552,10 @@ fn policy_persists_history_via_host_and_tracks_shared_peer_leases() {
 }
 
 mod native_config_tests {
-    use super::super::p2p_client_upgrade_reply;
+    use super::super::{client_role_pair_intersection, p2p_client_upgrade_reply, P2pPolicy};
     use crate::wire::netbus_frame::{
-        ConnectMediumClientConfig, LogiConnQueryP2pRolePairFrame, LogiConnServerQueryFrame,
+        ConnectMediumClientConfig, LogiConnAvailableP2pRolePairFrame, LogiConnP2pRolePairInfo,
+        LogiConnQueryP2pRolePairFrame, LogiConnServerAvailableFrame, LogiConnServerQueryFrame,
     };
     use prost::Message;
 
@@ -589,6 +693,277 @@ mod native_config_tests {
             .unwrap()
             .role_pairs
             .is_empty());
+    }
+
+    #[test]
+    fn role_intersection_deduplicates_and_keeps_highest_peer_priority() {
+        let query = LogiConnServerQueryFrame {
+            p2p_role_pair: Some(LogiConnQueryP2pRolePairFrame {
+                role_pairs: vec![
+                    LogiConnP2pRolePairInfo {
+                        role_pair_type: 1,
+                        priority: 5,
+                        can_be_server: true,
+                        ..Default::default()
+                    },
+                    LogiConnP2pRolePairInfo {
+                        role_pair_type: 1,
+                        priority: 17,
+                        can_be_server: true,
+                        ..Default::default()
+                    },
+                    LogiConnP2pRolePairInfo {
+                        role_pair_type: 4,
+                        priority: 9,
+                        can_be_server: true,
+                        ..Default::default()
+                    },
+                    LogiConnP2pRolePairInfo {
+                        role_pair_type: 2,
+                        priority: 99,
+                        can_be_server: true,
+                        ..Default::default()
+                    },
+                    LogiConnP2pRolePairInfo {
+                        role_pair_type: 4,
+                        priority: 100,
+                        can_be_server: false,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            client_role_pair_intersection(Some(&query), &[1, 4]),
+            vec![(1, 17), (4, 9)]
+        );
+    }
+
+    #[test]
+    fn legacy_query_without_role_pairs_only_defaults_to_supported_gc_go() {
+        assert_eq!(
+            client_role_pair_intersection(None, &[4]),
+            Vec::<(i32, u32)>::new()
+        );
+        assert_eq!(client_role_pair_intersection(None, &[1, 4]), vec![(1, 0)]);
+    }
+
+    #[test]
+    fn local_go_requires_phone_client_role_when_role_pairs_are_explicit() {
+        let soft_ap_only = LogiConnServerQueryFrame {
+            p2p_role_pair: Some(LogiConnQueryP2pRolePairFrame {
+                role_pairs: vec![LogiConnP2pRolePairInfo {
+                    role_pair_type: 4,
+                    can_be_client: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!P2pPolicy::local_go_role_pair_available(Some(&soft_ap_only)));
+        assert!(P2pPolicy::local_go_role_pair_available(None));
+    }
+
+    #[test]
+    fn server_available_role_defaults_to_gc_go_and_rejects_unknown_role() {
+        let legacy = LogiConnServerAvailableFrame::default();
+        assert_eq!(P2pPolicy::selected_server_role_pair_type(&legacy).unwrap(), 1);
+
+        let soft_ap = LogiConnServerAvailableFrame {
+            p2p_role_pair: Some(LogiConnAvailableP2pRolePairFrame {
+                role_pair_info: Some(LogiConnP2pRolePairInfo {
+                    role_pair_type: 4,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(P2pPolicy::selected_server_role_pair_type(&soft_ap).unwrap(), 4);
+
+        let missing_info = LogiConnServerAvailableFrame {
+            p2p_role_pair: Some(LogiConnAvailableP2pRolePairFrame::default()),
+            ..Default::default()
+        };
+        assert!(P2pPolicy::selected_server_role_pair_type(&missing_info).is_err());
+
+        let unknown = LogiConnServerAvailableFrame {
+            p2p_role_pair: Some(LogiConnAvailableP2pRolePairFrame {
+                role_pair_info: Some(LogiConnP2pRolePairInfo {
+                    role_pair_type: 99,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(P2pPolicy::selected_server_role_pair_type(&unknown).is_err());
+    }
+
+    #[test]
+    fn extract_server_offer_reads_role_and_falls_back_to_outer_kcp_config() {
+        use super::super::ROLE_PAIR_STA_SOFT_AP;
+        use crate::wire::netbus_frame::{ConnectMediumServerConfig, KcpConfig, WifiP2pConfig};
+
+        let offer = LogiConnServerAvailableFrame {
+            server_config: Some(ConnectMediumServerConfig {
+                kcp_config: Some(KcpConfig {
+                    ip_addr: "198.51.100.1".into(),
+                    port: 52117,
+                }),
+                wifi_p2p_config: Some(WifiP2pConfig {
+                    ssid: "DIRECT-fixture-softap".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            p2p_role_pair: Some(LogiConnAvailableP2pRolePairFrame {
+                role_pair_info: Some(LogiConnP2pRolePairInfo {
+                    role_pair_type: ROLE_PAIR_STA_SOFT_AP,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (cfg, role) = P2pPolicy::extract_server_offer(&offer).unwrap();
+        assert_eq!(role, ROLE_PAIR_STA_SOFT_AP);
+        assert_eq!(cfg.kcp_server.unwrap().ip_addr, "198.51.100.1");
+
+        let missing_p2p = LogiConnServerAvailableFrame {
+            server_config: Some(ConnectMediumServerConfig::default()),
+            ..Default::default()
+        };
+        assert!(P2pPolicy::extract_server_offer(&missing_p2p).is_err());
+
+        let unknown_role = LogiConnServerAvailableFrame {
+            p2p_role_pair: Some(LogiConnAvailableP2pRolePairFrame {
+                role_pair_info: Some(LogiConnP2pRolePairInfo {
+                    role_pair_type: 99,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..offer
+        };
+        assert!(P2pPolicy::extract_server_offer(&unknown_role).is_err());
+    }
+
+    #[test]
+    fn allow_client_join_for_service_with_role_rejects_soft_ap_under_concurrent_only() {
+        use super::super::{P2pPreference, ROLE_PAIR_GC_GO, ROLE_PAIR_STA_SOFT_AP};
+        use crate::domain::peer::ShortDeviceId;
+        use crate::driver_api::{
+            wifi_p2p::{
+                CapabilityState, P2pAction, P2pAssociation, P2pCapabilities, P2pJoinConfig,
+                WifiConcurrencyCapabilities, WifiConnectionState, WifiDirectMode,
+                WifiInterfaceInfo, WifiP2pDriver,
+            },
+            StopToken,
+        };
+        use crate::host_api::{
+            HostAdapter, HostSnapshot, LocalCapabilities, LocalDeviceDescriptor,
+            LocalNetworkIdentity,
+        };
+        use crate::identity::profile::HardwareDescriptor;
+        use std::sync::Arc;
+
+        struct ConcurrentStaGcDriver;
+        impl WifiP2pDriver for ConcurrentStaGcDriver {
+            fn capabilities(&self) -> P2pCapabilities {
+                P2pCapabilities {
+                    join_legacy_ap: true,
+                    discover_group: true,
+                    host_autonomous_go: false,
+                }
+            }
+            fn concurrency_capabilities(&self) -> WifiConcurrencyCapabilities {
+                WifiConcurrencyCapabilities {
+                    sta_gc: CapabilityState::Verified,
+                    ..Default::default()
+                }
+            }
+            fn supports_role_pair_type(&self, role_pair_type: i32) -> bool {
+                matches!(role_pair_type, ROLE_PAIR_GC_GO | ROLE_PAIR_STA_SOFT_AP)
+            }
+            fn switches_primary_wifi_for(&self, action: P2pAction) -> bool {
+                action == P2pAction::JoinLegacySwitchSta
+            }
+            fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
+                Some(WifiInterfaceInfo {
+                    state: WifiConnectionState::Connected,
+                    frequency_mhz: 5180,
+                    ..Default::default()
+                })
+            }
+            fn join_group(&self, _: &P2pJoinConfig, _: StopToken) -> anyhow::Result<P2pAssociation> {
+                anyhow::bail!("测试仅验证策略裁决")
+            }
+        }
+
+        struct ConcurrentOnlyHost;
+        impl HostAdapter for ConcurrentOnlyHost {
+            fn snapshot(&self) -> HostSnapshot {
+                HostSnapshot {
+                    revision: 1,
+                    identity_revision: 1,
+                    local_device: LocalDeviceDescriptor {
+                        device_id: "fixture-device".into(),
+                        device_name: "测试电脑".into(),
+                        device_type: 4,
+                        local_ble_short_id: ShortDeviceId::from_bytes([1, 2, 3, 4]),
+                        model_name: "测试型号".into(),
+                        capabilities: LocalCapabilities {
+                            business_services: Vec::new(),
+                            mdns_extensions: Vec::new(),
+                        },
+                    },
+                    account: None,
+                }
+            }
+            fn hardware_descriptor(&self) -> HardwareDescriptor {
+                HardwareDescriptor::from([
+                    "fixture".into(),
+                    "fixture".into(),
+                    "fixture".into(),
+                    "fixture".into(),
+                ])
+            }
+            fn local_interfaces(&self) -> Vec<crate::host_api::LocalInterfaceInfo> {
+                Vec::new()
+            }
+            fn local_network_identity(&self) -> LocalNetworkIdentity {
+                LocalNetworkIdentity::default()
+            }
+            fn wifi_direct_mode(&self) -> WifiDirectMode {
+                WifiDirectMode::ConcurrentOnly
+            }
+            fn allow_p2p_action_with_impact(
+                &self,
+                _service: &str,
+                _peer_on_lan: bool,
+                _action: P2pAction,
+                switches_primary_wifi: bool,
+            ) -> bool {
+                !switches_primary_wifi
+            }
+        }
+
+        let policy = P2pPolicy::new(Arc::new(ConcurrentStaGcDriver), P2pPreference::Auto)
+            .with_host(Arc::new(ConcurrentOnlyHost));
+        assert!(policy.allow_client_join_for_service_with_role(
+            "com.miui.mishare.connectivity:miLyraShareTransfer",
+            false,
+            ROLE_PAIR_GC_GO,
+        ));
+        assert!(!policy.allow_client_join_for_service_with_role(
+            "com.miui.mishare.connectivity:miLyraShareTransfer",
+            false,
+            ROLE_PAIR_STA_SOFT_AP,
+        ));
     }
 
     #[test]

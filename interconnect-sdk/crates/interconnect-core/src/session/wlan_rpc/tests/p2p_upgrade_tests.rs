@@ -638,6 +638,8 @@ fn two_stage_pcmanager_mishare_upgrades_over_p2p_with_channel_user_info_and_nfc_
         );
         run_wlan_upgrade(WlanP2pUpgradeRun {
             peer_on_lan: handoff.peer_on_lan,
+            p2p_required_on_lan: false,
+            wire_service: PCMANAGER_MISHARE.into(),
             client: p2p_client,
             config: handoff.config,
             local_id: handoff.local_id,
@@ -651,6 +653,7 @@ fn two_stage_pcmanager_mishare_upgrades_over_p2p_with_channel_user_info_and_nfc_
             keys: handoff.keys,
             peer: server_auth.peer_identity().unwrap(),
             request: handoff.request,
+            role_pair_type: 1,
         })
         .unwrap();
         p2p_go.join().unwrap();
@@ -1601,6 +1604,8 @@ fn autonomous_go_failure_and_apipa_fall_back_to_client_mode_transfer() {
         );
         run_wlan_upgrade(WlanP2pUpgradeRun {
             peer_on_lan: handoff.peer_on_lan,
+            p2p_required_on_lan: false,
+            wire_service: PCMANAGER_MISHARE.into(),
             client: p2p_client,
             config: handoff.config,
             local_id: handoff.local_id,
@@ -1614,6 +1619,7 @@ fn autonomous_go_failure_and_apipa_fall_back_to_client_mode_transfer() {
             keys: handoff.keys,
             peer: server_auth.peer_identity().unwrap(),
             request: handoff.request,
+            role_pair_type: 1,
         })
         .unwrap();
         p2p_go.join().unwrap();
@@ -2327,6 +2333,304 @@ fn local_p2p_go_failure_respects_switch_policy_and_never_sends_unauthorized_clie
                     .receive_message(Duration::from_millis(120))
                     .is_err(),
                 "禁止切网时绝不能回发 can_be_client = true 诱发手机 15 秒等待黑洞"
+            );
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
+#[test]
+fn macbook_inbound_nfc_soft_ap_upgrade_obeys_wifi_direct_mode_and_fails_fast() {
+    use crate::driver_api::wifi_p2p::{
+        P2pAction, WifiDirectMode, ROLE_PAIR_GC_GO, ROLE_PAIR_STA_SOFT_AP,
+    };
+    use crate::wire::netbus_frame::LogiConnP2pRolePairInfo;
+
+    const PCMANAGER_NFC_SHARE: &str = "pcmanager:miNfcShare";
+
+    struct SoftApOnlyDriver;
+    impl WifiP2pDriver for SoftApOnlyDriver {
+        fn capabilities(&self) -> P2pCapabilities {
+            P2pCapabilities {
+                join_legacy_ap: true,
+                discover_group: false,
+                host_autonomous_go: false,
+            }
+        }
+
+        fn supports_role_pair_type(&self, role_pair_type: i32) -> bool {
+            matches!(role_pair_type, ROLE_PAIR_GC_GO | ROLE_PAIR_STA_SOFT_AP)
+        }
+
+        fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
+            Some(WifiInterfaceInfo {
+                state: WifiConnectionState::Connected,
+                mac_addr: "02:00:00:00:00:09".into(),
+                frequency_mhz: 5180,
+                interface: Some(NetworkInterfaceId("wlan0".into())),
+            })
+        }
+
+        fn join_group(&self, _: &P2pJoinConfig, _: StopToken) -> Result<P2pAssociation> {
+            anyhow::bail!("测试仅验证信令裁决，不执行物理入组")
+        }
+    }
+
+    struct MacBookHost {
+        mode: WifiDirectMode,
+    }
+    impl HostAdapter for MacBookHost {
+        fn snapshot(&self) -> HostSnapshot {
+            let mut snap = MockLanHost {
+                interfaces: Vec::new(),
+            }
+            .snapshot();
+            snap.local_device.device_type = 14;
+            snap
+        }
+
+        fn hardware_descriptor(&self) -> HardwareDescriptor {
+            MockLanHost {
+                interfaces: Vec::new(),
+            }
+            .hardware_descriptor()
+        }
+
+        fn local_interfaces(&self) -> Vec<LocalInterfaceInfo> {
+            vec![LocalInterfaceInfo {
+                name: "wlan0".into(),
+                address: Ipv4Addr::new(127, 0, 0, 1),
+                netmask: Ipv4Addr::new(255, 0, 0, 0),
+                running: true,
+                point_to_point: false,
+            }]
+        }
+
+        fn local_network_identity(&self) -> LocalNetworkIdentity {
+            LocalNetworkIdentity::default()
+        }
+
+        fn wifi_direct_mode(&self) -> WifiDirectMode {
+            self.mode
+        }
+
+        fn allow_p2p_action(&self, _service: &str, _peer_on_lan: bool, action: P2pAction) -> bool {
+            match self.mode {
+                WifiDirectMode::LanOnly => false,
+                WifiDirectMode::ConcurrentOnly => matches!(
+                    action,
+                    P2pAction::HostAutonomousGo | P2pAction::JoinConcurrentGc
+                ),
+                WifiDirectMode::AllowSwitch => true,
+            }
+        }
+    }
+
+    let macbook_registry = || {
+        let registry = ServiceRegistry::default();
+        registry
+            .register_rpc(
+                ServiceSpec {
+                    canonical_name: MISHARE_CANONICAL.into(),
+                    aliases: vec![
+                        "miLyraShareTransfer".into(),
+                        "miShareBasic".into(),
+                        "miNfcShare".into(),
+                    ],
+                    capability_mask: 0,
+                    profile: ChannelProfile {
+                        trust_policy: TrustPolicy::Authenticated,
+                        medium_policy: MediumPolicy::Any,
+                        idle_timeout: Duration::from_secs(30),
+                    },
+                    mdns_extensions: Vec::new(),
+                },
+                Arc::new(FixtureHandler),
+            )
+            .unwrap();
+        registry
+            .set_wlan_profile(
+                MISHARE_CANONICAL,
+                WlanChannelProfile {
+                    app_id: Some("com.xiaomi.hyperConnect".into()),
+                    platform_type: 5,
+                    allowed_wire_services: vec![
+                        MISHARE_CANONICAL.into(),
+                        NATIVE_MISHARE.into(),
+                        PCMANAGER_NFC_SHARE.into(),
+                    ],
+                    p2p_required_wire_services: vec![PCMANAGER_NFC_SHARE.into()],
+                    allowed_wire_trust_levels: vec![0x10, 0x28, 0x30],
+                    default_wire_trust: 0x30,
+                    wire_timeout_ms: 15_000,
+                    further_confirm: false,
+                    compatible_socket_response: true,
+                    accept_p2p_upgrade_fallback: false,
+                    allow_p2p_upgrade: true,
+                    lan_fallback_wire_service: None,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        registry
+    };
+
+    let soft_ap_query = LogiConnUpgradeFrame {
+        frame_type: 2,
+        server_available: None,
+        server_query: Some(LogiConnServerQueryFrame {
+            client_config: Some(ConnectMediumClientConfig {
+                medium_type: P2P_MEDIUM_TYPE,
+                frequency: 5180,
+                ..Default::default()
+            }),
+            can_be_server: true,
+            can_be_client: Some(true),
+            role_select_type: 1,
+            p2p_role_pair: Some(LogiConnQueryP2pRolePairFrame {
+                medium_type: P2P_MEDIUM_TYPE,
+                sub_medium_type: P2P_MEDIUM_TYPE,
+                role_pairs: vec![LogiConnP2pRolePairInfo {
+                    role_pair_type: ROLE_PAIR_STA_SOFT_AP,
+                    priority: 50,
+                    can_be_client: false,
+                    can_be_server: true,
+                    client_network_card_type: 0,
+                    client_link_trans_mode: 1,
+                    server_network_card_type: 0,
+                    server_link_trans_mode: 1,
+                }],
+            }),
+        }),
+        client_introduction: None,
+        client_introduction_ack: None,
+    };
+
+    for (mode, expect_upgrade_reply) in [
+        (WifiDirectMode::AllowSwitch, true),
+        (WifiDirectMode::ConcurrentOnly, false),
+        (WifiDirectMode::LanOnly, false),
+    ] {
+        let host: Arc<dyn HostAdapter> = Arc::new(MacBookHost { mode });
+        let p2p = Arc::new(
+            P2pPolicy::new(Arc::new(SoftApOnlyDriver), P2pPreference::Auto).with_host(host.clone()),
+        );
+        let (root, server_identity, client_identity, mut server_auth, mut client_auth, mut router) =
+            setup_wlan_pair(p2p, host);
+        let registry = macbook_registry();
+        let stop = StopToken::default();
+        let mut server_info = local_info(&server_identity);
+        server_info.ip = "192.0.2.10".into();
+        server_info.kcp_port = 52117;
+        server_info.device_type = 14;
+
+        let [conn_id] = test_subroute_conn_ids(&client_auth, 77_401);
+        let [client_local_id] = test_subroute_local_ids(&client_auth);
+        let sync = sync_info_inner_frame(LogiConnSyncInfoFrame {
+            timeout: 15_000,
+            trust_level: 0x30,
+            device_key: server_auth.key_indices().0,
+            service_name: PCMANAGER_NFC_SHARE.into(),
+            uid_feature: Some(UidFeatureInfo::for_account_uid(&client_identity.uid).unwrap()),
+            ..Default::default()
+        });
+        let sync_outer =
+            encode_protocol_miconnect_frame(client_local_id, 0, conn_id, &sync, None).unwrap();
+        send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &sync_outer).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !router.routes.contains_key(&conn_id) {
+            router
+                .poll(
+                    &mut server_auth,
+                    &server_identity.uid,
+                    &server_info,
+                    &registry,
+                    Vec::new(),
+                    &stop,
+                )
+                .unwrap();
+            assert!(Instant::now() < deadline, "等待 SyncInfo 受理超时");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let reciprocal = recv_logical(&mut client_auth);
+        let server_local_id = u8::try_from(reciprocal.local_id).unwrap();
+
+        let mut req_inner = request_inner_frame(LogiConnRequestFrame {
+            further_confirm: true,
+            service_name: PCMANAGER_NFC_SHARE.into(),
+            private_data: Vec::new(),
+            trust_level: 0x30,
+            timeout: 15_000,
+            request_conn_type: P2P_MEDIUM_TYPE,
+            field7_enabled: true,
+            options: Vec::new(),
+        });
+        req_inner.upgrade = Some(soft_ap_query.clone());
+        let req_outer = encode_protocol_miconnect_frame(
+            client_local_id,
+            server_local_id,
+            conn_id,
+            &req_inner,
+            Some(client_auth.keys()),
+        )
+        .unwrap();
+        send_packet(&mut client_auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &req_outer).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            router
+                .poll(
+                    &mut server_auth,
+                    &server_identity.uid,
+                    &server_info,
+                    &registry,
+                    Vec::new(),
+                    &stop,
+                )
+                .unwrap();
+            let stage = router.routes.get(&conn_id).map(|r| stage_name(&r.stage));
+            if expect_upgrade_reply {
+                if stage == Some("AwaitingP2pServerAvailable") {
+                    break;
+                }
+            } else if stage.is_none() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "等待 MacBook NFC 协商裁决超时 (mode={mode:?}, stage={stage:?})"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        if expect_upgrade_reply {
+            let reply_frame = recv_logical(&mut client_auth);
+            let inner =
+                decode_protocol_logical_frame(&reply_frame, Some(client_auth.keys())).unwrap();
+            assert!(matches!(inner.frame, Some(Frame::Response(ref r)) if r.status == 0));
+            let upgrade = inner
+                .upgrade
+                .expect("允许切网时 MacBook 应对 pcmanager:miNfcShare 返回升级应答");
+            assert_eq!(
+                P2pPolicy::client_role_pair_types_in_reply(&upgrade),
+                vec![ROLE_PAIR_STA_SOFT_AP]
+            );
+            assert!(upgrade
+                .server_query
+                .as_ref()
+                .is_some_and(LogiConnServerQueryFrame::can_be_client_enabled));
+        } else {
+            assert!(
+                !router.routes.contains_key(&conn_id),
+                "非切网模式（{mode:?}）下 MacBook NFC 必须立即丢弃子路由"
+            );
+            assert!(
+                client_auth
+                    .transport()
+                    .receive_message(Duration::from_millis(120))
+                    .is_err(),
+                "非切网模式（{mode:?}）下绝不能回发 upgrade=None 的成功应答诱发 15 秒黑洞"
             );
         }
         let _ = std::fs::remove_dir_all(root);

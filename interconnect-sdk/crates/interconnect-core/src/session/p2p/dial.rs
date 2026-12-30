@@ -5,7 +5,7 @@ use super::{P2pDataChannel, PreparedOutboundLocalGo};
 use crate::driver_api::wifi_p2p::{P2pAction, P2pAssociation};
 use crate::transport::p2p::{
     connect_control_session_from, encode_physical_open, encode_physical_sync, P2pPhysicalInfo,
-    P2pPolicy, P2P_MEDIUM_TYPE,
+    P2pPolicy, P2P_MEDIUM_TYPE, ROLE_PAIR_GC_GO,
 };
 use crate::{
     auth::d2d_cipher::DirectionalD2dKeys,
@@ -276,6 +276,21 @@ impl P2pDial<'_> {
         endpoint: SocketAddr,
         stop: &StopToken,
         check: impl Fn() -> Result<()>,
+        learned: impl FnMut(([u8; 32], u32)) -> Result<()>,
+    ) -> Result<P2pDataChannel> {
+        self.connect_with_role(policy, config, ROLE_PAIR_GC_GO, endpoint, stop, check, learned)
+    }
+
+    /// 按已协商出的直连角色同步入组并完成端口与数据协商。
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_with_role(
+        &self,
+        policy: &P2pPolicy,
+        config: &WifiP2pConfig,
+        role_pair_type: i32,
+        endpoint: SocketAddr,
+        stop: &StopToken,
+        check: impl Fn() -> Result<()>,
         mut learned: impl FnMut(([u8; 32], u32)) -> Result<()>,
     ) -> Result<P2pDataChannel> {
         stop.check()?;
@@ -292,14 +307,26 @@ impl P2pDial<'_> {
             ensure!(local != 0 && id != 0, "P2P 续接缺少 BLE 路由地址");
         }
         ensure!(policy.p2p_upgrade_allowed(false), "Wi-Fi Direct 升级不可用");
+        let role_pair_type = (role_pair_type != 0)
+            .then_some(role_pair_type)
+            .unwrap_or(ROLE_PAIR_GC_GO);
         let action = policy
-            .preferred_client_join_action()
-            .unwrap_or(P2pAction::JoinLegacySwitchSta);
+            .preferred_client_join_action_for_role(role_pair_type, false)
+            .ok_or_else(|| {
+                anyhow::anyhow!("本机没有可执行协商角色 {role_pair_type} 的 Wi-Fi 直连入组动作")
+            })?;
         let mut protection = policy.begin_network_protection_for(action);
         policy.require_lan_baseline(&protection)?;
         let mut user_switched_wifi = false;
         let _handshake = policy.begin_p2p_handshake();
-        let association = policy.join_for_service(&self.request.service_name, false, config, &session_stop, &check)?;
+        let association = policy.join_for_service_with_role(
+            &self.request.service_name,
+            false,
+            config,
+            role_pair_type,
+            &session_stop,
+            &check,
+        )?;
         check()?;
         check_network_protection(policy, &mut protection, action, &mut user_switched_wifi)?;
         let mut auth =

@@ -83,7 +83,7 @@ pub(super) fn validate_root_request_with_mode(
         })?;
     if request.service_name != MESSAGE_CENTER_SYNC_SERVICE {
         let profile = registry
-            .and_then(|registry| registry.wlan_profile(&request.service_name))
+            .and_then(|registry| registry.wlan_wire_profile(&request.service_name))
             .ok_or_else(|| {
                 HandshakeError::local_gate(
                     HandshakeErrorKind::NotSupported,

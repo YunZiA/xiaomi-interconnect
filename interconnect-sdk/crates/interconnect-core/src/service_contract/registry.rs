@@ -44,6 +44,9 @@ pub struct WlanChannelProfile {
     /// 只允许这些完整的 WLAN 线路服务名。空列表沿用注册表的别名匹配。
     /// 规范名称仍用于内部路由和租约，不能替代对端报文中的完整名称。
     pub allowed_wire_services: Vec<String>,
+    /// 在同一局域网内仍必须走 Wi-Fi Direct 的完整线路服务名。
+    /// 空列表表示同网优先沿用 WLAN，由调用方的直连偏好决定是否升级。
+    pub p2p_required_wire_services: Vec<String>,
     pub allowed_wire_trust_levels: Vec<u32>,
     pub default_wire_trust: u32,
     /// 线路 SyncInfo/Request 的回传超时值（毫秒），不改变本地协商资源上限。
@@ -77,6 +80,7 @@ impl Default for WlanChannelProfile {
             platform_type: 1,
             proxy_conn_type: 2,
             allowed_wire_services: Vec::new(),
+            p2p_required_wire_services: Vec::new(),
             allowed_wire_trust_levels: vec![0x10],
             default_wire_trust: 0x10,
             wire_timeout_ms: 10_000,
@@ -96,6 +100,16 @@ impl Default for WlanChannelProfile {
 impl WlanChannelProfile {
     pub(crate) fn permits_wire_service(&self, service: &str) -> bool {
         self.allowed_wire_services.is_empty() || self.allowed_wire_services.iter().any(|name| name == service)
+    }
+
+    /// 返回当前完整线路是否要求同网也优先完成 Wi-Fi Direct 升级。
+    pub(crate) fn requires_p2p_on_lan(&self, service: &str) -> bool {
+        self.p2p_required_wire_services.iter().any(|name| name == service)
+    }
+
+    /// 返回当前完整线路是否允许承载 P2P `ServerQuery` 升级请求（显式开启降级回退或同网必需 P2P）。
+    pub(crate) fn accepts_p2p_upgrade_request(&self, service: &str) -> bool {
+        self.accept_p2p_upgrade_fallback || self.requires_p2p_on_lan(service)
     }
 
     pub(crate) fn wire_trust(&self, requested: Option<u32>) -> Result<u32> {
@@ -287,6 +301,9 @@ impl ServiceRegistry {
         };
         ensure!(profile.allowed_wire_services.iter().all(|wire| registered_wire_name(wire)),
             "WLAN 线路名必须是当前服务已注册的完整名称");
+        ensure!(profile.p2p_required_wire_services.iter().all(|wire| {
+            registered_wire_name(wire) && profile.permits_wire_service(wire)
+        }), "同网必需 P2P 线路名必须是当前服务允许的完整名称");
         ensure!(profile.allowed_wire_trust_levels.iter().all(|trust| matches!(trust, 0x10 | 0x28 | 0x30)),
             "不支持的 WLAN 线路信任值");
         profile.wire_trust(None)?;

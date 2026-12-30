@@ -56,6 +56,8 @@ pub struct AuthenticatedWlan {
     direct_request: Option<LogiConnRequestFrame>,
     accepted_mc_quick_request: Option<LogiConnRequestFrame>,
     direct_request_p2p_upgrading: bool,
+    /// 直接业务根已经回发给手机的客户端角色集合，须跨认证入口保留到 ServerAvailable 到达。
+    direct_request_p2p_roles: Vec<i32>,
     pending: VecDeque<Vec<u8>>,
     /// 回环测试只替换同网判定所见的本机与对端 IP，实际收发仍走已认证的 KCP 连接。
     #[cfg(test)]
@@ -85,6 +87,7 @@ impl AuthenticatedWlan {
         self.accepted_mc_quick_request.as_ref()
     }
     pub(crate) fn direct_request_p2p_upgrading(&self) -> bool { self.direct_request_p2p_upgrading }
+    pub(crate) fn direct_request_p2p_roles(&self) -> &[i32] { &self.direct_request_p2p_roles }
     pub fn key_indices(&self) -> (u32, u32) { self.key_indices }
     pub fn transport(&mut self) -> &mut XiaomiKcpSession { &mut self.session }
 
@@ -346,6 +349,7 @@ fn connect_with_bootstrap(
                 direct_request: None,
                 accepted_mc_quick_request: None,
                 direct_request_p2p_upgrading: false,
+                direct_request_p2p_roles: Vec::new(),
                 pending,
                 #[cfg(test)]
                 test_lan_ips: None,
@@ -372,6 +376,7 @@ fn connect_with_bootstrap(
                 direct_request: None,
                 accepted_mc_quick_request: None,
                 direct_request_p2p_upgrading: false,
+                direct_request_p2p_roles: Vec::new(),
                 pending,
                 #[cfg(test)]
                 test_lan_ips: None,
@@ -584,6 +589,7 @@ fn accept_authenticated_inner(
             }
             let accepted_request = authenticated.pending_request.take();
             let mut direct_request_p2p_upgrading = false;
+            let mut direct_request_p2p_roles = Vec::new();
             if let Some(request) = accepted_request.as_ref() {
                 if wire.0 == MESSAGE_CENTER_SYNC_SERVICE {
                     if !message_center_sync_matches_request(wire.1, wire.2, request) {
@@ -608,24 +614,42 @@ fn accept_authenticated_inner(
                         )
                         .into());
                     }
-                    let upgrade_reply = registry
-                        .and_then(|reg| reg.wlan_profile(&request.service_name))
-                        .filter(|profile| profile.allow_p2p_upgrade)
-                        .and_then(|_| {
-                            let query = root_upgrade.as_ref().and_then(|u| u.server_query.as_ref());
-                            let needs_p2p = request.request_conn_type
-                                == crate::transport::p2p::P2P_MEDIUM_TYPE
-                                || query.is_some();
-                            p2p.p2p_query_response_for_named_service(
-                                &request.service_name,
-                                true,
-                                needs_p2p,
-                                query,
-                                "",
-                                peer_on_lan,
-                            )
-                        });
+                    let profile = registry
+                        .and_then(|reg| reg.wlan_wire_profile(&request.service_name))
+                        .context("直接业务根缺少 WLAN 线路配置")?;
+                    let query = root_upgrade.as_ref().and_then(|u| u.server_query.as_ref());
+                    let needs_p2p = request.request_conn_type
+                        == crate::transport::p2p::P2P_MEDIUM_TYPE
+                        || query.is_some();
+                    let upgrade_reply = profile.allow_p2p_upgrade.then(|| {
+                        p2p.p2p_query_response_for_named_service(
+                            &request.service_name,
+                            profile.requires_p2p_on_lan(&request.service_name),
+                            needs_p2p,
+                            query,
+                            "",
+                            peer_on_lan,
+                        )
+                    }).flatten();
+                    let no_role_intersection = needs_p2p && !p2p.client_role_pair_available(query);
+                    if needs_p2p
+                        && upgrade_reply.is_none()
+                        && (no_role_intersection
+                            || !profile.accept_p2p_upgrade_fallback
+                            || profile.requires_p2p_on_lan(&request.service_name)
+                            || !p2p.p2p_supported())
+                    {
+                        return Err(HandshakeError::local_gate(
+                            HandshakeErrorKind::NotSupported,
+                            HandshakeRejectStage::RequestParamsMismatch,
+                            "直接业务根 P2P 协商没有可用角色，拒绝发送 upgrade=None",
+                        )
+                        .into());
+                    }
                     direct_request_p2p_upgrading = upgrade_reply.is_some();
+                    if let Some(upgrade) = upgrade_reply.as_ref() {
+                        direct_request_p2p_roles = P2pPolicy::client_role_pair_types_in_reply(upgrade);
+                    }
                     direct_request::validate_root_request_with_mode(
                         request,
                         &root_upgrade,
@@ -658,6 +682,7 @@ fn accept_authenticated_inner(
                 direct_request: if direct { accepted_request } else { None },
                 accepted_mc_quick_request,
                 direct_request_p2p_upgrading,
+                direct_request_p2p_roles,
                 pending,
                 #[cfg(test)]
                 test_lan_ips: None,

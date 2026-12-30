@@ -248,6 +248,8 @@ pub(crate) fn run_wlan_server_upgrade(mut run: WlanP2pServerUpgradeRun) -> anyho
         upgrade: Upgrade {
             client: run.client,
             config: WifiP2pConfig::default(),
+            p2p_required_on_lan: false,
+            wire_service: run.request.service_name.clone(),
             local_id: run.local_id,
             peer_id: run.peer_id,
             id: run.id,
@@ -259,6 +261,7 @@ pub(crate) fn run_wlan_server_upgrade(mut run: WlanP2pServerUpgradeRun) -> anyho
             keys: run.keys,
             peer: Some(run.peer),
             request: run.request,
+            role_pair_type: 1,
         },
         listener: run.listener,
         _go_guard: run.go_guard,

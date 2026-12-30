@@ -1384,6 +1384,7 @@ fn hyperos_outbound_empty_reciprocal_service_and_plain_v2_port_response_succeed(
             wire_timeout_ms: 10_000,
             compatible_socket_response: true,
             accept_p2p_upgrade_fallback: false,
+            p2p_roles: Vec::new(),
             keys: auth.keys().clone(),
             request: None,
             used_fallback_auth: false,
@@ -1414,6 +1415,7 @@ fn hyperos_outbound_empty_reciprocal_service_and_plain_v2_port_response_succeed(
             wire_timeout_ms: 10_000,
             compatible_socket_response: true,
             accept_p2p_upgrade_fallback: false,
+            p2p_roles: Vec::new(),
             keys: auth.keys().clone(),
             request: None,
             used_fallback_auth: false,
@@ -1842,6 +1844,41 @@ fn route_request_params_allow_zero_conn_type_on_authenticated_wlan_and_reject_bl
     assert!(!is_accepted_route_request_params(&ble_request, &None, &profile, false));
     profile.accept_p2p_upgrade_fallback = false;
     assert!(!is_accepted_route_request_params(&ble_request, &None, &profile, false));
+}
+
+#[test]
+fn p2p_required_wire_service_admits_p2p_query_without_widening_sibling_lan_routes() {
+    use crate::wire::netbus_frame::{LogiConnServerQueryFrame, LogiConnUpgradeFrame};
+
+    let nfc = "pcmanager:miNfcShare";
+    let normal = "com.miui.mishare.connectivity:miLyraShareTransfer";
+    let profile = crate::sdk::WlanChannelProfile {
+        allowed_wire_services: vec![normal.into(), nfc.into()],
+        p2p_required_wire_services: vec![nfc.into()],
+        accept_p2p_upgrade_fallback: false,
+        ..Default::default()
+    };
+    let query = Some(LogiConnUpgradeFrame {
+        frame_type: 2,
+        server_query: Some(LogiConnServerQueryFrame::default()),
+        ..Default::default()
+    });
+    let nfc_request = LogiConnRequestFrame {
+        service_name: nfc.into(),
+        request_conn_type: crate::transport::p2p::P2P_MEDIUM_TYPE,
+        field7_enabled: true,
+        ..Default::default()
+    };
+    let normal_p2p_request = LogiConnRequestFrame {
+        service_name: normal.into(),
+        request_conn_type: crate::transport::p2p::P2P_MEDIUM_TYPE,
+        field7_enabled: true,
+        ..Default::default()
+    };
+    assert!(is_accepted_route_request_params(&nfc_request, &query, &profile, false));
+    assert!(is_accepted_route_request_params(&nfc_request, &query, &profile, true));
+    assert!(!is_accepted_route_request_params(&normal_p2p_request, &query, &profile, false));
+    assert!(!is_accepted_route_request_params(&normal_p2p_request, &query, &profile, true));
 }
 
 #[test]

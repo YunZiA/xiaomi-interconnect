@@ -49,6 +49,7 @@ const LAN_MEDIA: u32 = netbus_medium::WIFI_LAN
 /// 已在已认证 WLAN 子路由完成 `ServerQuery` / `ServerAvailable` 协商、待交给 SDK P2P 升级工作者的任务。
 pub(crate) struct WlanP2pUpgrade {
     pub peer_on_lan: bool,
+    pub p2p_required_on_lan: bool,
     pub service_name: String,
     pub wire_service: String,
     pub local_id: u8,
@@ -57,6 +58,7 @@ pub(crate) struct WlanP2pUpgrade {
     pub keys: DirectionalD2dKeys,
     pub request: LogiConnRequestFrame,
     pub config: WifiP2pConfig,
+    pub role_pair_type: i32,
 }
 
 /// 已在本地建立 Autonomous GO 并向手机下发 `ServerAvailable`、待交给 SDK P2P 服务端工作者的任务。
@@ -245,24 +247,39 @@ pub(super) fn decide_inbound_p2p_upgrade(
     }
     let interfaces = host.map(HostAdapter::local_interfaces).unwrap_or_default();
     let peer_on_lan = session_peer_on_local_lan(auth.transport(), &interfaces);
+    let p2p_required_on_lan = profile.requires_p2p_on_lan(wire_service);
     if !p2p.p2p_upgrade_allowed_for_service(true, peer_on_lan) {
         return InboundP2pDecision::None;
     }
+    let policy_peer_on_lan = peer_on_lan && !p2p_required_on_lan;
     match p2p.decide_inbound_strategy_for_service(
         u32::try_from(local_info.device_type).unwrap_or(0),
         wire_service,
         &request.service_name,
-        peer_on_lan,
+        policy_peer_on_lan,
+        p2p_required_on_lan,
     ) {
         InboundProtocolVerdict::PrepareLocalGo => {
-            if server_query.is_some_and(|q| q.can_be_client_enabled()) {
+            if server_query.is_some_and(|q| q.can_be_client_enabled())
+                && P2pPolicy::local_go_role_pair_available(server_query)
+            {
                 InboundP2pDecision::PrepareLocalGo {
                     peer_on_lan,
                     server_query: server_query.cloned(),
                 }
-            } else if p2p.allow_client_join_for_service(&request.service_name, peer_on_lan) {
+            } else if p2p.allow_client_join_for_service_for_wire(
+                wire_service,
+                policy_peer_on_lan,
+                p2p_required_on_lan,
+            ) {
                 InboundP2pDecision::ClientReply(
-                    p2p.build_p2p_upgrade_reply_for_query(server_query, &local_info.ip),
+                    p2p.build_p2p_upgrade_reply_for_service(
+                        wire_service,
+                        p2p_required_on_lan,
+                        server_query,
+                        &local_info.ip,
+                        peer_on_lan,
+                    ),
                 )
             } else {
                 InboundP2pDecision::None
@@ -270,7 +287,13 @@ pub(super) fn decide_inbound_p2p_upgrade(
         }
         InboundProtocolVerdict::JoinConcurrentGc
         | InboundProtocolVerdict::AllowLegacyClientReply => InboundP2pDecision::ClientReply(
-            p2p.build_p2p_upgrade_reply_for_query(server_query, &local_info.ip),
+            p2p.build_p2p_upgrade_reply_for_service(
+                wire_service,
+                p2p_required_on_lan,
+                server_query,
+                &local_info.ip,
+                peer_on_lan,
+            ),
         ),
         InboundProtocolVerdict::AcceptWlan
         | InboundProtocolVerdict::FallbackWlan52020
@@ -288,6 +311,7 @@ pub(super) fn spawn_local_p2p_go_prep(
     p2p: Arc<P2pPolicy>,
     service_name: String,
     peer_on_lan: bool,
+    p2p_required_on_lan: bool,
     server_query: Option<LogiConnServerQueryFrame>,
     local_device_type: u32,
     prep_stop: StopToken,
@@ -295,6 +319,10 @@ pub(super) fn spawn_local_p2p_go_prep(
     mpsc::Receiver<anyhow::Result<PreparedLocalP2pGo>>,
     JoinHandle<()>,
 )> {
+    anyhow::ensure!(
+        P2pPolicy::local_go_role_pair_available(server_query.as_ref()),
+        "手机没有声明可加入本机 Autonomous GO 的角色"
+    );
     let (tx, rx) = mpsc::channel();
     let prep_stop = p2p.register_active_p2p_session(&prep_stop);
     let peer_freq = server_query
@@ -318,8 +346,13 @@ pub(super) fn spawn_local_p2p_go_prep(
                     readiness_timeout: p2p.effective_readiness_timeout(),
                     ..Default::default()
                 };
-                let hosted =
-                    p2p.host_for_service(&service_name, peer_on_lan, &config, &prep_stop)?;
+                let hosted = p2p.host_for_service_for_wire(
+                    &service_name,
+                    peer_on_lan,
+                    p2p_required_on_lan,
+                    &config,
+                    &prep_stop,
+                )?;
                 // 仅写入系统实测的 GO 工作频率，未观测到时传 None，绝不伪填期望频率。
                 let observed_freq =
                     (hosted.channel_or_freq >= 2400).then_some(hosted.channel_or_freq);

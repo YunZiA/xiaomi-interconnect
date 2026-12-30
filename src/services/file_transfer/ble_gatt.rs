@@ -201,6 +201,10 @@ impl MiShareGattSession {
             if p2p_upgrade.is_some() { 32 } else { 2 },
         );
         let mut request_inner = request_inner_frame(request_frame);
+        let mut negotiated_p2p_roles = p2p_upgrade
+            .as_ref()
+            .map(interconnect_core::sdk::P2pPolicy::client_role_pair_types_in_reply)
+            .unwrap_or_default();
         request_inner.upgrade = p2p_upgrade;
         let mc_request_inner =
             crate::continuity::netbus::ble_session::message_center_request(false);
@@ -362,6 +366,7 @@ impl MiShareGattSession {
                             && basic::use_ble_if_wifi_off(&mut request_inner, &exchange)
                         {
                             request_p2p = false;
+                            negotiated_p2p_roles.clear();
                             info!("手机已关闭 WLAN，互传使用蓝牙数据通道");
                         }
                         match exchange {
@@ -766,6 +771,11 @@ impl MiShareGattSession {
                                         if let Some(query) = &upg.server_query {
                                             let keys = auth_state.active_keys.as_ref().context("互传直连应答尚未认证")?;
                                             let reply = basic::client_reply(p2p, &service_name, query, peer_on_lan)?;
+                                            negotiated_p2p_roles = reply
+                                                .upgrade
+                                                .as_ref()
+                                                .map(interconnect_core::sdk::P2pPolicy::client_role_pair_types_in_reply)
+                                                .unwrap_or_default();
                                             let packet = encode_logical_packet(basic::LOCAL, peer_logical_id, logi_conn_id, &reply, Some(keys))?;
                                             self.write_payload(&packet).await?;
                                             debug!("互传 P2P 协商：已回复本机客户端角色，等待手机建组参数");
@@ -777,7 +787,6 @@ impl MiShareGattSession {
                                         if is_mc_frame
                                             || !logi.encrypt || auth_state.active_keys.is_none()
                                             || !p2p.service_upgrade_allowed(wire.target, peer_on_lan)
-                                            || !p2p.allow_client_join_for_service(wire.target, peer_on_lan)
                                         {
                                             if peer_on_lan && !native && !is_mc_frame && logi.encrypt
                                                 && logi.logi_conn_id == logi_conn_id && auth_state.active_keys.is_some()
@@ -788,13 +797,33 @@ impl MiShareGattSession {
                                             bail!("未授权的互传直连请求，请在同一局域网下重试");
                                         }
                                         if let Some(ref srv_cfg) = avail.server_config {
-                                            if let Some(ref p2p_cfg) = srv_cfg.wifi_p2p_config {
+                                            if srv_cfg.wifi_p2p_config.is_some() {
+                                                let (p2p_cfg, role_pair_type) =
+                                                    interconnect_core::sdk::P2pPolicy::extract_server_offer(avail)?;
+                                                if !p2p.allow_client_join_for_service_with_role(
+                                                    wire.target,
+                                                    peer_on_lan,
+                                                    role_pair_type,
+                                                ) {
+                                                    if peer_on_lan && !native && logi.logi_conn_id == logi_conn_id {
+                                                        debug!("互传 P2P 协商：收到手机建组通知，本机未获准以客户端入组");
+                                                        bail!(DirectUnavailable);
+                                                    }
+                                                    bail!("未授权的互传直连请求，请在同一局域网下重试");
+                                                }
                                                 let approval = upgrade.take_offer(logi, logi_conn_id)?;
+                                                let offered_roles = approval
+                                                    .as_ref()
+                                                    .map_or(negotiated_p2p_roles.as_slice(), |a| a.offered_roles());
+                                                anyhow::ensure!(
+                                                    offered_roles.contains(&role_pair_type),
+                                                    "ServerAvailable 选择了未协商的 Wi-Fi 直连角色 {role_pair_type}"
+                                                );
                                                 use crate::host::logging::{Reason, Stage, Timer};
                                                 debug!("互传 P2P 协商：收到手机建组配置，开始尝试客户端入组");
                                                 let timer = Timer::start(Stage::P2p);
                                                 let result = ft_engine.send_file_via_p2p_kcp_with_progress(
-                                                    p2p_cfg, file_path, meta, approval, local_device_name,
+                                                    &p2p_cfg, role_pair_type, file_path, meta, approval, local_device_name,
                                                     fallback_short_id, auth_state.active_keys.as_ref(),
                                                     auth_state.completed_key().map(|_| auth_state.peer_key_index).or(peer_key_index),
                                                     local_cred, identity.as_ref(),

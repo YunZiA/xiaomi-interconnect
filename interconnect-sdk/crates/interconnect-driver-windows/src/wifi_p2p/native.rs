@@ -1132,6 +1132,7 @@ mod tests {
             peer_ipv4: Some("10.20.30.1".parse().unwrap()),
             local_ip: "10.20.99.2".to_owned(),
             mac_addr: String::new(),
+            role_pair_type: 1,
         };
         assert_eq!(declared_subnet(&cfg), Some([10, 20, 30]));
         cfg.peer_ipv4 = None;

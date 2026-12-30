@@ -18,7 +18,7 @@ pub(crate) use p2p_upgrade::{WlanP2pServerUpgrade, WlanP2pUpgrade};
 use p2p_upgrade::is_p2p_server_available;
 pub(super) use route_stage::{is_accepted_route_request_params, is_accepted_wire_timeout};
 use route_stage::{
-    admit_and_respond_inbound_request, complete_route, extract_p2p_config,
+    admit_and_respond_inbound_request, complete_route, extract_p2p_offer,
     is_benign_p2p_server_query, open_timeout, poll_local_p2p_go_routes, stage_name,
     start_accept_or_defer_job, transition_route_logical_frame, validate_inbound_request_params,
     AuthPhase, InboundRequestOutcome, LogicalTransitionOutput, Route, RouteStage,
@@ -168,7 +168,7 @@ impl WlanRpcSession {
             MediumKind::Wlan,
         )?;
         let profile = registry
-            .wlan_profile(&request.service_name)
+            .wlan_wire_profile(&request.service_name)
             .context("直接业务根缺少线路配置")?;
         profile.wire_trust(Some(request.trust_level))?;
         ensure!(
@@ -217,6 +217,8 @@ impl WlanRpcSession {
                 (auth.reused_d2d() && further_confirm).then_some(request),
             )
         };
+        let accept_p2p_upgrade_fallback =
+            profile.accepts_p2p_upgrade_request(&wire_service_name);
         let mut route = Route {
             local_id,
             peer_id: Some(peer_id),
@@ -226,7 +228,8 @@ impl WlanRpcSession {
             trust_level: request_trust_level,
             wire_timeout_ms: request_timeout,
             compatible_socket_response: false,
-            accept_p2p_upgrade_fallback: profile.accept_p2p_upgrade_fallback,
+            accept_p2p_upgrade_fallback,
+            p2p_roles: auth.direct_request_p2p_roles().to_vec(),
             keys: auth.keys().clone(),
             request: stored_request,
             used_fallback_auth: false,
@@ -483,12 +486,12 @@ impl WlanRpcSession {
                             Err(error) => {
                                 let detail = format!("{error:#}");
                                 tracing::warn!(
-                                    "WLAN RPC 路由协商被拒绝 (logi_conn_id={}, local_id={}, remote_id={}, encrypted={}): {}",
                                     logi_conn_id,
                                     local_id,
                                     remote_id,
                                     encrypted,
-                                    detail
+                                    error = %detail,
+                                    "WLAN RPC 路由协商被拒绝"
                                 );
                             }
                         }
@@ -796,6 +799,8 @@ impl WlanRpcSession {
         )?;
         send_packet(auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &outer)?;
         let pending = pending.take().expect("待协商请求仍属于当前工作者");
+        let accept_p2p_upgrade_fallback =
+            profile.accepts_p2p_upgrade_request(&pending.service_name);
         self.routes.insert(
             connection_id,
             Route {
@@ -806,7 +811,8 @@ impl WlanRpcSession {
                 direction: ChannelDirection::Outbound,
                 trust_level,
                 compatible_socket_response: profile.compatible_socket_response,
-                accept_p2p_upgrade_fallback: profile.accept_p2p_upgrade_fallback,
+                accept_p2p_upgrade_fallback,
+                p2p_roles: Vec::new(),
                 wire_timeout_ms: profile.wire_timeout_ms,
                 keys: route_keys,
                 request: Some(request),
@@ -916,8 +922,10 @@ impl WlanRpcSession {
             if inner.upgrade.is_some() {
                 let allow_upgrade_fallback = if let Some(Frame::SyncInfo(sync)) = &inner.frame {
                     registry
-                        .wlan_profile(&sync.service_name)
-                        .is_some_and(|profile| profile.accept_p2p_upgrade_fallback)
+                        .wlan_wire_profile(&sync.service_name)
+                        .is_some_and(|profile| {
+                            profile.accepts_p2p_upgrade_request(&sync.service_name)
+                        })
                 } else {
                     false
                 };
@@ -961,7 +969,11 @@ impl WlanRpcSession {
                 else {
                     bail!("WLAN RPC 路由未处于等待 P2P ServerAvailable 阶段");
                 };
-                let config = extract_p2p_config(inner.upgrade)?;
+                let (config, role_pair_type) = extract_p2p_offer(inner.upgrade)?;
+                anyhow::ensure!(
+                    route.p2p_roles.contains(&role_pair_type),
+                    "ServerAvailable 选择了未协商的 Wi-Fi 直连角色 {role_pair_type}"
+                );
                 tracing::info!(
                     service = %route.service,
                     wire_service = %route.wire_service,
@@ -970,6 +982,9 @@ impl WlanRpcSession {
                 );
                 self.pending_p2p_upgrades.push(WlanP2pUpgrade {
                     peer_on_lan: self.peer_on_lan(auth),
+                    p2p_required_on_lan: registry
+                        .wlan_profile(&route.service)
+                        .is_some_and(|profile| profile.requires_p2p_on_lan(&route.wire_service)),
                     service_name: route.service.clone(),
                     wire_service: route.wire_service.clone(),
                     local_id: route.local_id,
@@ -978,6 +993,7 @@ impl WlanRpcSession {
                     keys: route.keys.clone(),
                     request,
                     config,
+                    role_pair_type,
                 });
                 return Ok(None);
             }
@@ -1200,6 +1216,8 @@ impl WlanRpcSession {
                     logi_conn_id = id,
                     "WLAN RPC 已应答两阶段入站子路由 SyncInfo，等待加密 Request"
                 );
+                let accept_p2p_upgrade_fallback =
+                    profile.accepts_p2p_upgrade_request(&sync.service_name);
                 self.routes.insert(
                     id,
                     Route {
@@ -1210,12 +1228,13 @@ impl WlanRpcSession {
                         direction: ChannelDirection::Inbound,
                         trust_level: sync_trust,
                         compatible_socket_response: false,
-                        accept_p2p_upgrade_fallback: profile.accept_p2p_upgrade_fallback,
+                        accept_p2p_upgrade_fallback,
                         wire_timeout_ms: sync_timeout,
                         keys: route_keys,
                         request: None,
                         used_fallback_auth: false,
                         stage: RouteStage::Handshaking(AuthPhase::AwaitingRequest),
+                        p2p_roles: Vec::new(),
                         sender: None,
                         alive: Arc::new(AtomicBool::new(true)),
                         opened_at: Instant::now(),
@@ -1267,6 +1286,8 @@ impl WlanRpcSession {
                     sync.trust_level,
                 )?;
                 send_packet(auth, TRANS_DATA_TYPE_LOGICAL_PROTOCOL, &reciprocal)?;
+                let accept_p2p_upgrade_fallback =
+                    profile.accepts_p2p_upgrade_request(&sync.service_name);
                 let mut route = Route {
                     local_id,
                     peer_id: Some(peer_id),
@@ -1275,12 +1296,13 @@ impl WlanRpcSession {
                     direction: ChannelDirection::Inbound,
                     trust_level: sync.trust_level,
                     compatible_socket_response: false,
-                    accept_p2p_upgrade_fallback: profile.accept_p2p_upgrade_fallback,
+                    accept_p2p_upgrade_fallback,
                     wire_timeout_ms: sync.timeout,
                     keys: route_keys,
                     request: None,
                     used_fallback_auth: false,
                     stage: RouteStage::Handshaking(AuthPhase::AwaitingRequest),
+                    p2p_roles: Vec::new(),
                     sender: None,
                     alive: Arc::new(AtomicBool::new(true)),
                     opened_at: Instant::now(),

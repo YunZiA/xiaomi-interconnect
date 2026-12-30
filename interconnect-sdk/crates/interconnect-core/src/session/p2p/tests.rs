@@ -1151,3 +1151,120 @@ fn revoking_active_p2p_sessions_aborts_data_channel_without_marking_unstable() {
     drop(data);
     assert!(restored.load(Ordering::Acquire));
 }
+
+#[test]
+fn outbound_connect_with_role_forwards_soft_ap_role_and_rejects_unsupported_driver() {
+    use crate::driver_api::wifi_p2p::{
+        NetworkInterfaceId, P2pAssociation, P2pCapabilities, P2pJoinConfig, P2pJoinGuard,
+        WifiConnectionState, WifiInterfaceInfo, WifiP2pDriver, ROLE_PAIR_GC_GO,
+        ROLE_PAIR_STA_SOFT_AP,
+    };
+    use std::sync::atomic::AtomicI32;
+
+    struct DummyGuard;
+    impl P2pJoinGuard for DummyGuard {}
+
+    struct RecordingDriver {
+        allow_soft_ap: bool,
+        seen_role: Arc<AtomicI32>,
+    }
+
+    impl WifiP2pDriver for RecordingDriver {
+        fn capabilities(&self) -> P2pCapabilities {
+            P2pCapabilities {
+                join_legacy_ap: true,
+                discover_group: true,
+                host_autonomous_go: false,
+            }
+        }
+        fn supports_role_pair_type(&self, role_pair_type: i32) -> bool {
+            role_pair_type == ROLE_PAIR_GC_GO
+                || (self.allow_soft_ap && role_pair_type == ROLE_PAIR_STA_SOFT_AP)
+        }
+        fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
+            Some(WifiInterfaceInfo {
+                state: WifiConnectionState::Connected,
+                frequency_mhz: 5180,
+                ..Default::default()
+            })
+        }
+        fn join_group(
+            &self,
+            cfg: &P2pJoinConfig,
+            stop: StopToken,
+        ) -> anyhow::Result<P2pAssociation> {
+            stop.check()?;
+            self.seen_role.store(cfg.role_pair_type, Ordering::Release);
+            Ok(P2pAssociation {
+                local_addr: "127.0.0.1".parse().unwrap(),
+                interface: NetworkInterfaceId("wlan0".into()),
+                guard: Box::new(DummyGuard),
+            })
+        }
+    }
+
+    // 1. 驱动不支持角色 4 时，connect_with_role 必须在入组前拒绝。
+    let unsupported_seen = Arc::new(AtomicI32::new(0));
+    let unsupported_policy = P2pPolicy::new(
+        Arc::new(RecordingDriver {
+            allow_soft_ap: false,
+            seen_role: unsupported_seen.clone(),
+        }),
+        P2pPreference::Always,
+    );
+    let channel = ChannelRpcClient::new();
+    let session_keys = keys();
+    let dial_req = dial(&channel, &session_keys, false);
+    let err = dial_req
+        .connect_with_role(
+            &unsupported_policy,
+            &WifiP2pConfig::default(),
+            ROLE_PAIR_STA_SOFT_AP,
+            "127.0.0.1:52117".parse().unwrap(),
+            &StopToken::default(),
+            || Ok(()),
+            |_| Ok(()),
+        )
+        .err()
+        .expect("驱动不支持 SoftAP 角色时应拒绝入组");
+    assert!(err.to_string().contains("4"));
+    assert_eq!(unsupported_seen.load(Ordering::Acquire), 0);
+
+    // 2. 驱动支持角色 4 时，P2pJoinConfig 必须原样携带 role_pair_type = 4。
+    let listener = XiaomiKcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let private = dial_req.request.private_data.clone();
+    let worker = std::thread::spawn(move || {
+        let mut control = accept_physical(listener, false, 4, 0);
+        let _ = logical(&mut control);
+        let mut server = ChannelRpcServer::from_connection_private_data(&private).unwrap();
+        let open = server.open_response().unwrap();
+        let reply = encode_connected_payload_v2(1, &open, &keys()).unwrap();
+        control
+            .send_message(&encode_trans_packet(TRANS_DATA_TYPE_LOGICAL_PAYLOAD_V2, &reply).unwrap())
+            .unwrap();
+        let _data = server.take_socket_job().unwrap().accept().unwrap();
+    });
+    let supported_seen = Arc::new(AtomicI32::new(0));
+    let supported_policy = P2pPolicy::new(
+        Arc::new(RecordingDriver {
+            allow_soft_ap: true,
+            seen_role: supported_seen.clone(),
+        }),
+        P2pPreference::Always,
+    );
+    let data = dial_req
+        .connect_with_role(
+            &supported_policy,
+            &WifiP2pConfig::default(),
+            ROLE_PAIR_STA_SOFT_AP,
+            endpoint,
+            &StopToken::default(),
+            || Ok(()),
+            |_| Ok(()),
+        )
+        .unwrap();
+    worker.join().unwrap();
+    assert_eq!(supported_seen.load(Ordering::Acquire), ROLE_PAIR_STA_SOFT_AP);
+    drop(data);
+}

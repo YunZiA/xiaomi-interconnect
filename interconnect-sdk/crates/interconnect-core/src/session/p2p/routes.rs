@@ -427,6 +427,8 @@ mod tests {
         let upgrade = Upgrade {
             client: client(),
             config: Default::default(),
+            p2p_required_on_lan: false,
+            wire_service: "fixture.primary".into(),
             local_id: 3,
             peer_id: 8,
             id: 77,
@@ -441,6 +443,7 @@ mod tests {
                 "fixture.primary",
                 channel.connection_private_data("fixture", 2, 2),
             ),
+            role_pair_type: 1,
         };
         let mut routes = Routes::new(&upgrade, endpoint);
         routes.open_primary(&mut session).unwrap();

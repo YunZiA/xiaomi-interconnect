@@ -24,6 +24,7 @@ fn main() -> anyhow::Result<()> {
         peer_ipv4: Some("192.168.49.1".parse()?),
         local_ip: String::new(),
         mac_addr: String::new(),
+        role_pair_type: 1,
     };
 
     let driver = WindowsWifiP2pDriver::default();

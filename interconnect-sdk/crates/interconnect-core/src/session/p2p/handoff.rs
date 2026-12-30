@@ -1,7 +1,7 @@
 //! 每条 BLE 物理连接独占一张交接表。等待 GO 参数期间只保存请求，避免提前占用端口。
 
 use super::{inbound::Upgrade, P2pClient};
-use crate::transport::p2p::P2P_MEDIUM_TYPE;
+use crate::transport::p2p::{P2pPolicy, P2P_MEDIUM_TYPE};
 use crate::{
     auth::d2d_cipher::DirectionalD2dKeys,
     domain::peer::PeerIdentity,
@@ -37,6 +37,7 @@ struct Pending {
     peer_id: u8,
     keys: DirectionalD2dKeys,
     request: LogiConnRequestFrame,
+    role_pair_types: Vec<i32>,
 }
 
 /// 只在同一条 GATT 链路上复用。请求在交接、断开、换密钥或会话结束时失效。
@@ -233,6 +234,9 @@ impl P2pHandoff {
                     peer_id: assigned,
                     keys: keys.clone(),
                     request,
+                    role_pair_types: P2pPolicy::client_role_pair_types_in_reply(
+                        response.upgrade.as_ref().expect("已确认客户端角色应答"),
+                    ),
                 },
             );
         }
@@ -245,6 +249,11 @@ impl P2pHandoff {
                 pending.peer_id == 0 || pending.peer_id == assigned,
                 "P2P 对端逻辑地址已改变"
             );
+            let (config, role_pair_type) = P2pPolicy::extract_server_offer(&available)?;
+            anyhow::ensure!(
+                pending.role_pair_types.contains(&role_pair_type),
+                "ServerAvailable 选择了未协商的 Wi-Fi 直连角色 {role_pair_type}"
+            );
             anyhow::ensure!(
                 self.client.services.accepts(&pending.request.service_name)
                     && self
@@ -254,16 +263,18 @@ impl P2pHandoff {
                     && self
                         .client
                         .policy
-                        .allow_client_join_for_service(&pending.request.service_name, false),
+                        .allow_client_join_for_service_with_role(
+                            &pending.request.service_name,
+                            false,
+                            role_pair_type,
+                        ),
                 "P2P 服务已停用或当前策略禁止客户端入组"
             );
-            let config = available
-                .server_config
-                .and_then(|config| config.wifi_p2p_config)
-                .ok_or_else(|| anyhow::anyhow!("缺少 Wi-Fi Direct 入组配置"))?;
             result.upgrade = Some(Upgrade {
                 client: self.client.clone(),
                 config,
+                p2p_required_on_lan: false,
+                wire_service: pending.request.service_name.clone(),
                 local_id: self.local_id,
                 peer_id,
                 id,
@@ -275,6 +286,7 @@ impl P2pHandoff {
                 keys: pending.keys,
                 peer: peer.cloned(),
                 request: pending.request,
+                role_pair_type,
             });
         }
         Ok(result)

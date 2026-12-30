@@ -17,6 +17,8 @@ struct MiShareStreamHandler(Arc<FileTransferEngine>);
 pub(super) const MISHARE_SERVICE_NAME: &str = "com.miui.mishare.connectivity:miShareBasic";
 const PCMANAGER_TRANSFER: &str = "pcmanager:miLyraShareTransfer";
 const MOBILE_TRANSFER: &str = "com.miui.mishare.connectivity:miLyraShareTransfer";
+const MAC_TRANSFER: &str = "com.xiaomi.hyperConnect:miLyraShareTransfer";
+const PCMANAGER_NFC_SHARE: &str = "pcmanager:miNfcShare";
 const MISHARE_ALIASES: &[&str] = &[
     "miShareBasic",
     "miShare",
@@ -29,6 +31,7 @@ const MISHARE_ALIASES: &[&str] = &[
     "miOneHopShare",
     "miOneHopShareBasic",
     "miOneHopShareAdvance",
+    "miNfcShare",
     "00270525",
     "00370E2E",
 ];
@@ -70,10 +73,13 @@ pub(crate) fn register_lan_receiver(
     registry.set_wlan_profile(MOBILE_TRANSFER, other_pc_wlan_profile())
 }
 
-/// 两种类型 21 入口使用相同的线路准入条件。主身份仍通过既有 miShareBasic 租约传输。
+/// 类型 21 接收端只接受已登记的普通互传线路。NFC 线路属于主小米电脑协议，不能被副接收端借用。
 fn other_pc_wlan_profile() -> WlanChannelProfile {
     WlanChannelProfile {
-        allowed_wire_services: vec![MOBILE_TRANSFER.into(), PCMANAGER_TRANSFER.into()],
+        allowed_wire_services: vec![
+            MOBILE_TRANSFER.into(),
+            PCMANAGER_TRANSFER.into(),
+        ],
         ..same_account_wlan_profile()
     }
 }
@@ -234,6 +240,18 @@ pub(crate) fn configure_primary(
 ) -> anyhow::Result<()> {
     let mut share = mishare_wlan_profile();
     let cross_file = mishare_wlan_profile();
+    share.allowed_wire_services = vec![
+        MISHARE_SERVICE_NAME.into(),
+        MOBILE_TRANSFER.into(),
+        MAC_TRANSFER.into(),
+        PCMANAGER_TRANSFER.into(),
+        PCMANAGER_NFC_SHARE.into(),
+    ];
+    // 电脑端互传和 NFC 线路都没有可靠 WLAN 回退，只对互传注册项启用同网必需 P2P。
+    share.p2p_required_wire_services.extend([
+        PCMANAGER_TRANSFER.into(),
+        PCMANAGER_NFC_SHARE.into(),
+    ]);
     if mode == DeviceMode::OtherPc {
         share = other_pc_wlan_profile();
         share.outbound_open_timeout = std::time::Duration::from_millis(share.wire_timeout_ms.into());
@@ -241,6 +259,14 @@ pub(crate) fn configure_primary(
         let wire = mode.mishare();
         share.app_id = Some(wire.app_id.into());
         share.platform_type = wire.platform_type;
+        // MacBook 普通互传仍严格走局域网；仅对手机侧无 52020 回退的 NFC 线路放行同网 P2P 升级。
+        share.allowed_wire_services = vec![
+            MISHARE_SERVICE_NAME.into(),
+            MOBILE_TRANSFER.into(),
+            MAC_TRANSFER.into(),
+            PCMANAGER_NFC_SHARE.into(),
+        ];
+        share.p2p_required_wire_services = vec![PCMANAGER_NFC_SHARE.into()];
         share.outbound_open_timeout = std::time::Duration::from_millis(share.wire_timeout_ms.into());
         share.accept_p2p_upgrade_fallback = false;
         share.lan_fallback_wire_service = None;
@@ -256,6 +282,7 @@ pub(crate) fn configure_primary(
         share.allow_p2p_upgrade = false;
         share.accept_p2p_upgrade_fallback = false;
         share.lan_fallback_wire_service = None;
+        share.p2p_required_wire_services.clear();
     }
     registry.set_wlan_profile(MISHARE_SERVICE_NAME, share)?;
     registry.set_wlan_profile(CROSS_FILE_SERVICE_NAME, cross_file)
@@ -493,6 +520,17 @@ mod inline_tests {
             );
             assert_eq!(profile.allowed_wire_trust_levels, vec![0x10, 0x28, 0x30]);
         }
+        let nfc = services
+            .wlan_profile(PCMANAGER_NFC_SHARE)
+            .expect("NFC 完整线路必须登记 WLAN 配置");
+        assert!(nfc
+            .allowed_wire_services
+            .iter()
+            .any(|wire| wire == PCMANAGER_NFC_SHARE));
+        assert!(nfc
+            .p2p_required_wire_services
+            .iter()
+            .any(|wire| wire == PCMANAGER_NFC_SHARE));
         let experimental = ServiceRegistry::default();
         register(&experimental, transfer).unwrap();
         let mut expected = services.wlan_profile(PCMANAGER_TRANSFER).unwrap();
@@ -572,6 +610,21 @@ mod inline_tests {
         assert!(!mac_profile.accept_p2p_upgrade_fallback);
         assert!(mac_profile.lan_fallback_wire_service.is_none());
         assert!(mac_profile.lan_fallback_probe_wire_service.is_none());
+        assert!(mac_profile
+            .allowed_wire_services
+            .iter()
+            .any(|wire| wire == PCMANAGER_NFC_SHARE));
+        assert_eq!(
+            mac_profile.p2p_required_wire_services,
+            vec![PCMANAGER_NFC_SHARE.to_owned()]
+        );
+
+        configure_primary(&services, DeviceMode::MacBook, probe, false).unwrap();
+        let mac_send_only = services
+            .wlan_profile(MISHARE_SERVICE_NAME)
+            .expect("应登记 MacBook 仅发件 WLAN 线路");
+        assert!(!mac_send_only.allow_p2p_upgrade);
+        assert!(mac_send_only.p2p_required_wire_services.is_empty());
         let _ = std::fs::remove_dir_all(root);
     }
 }

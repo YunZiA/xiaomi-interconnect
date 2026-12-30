@@ -27,6 +27,7 @@ pub(super) struct Approval {
     pub(super) request: LogiConnRequestFrame,
     id: u32,
     remote: u8,
+    role_pair_types: Vec<i32>,
 }
 
 impl Approval {
@@ -34,17 +35,23 @@ impl Approval {
         P2pOpening::Resume { local: TRANSFER_LOCAL, remote: self.remote, id: self.id }
     }
 
+    pub(super) fn offered_roles(&self) -> &[i32] {
+        &self.role_pair_types
+    }
+
     /// 参考 Mac 4.0.5 的 createBleChannel 与 createP2PChannel。Basic 已经连通，
     /// 直连应向传输服务发起独立开通，不能给 Basic 补发裸 ServerQuery。
     pub(super) fn packet(
-        &self,
+        &mut self,
         policy: &P2pPolicy,
         keys: &DirectionalD2dKeys,
         index: u32,
         credential: &(String, Vec<u8>),
     ) -> Result<Vec<u8>> {
         let mut inner = request_inner_frame(self.request.clone());
-        inner.upgrade = Some(roles::query(policy, &self.request.service_name, None)?);
+        let query = roles::query(policy, &self.request.service_name, None)?;
+        self.role_pair_types = P2pPolicy::client_role_pair_types_in_reply(&query);
+        inner.upgrade = Some(query);
         let sync = encrypted_sync_info(
             self.request.timeout, self.request.trust_level, self.request.service_name.clone(),
             index, keys, &credential.0, &credential.1, &encode_logi_conn_inner_frame(&inner)?,
@@ -98,7 +105,7 @@ impl Upgrade {
     }
 
     /// 只为本次通过 Basic 接收确认的文件创建一个数据通道。兼容模式返回 None。
-    pub(super) fn accepted(&mut self, request_id: i32, basic_id: u32, task: Option<String>) -> Result<Option<&Approval>> {
+    pub(super) fn accepted(&mut self, request_id: i32, basic_id: u32, task: Option<String>) -> Result<Option<&mut Approval>> {
         if matches!(self, Self::Legacy) {
             return Ok(None);
         }
@@ -118,6 +125,7 @@ impl Upgrade {
             peer_task_id: task, channel, request,
             id: basic_id.checked_add(1).context("互传数据通道编号越界")?,
             remote: 0,
+            role_pair_types: Vec::new(),
         }));
         let Self::WaitingForOffer(pending) = self else { unreachable!() };
         Ok(Some(pending))
@@ -149,7 +157,9 @@ impl Upgrade {
                 {
                     return Ok(None);
                 }
-                ack.upgrade = Some(roles::query(policy, &pending.request.service_name, Some(query))?);
+                let reply = roles::query(policy, &pending.request.service_name, Some(query))?;
+                pending.role_pair_types = P2pPolicy::client_role_pair_types_in_reply(&reply);
+                ack.upgrade = Some(reply);
             }
         }
         ensure!(matches!(inner.frame, Some(Frame::Response(_))) || ack.upgrade.is_some(),
