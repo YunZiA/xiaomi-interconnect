@@ -39,6 +39,7 @@ phases!(
     TransferPhase,
     crate::services::file_transfer::engine::TransferPhase,
     Connecting,
+    Preparing,
     AwaitingAcceptance,
     Transferring,
     AwaitingConfirmation,

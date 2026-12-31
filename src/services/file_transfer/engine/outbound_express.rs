@@ -244,7 +244,10 @@ impl FileTransferEngine {
             if is_last {
                 let actual_size = offset + chunk_len;
                 let actual_hash = file_reader.finalize_hex();
-                if actual_size != file_size || actual_hash != meta.sha256_hash {
+                // 未声明摘要（字段为空）时只保留长度一致性检查，跳过 SHA-256 比对。
+                let hash_mismatch =
+                    !meta.sha256_hash.is_empty() && actual_hash != meta.sha256_hash;
+                if actual_size != file_size || hash_mismatch {
                     let _ = write_express_socket_frame(
                         &mut stream,
                         &TlvExpressFrame::Bytes(TlvBytes {

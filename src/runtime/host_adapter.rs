@@ -131,7 +131,8 @@ impl ApplicationHostAdapter {
         let plan = plan.unwrap_or_default();
         mode == expected && mode != DeviceMode::OtherPc
             && (plan.owner(mode, Business::Receive) == Some(mode)
-                || (service == mode.mishare().target && plan.owner(mode, Business::Send) == Some(mode)))
+                || ((service == mode.mishare().target || service == mode.mishare_wlan_send_target())
+                    && plan.owner(mode, Business::Send) == Some(mode)))
     }
 
     pub(super) fn set_assignment(&self, next: Option<IdentityPlan>) -> anyhow::Result<()> {

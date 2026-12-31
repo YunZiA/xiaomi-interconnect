@@ -97,6 +97,8 @@ impl std::fmt::Display for MishareBusinessPhaseError {
 pub enum TransferPhase {
     #[default]
     Connecting,
+    /// 已在后台登记任务，正在读取本地文件计算发送前摘要，尚未建立任何传输连接。
+    Preparing,
     AwaitingAcceptance,
     Transferring,
     AwaitingConfirmation,
@@ -549,8 +551,11 @@ impl FileTransferEngine {
         Ok(FileChunkAck::ok(chunk.transfer_id, chunk.chunk_index))
     }
 
-    /// 构造本地待发文件的传输元数据（包含单遍 1 MiB 缓冲流式 SHA-256 计算）。
-    pub fn prepare_outbound_meta(
+    /// 轻量生成待发文件的元数据骨架：只读取文件属性与扩展名，不读取文件正文。
+    ///
+    /// 整文件 SHA-256 由后台发送线程在任务登记之后通过 [`Self::compute_outbound_digest`] 补齐，
+    /// 避免发起发送的请求被大文件（尤其是机械盘上的文件）的整盘顺序读阻塞。
+    pub fn prepare_outbound_meta_shell(
         file_path: &Path,
         transfer_id: impl Into<String>,
     ) -> Result<FileTransferMetaRequest> {
@@ -561,24 +566,11 @@ impl FileTransferEngine {
             .to_string();
 
         let metadata = std::fs::metadata(file_path)?;
+        anyhow::ensure!(metadata.is_file(), "不是普通文件");
         let file_size = metadata.len() as i64;
 
         let chunk_size = DEFAULT_CHUNK_SIZE as i32;
         let total_chunks = ((file_size + (chunk_size as i64) - 1) / (chunk_size as i64)) as i32;
-
-        // 使用 1 MiB 顺序缓冲读取计算完整 SHA-256，减少大文件预检时的系统调用次数。
-        let mut file = File::open(file_path)?;
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; 1024 * 1024];
-        loop {
-            let n = file.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            hasher.update(&buf[..n]);
-        }
-        let sha256_hash = hex::encode(hasher.finalize());
-
         let mime_type = infer_mime_type(file_path).to_string();
 
         Ok(FileTransferMetaRequest {
@@ -586,10 +578,65 @@ impl FileTransferEngine {
             file_name,
             file_size,
             mime_type,
-            sha256_hash,
+            sha256_hash: String::new(),
             total_chunks,
             chunk_size,
         })
+    }
+
+    /// 在后台为已登记的待发文件计算整文件 SHA-256（1 MiB 顺序缓冲，单遍读取）。
+    ///
+    /// `alive` 在每读一块前后调用，返回 `false` 时立即中止并返回 `Ok(None)`（用户取消或身份变更）；
+    /// `on_progress` 报告已处理字节数。读取长度与登记大小不一致时返回错误，防止发送与声明不符的内容。
+    pub fn compute_outbound_digest(
+        file_path: &Path,
+        expected_size: i64,
+        mut alive: impl FnMut() -> bool,
+        mut on_progress: impl FnMut(i64),
+    ) -> Result<Option<String>> {
+        if !alive() {
+            return Ok(None);
+        }
+        let mut file = File::open(file_path)?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; 1024 * 1024];
+        let mut processed = 0i64;
+        loop {
+            if !alive() {
+                return Ok(None);
+            }
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            processed += n as i64;
+            on_progress(processed);
+        }
+        if !alive() {
+            return Ok(None);
+        }
+        anyhow::ensure!(
+            processed == expected_size,
+            "发送前文件大小已发生变化（登记 {} 字节，实际 {} 字节）",
+            expected_size,
+            processed
+        );
+        Ok(Some(hex::encode(hasher.finalize())))
+    }
+
+    /// 构造本地待发文件的传输元数据（包含单遍 1 MiB 缓冲流式 SHA-256 计算）。
+    ///
+    /// 发送链路请改用 [`Self::prepare_outbound_meta_shell`] + 后台 [`Self::compute_outbound_digest`]，
+    /// 该同步入口保留给需要一次性拿到完整元数据的调用方与测试。
+    pub fn prepare_outbound_meta(
+        file_path: &Path,
+        transfer_id: impl Into<String>,
+    ) -> Result<FileTransferMetaRequest> {
+        let mut meta = Self::prepare_outbound_meta_shell(file_path, transfer_id)?;
+        meta.sha256_hash = Self::compute_outbound_digest(file_path, meta.file_size, || true, |_| {})?
+            .context("计算文件摘要时被中止")?;
+        Ok(meta)
     }
 
     /// 查询指定传输的当前进度。
@@ -1146,5 +1193,59 @@ mod tests {
         assert!(reopened.get_progress("inbound-interrupted").is_some());
 
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn outbound_meta_shell_is_lightweight_and_digest_matches_full_prepare() {
+        let root = std::env::temp_dir().join(format!("fixture-digest-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("payload.bin");
+        let content = vec![0x5au8; 2 * 1024 * 1024 + 7];
+        std::fs::write(&file, &content).unwrap();
+
+        let shell = FileTransferEngine::prepare_outbound_meta_shell(&file, "shell-job").unwrap();
+        assert_eq!(shell.transfer_id, "shell-job");
+        assert_eq!(shell.file_name, "payload.bin");
+        assert_eq!(shell.file_size, content.len() as i64);
+        assert_eq!(shell.mime_type, "application/octet-stream");
+        assert!(shell.sha256_hash.is_empty(), "登记骨架不读取正文也不带摘要");
+        assert_eq!(shell.chunk_size, DEFAULT_CHUNK_SIZE as i32);
+        assert_eq!(shell.total_chunks, 5);
+
+        let mut progress = Vec::new();
+        let digest = FileTransferEngine::compute_outbound_digest(
+            &file,
+            shell.file_size,
+            || true,
+            |processed| progress.push(processed),
+        )
+        .unwrap()
+        .expect("摘要应完成");
+        let full = FileTransferEngine::prepare_outbound_meta(&file, "shell-job").unwrap();
+        assert_eq!(full.sha256_hash, digest);
+        assert_eq!(full, FileTransferMetaRequest { sha256_hash: digest, ..shell });
+        assert_eq!(progress.last().copied(), Some(content.len() as i64));
+
+        // 读块之间观察到取消/身份变化时立即返回 None，不产生摘要。
+        let cancelled = FileTransferEngine::compute_outbound_digest(
+            &file,
+            content.len() as i64,
+            || false,
+            |_| {},
+        )
+        .unwrap();
+        assert!(cancelled.is_none());
+
+        // 登记后文件被改写导致长度不一致时必须拒绝。
+        std::fs::write(&file, b"short").unwrap();
+        let mismatch = FileTransferEngine::compute_outbound_digest(
+            &file,
+            content.len() as i64,
+            || true,
+            |_| {},
+        );
+        assert!(mismatch.is_err());
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }
