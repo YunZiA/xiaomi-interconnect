@@ -558,7 +558,7 @@ impl InterconnectWorkspace {
     /// 接收外部传入的待发送文件路径：未登录时给出提示，已登录时切换至互传页并暂存待发文件。
     pub(crate) fn open_mishare_send(
         &mut self,
-        paths: Vec<std::path::PathBuf>,
+        request: impl Into<crate::ipc::protocol::ExternalMiShareSend>,
         cx: &mut Context<Self>,
     ) {
         if !self.snapshot(cx).logged_in {
@@ -571,9 +571,10 @@ impl InterconnectWorkspace {
             );
             return;
         }
+        let crate::ipc::protocol::ExternalMiShareSend { paths, append } = request.into();
         self.navigate(SidebarNavItem::MiShare, cx);
         self.mishare
-            .update(cx, |page, cx| page.stage_external_send_files(paths, cx));
+            .update(cx, |page, cx| page.stage_external_send_files(paths, append, cx));
     }
 }
 
@@ -1129,5 +1130,121 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("cloud-auth-dialog").is_none());
         assert!(cx.debug_bounds("cloud-auth-open").is_some());
+    }
+
+    #[gpui::test]
+    fn mishare_external_send_continuation_appends_dedupes_preserves_folder_tail_and_replaces(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::ipc::protocol::ExternalMiShareSend;
+
+        let root_dir = std::env::temp_dir().join(format!(
+            "xi-mishare-append-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let sub_dir = root_dir.join("ignored-folder");
+        std::fs::create_dir_all(&sub_dir).expect("创建续传测试目录");
+        let f1 = root_dir.join("first.txt");
+        let f2 = root_dir.join("second.txt");
+        let f3 = root_dir.join("third.txt");
+        for file in [&f1, &f2, &f3] {
+            std::fs::write(file, "fixture").expect("创建续传测试文件");
+        }
+
+        let backend = TestBackend::new();
+        let (workspace, cx) = cx.add_window_view(|_, cx| {
+            let services = ViewServices::with_snapshot(
+                backend.client.clone(),
+                AppSnapshot {
+                    logged_in: true,
+                    account_user_id: "fixture-user".into(),
+                    ..Default::default()
+                },
+                cx,
+            );
+            InterconnectWorkspace::with_services(services, cx)
+        });
+        cx.run_until_parked();
+
+        // 1. 首批（append = false）暂存 f1、f2。
+        workspace.update(cx, |root, cx| {
+            root.open_mishare_send(
+                ExternalMiShareSend {
+                    paths: vec![f1.clone(), f2.clone()],
+                    append: false,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |root, cx| {
+            assert_eq!(root.sidebar_nav(), SidebarNavItem::MiShare);
+            assert_eq!(
+                root.mishare.read(cx).pending_send_files_for_test(),
+                &[f1.clone(), f2.clone()]
+            );
+        });
+
+        // 2. 续传批次（append = true）应去重并按到达顺序追加 f3。
+        workspace.update(cx, |root, cx| {
+            root.open_mishare_send(
+                ExternalMiShareSend {
+                    paths: vec![f2.clone(), f3.clone()],
+                    append: true,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |root, cx| {
+            assert_eq!(
+                root.mishare.read(cx).pending_send_files_for_test(),
+                &[f1.clone(), f2.clone(), f3.clone()]
+            );
+        });
+
+        // 3. 纯文件夹续传尾批（append = true）不得清空已有暂存文件，并提示忽略文件夹数量与总文件数。
+        workspace.update(cx, |root, cx| {
+            root.open_mishare_send(
+                ExternalMiShareSend {
+                    paths: vec![sub_dir.clone()],
+                    append: true,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |root, cx| {
+            assert_eq!(
+                root.mishare.read(cx).pending_send_files_for_test(),
+                &[f1.clone(), f2.clone(), f3.clone()]
+            );
+            let toast = root
+                .feedback
+                .read(cx)
+                .message()
+                .expect("纯文件夹续传尾批应弹出忽略文件夹提示");
+            assert!(toast.contains('1') && toast.contains('3'), "实际提示：{toast}");
+        });
+
+        // 4. 新一轮非续传批次（append = false）应覆盖已有暂存文件。
+        workspace.update(cx, |root, cx| {
+            root.open_mishare_send(
+                ExternalMiShareSend {
+                    paths: vec![f3.clone()],
+                    append: false,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        workspace.read_with(cx, |root, cx| {
+            assert_eq!(
+                root.mishare.read(cx).pending_send_files_for_test(),
+                &[f3.clone()]
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&root_dir);
     }
 }

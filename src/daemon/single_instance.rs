@@ -1,7 +1,7 @@
 //! 后台守护进程单实例锁、旧版本平滑升级探测与 Unix v1 兼容套接字绑定。
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::ipc::IpcClient;
@@ -21,12 +21,37 @@ pub(crate) enum ProbeOutcome {
     BecomeDaemon,
 }
 
-/// 探测是否已有后台守护进程运行；同版本直接唤醒，跨版本先优雅关闭旧后台再接管。
+/// 连上已有同版本守护进程后执行的动作。
+pub(crate) enum ExistingAction<'a> {
+    Silent,
+    ActivateUi,
+    OpenMiShareSend(&'a [PathBuf]),
+}
+
+/// 探测是否已有后台守护进程运行；同版本直接唤醒或转发指令，跨版本先优雅关闭旧后台再接管。
 ///
 /// 若新版 IPC 未就绪，会继续只读探测旧版单实例入口，避免在旧版仍在运行时并行拉起新版后台。
 pub(crate) fn try_connect_or_upgrade(data_dir: &Path, activate_ui: bool) -> ProbeOutcome {
+    let action = if activate_ui {
+        ExistingAction::ActivateUi
+    } else {
+        ExistingAction::Silent
+    };
+    try_connect_or_upgrade_with_action(data_dir, action)
+}
+
+/// 探测已有后台并将外部互传文件列表转发给同版本守护进程；跨版本先优雅退出旧后台再接管。
+pub(crate) fn try_forward_mishare_send(data_dir: &Path, paths: &[PathBuf]) -> ProbeOutcome {
+    try_connect_or_upgrade_with_action(data_dir, ExistingAction::OpenMiShareSend(paths))
+}
+
+pub(crate) fn try_connect_or_upgrade_with_action(
+    data_dir: &Path,
+    action: ExistingAction<'_>,
+) -> ProbeOutcome {
+    let activate_legacy = !matches!(action, ExistingAction::Silent);
     let Ok(ipc) = IpcClient::connect_blocking(data_dir, ClientRole::Launcher) else {
-        if probe_legacy_instance(data_dir, activate_ui) {
+        if probe_legacy_instance(data_dir, activate_legacy) {
             return ProbeOutcome::LegacyInstanceRunning;
         }
         return ProbeOutcome::BecomeDaemon;
@@ -34,8 +59,19 @@ pub(crate) fn try_connect_or_upgrade(data_dir: &Path, activate_ui: bool) -> Prob
 
     let local_build = crate::runtime::runtime_build_id();
     if ipc.server_build_id() == local_build {
-        if activate_ui {
-            let _ = ipc.call_blocking(system_rpc::ActivateUi);
+        match action {
+            ExistingAction::Silent => {}
+            ExistingAction::ActivateUi => {
+                let _ = ipc.call_blocking(system_rpc::ActivateUi);
+            }
+            ExistingAction::OpenMiShareSend(paths) => {
+                if let Err(err) = ipc.call_blocking(system_rpc::OpenMiShareSend {
+                    paths: paths.to_vec(),
+                }) {
+                    tracing::warn!(%err, "向已有守护进程转发互传文件失败，尝试回退唤醒主界面");
+                    let _ = ipc.call_blocking(system_rpc::ActivateUi);
+                }
+            }
         }
         return ProbeOutcome::HandledByExisting;
     }

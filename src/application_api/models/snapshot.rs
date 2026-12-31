@@ -143,7 +143,12 @@ states! {
         notification_preferences: NotificationPreferences,
         cross_device_flow_enabled: bool, notification_relay_enabled: bool, mirror_relay_enabled: bool,
         spoof_as_pad: bool, history_persistence_enabled: bool, history_ttl_seconds: i32,
-        autostart_enabled: bool, clipboard_sync_enabled: bool, mishare_save_dir: String,
+        autostart_enabled: bool,
+        #[serde(default)]
+        windows_context_menu_enabled: bool,
+        #[serde(default)]
+        windows_sendto_enabled: bool,
+        clipboard_sync_enabled: bool, mishare_save_dir: String,
         language: crate::i18n::LanguagePreference,
     }
     Ring(RingState) {
@@ -200,6 +205,8 @@ impl Default for AppSnapshot {
             device_profile: DeviceProfileState::default(),
             history_ttl_seconds: crate::host::config::DEFAULT_TTL_SECONDS as i32,
             autostart_enabled: false,
+            windows_context_menu_enabled: false,
+            windows_sendto_enabled: false,
             clipboard_sync_enabled: true,
             mishare_save_dir: String::new(),
             language: crate::i18n::LanguagePreference::default(),

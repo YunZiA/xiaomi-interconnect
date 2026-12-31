@@ -737,6 +737,7 @@ scan_targets = [
     pathlib.Path("src/daemon/tray.rs"),
     pathlib.Path("src/host/notify.rs"),
     pathlib.Path("src/host/notify"),
+    pathlib.Path("src/host/windows_context_menu.rs"),
     pathlib.Path("src/application_api/error.rs"),
     pathlib.Path("src/application_api/settings.rs"),
 ]
@@ -1267,6 +1268,27 @@ if errors:
     sys.exit(1)
 PY
 then
+    FAILED=1
+fi
+
+# Windows 右键互传菜单与 SendTo 单一事实源防回退门禁
+if [[ ! -f "src/host/windows_context_menu.rs" ]]; then
+    echo "[门禁失败] 缺少 Windows 右键互传菜单宿主模块 src/host/windows_context_menu.rs"
+    echo "src/host/windows_context_menu.rs"
+    echo
+    FAILED=1
+fi
+
+check_absent \
+    "Windows 右键互传注册表键与 FOLDERID_SendTo 只能出现在 src/host/windows_context_menu.rs" \
+    'XiaomiInterconnectMiShare|FOLDERID_SendTo' \
+    src/ --glob '*.rs' --glob '!**/host/windows_context_menu.rs'
+
+if ! rg -q -- '--mishare-send' src/main.rs \
+    || ! rg -q 'windows_context_menu::sync_if_enabled' src/daemon/mod.rs; then
+    echo "[门禁失败] src/main.rs 必须支持 --mishare-send 且 src/daemon/mod.rs 须在启动时调用 windows_context_menu::sync_if_enabled 自校正"
+    echo "src/main.rs / src/daemon/mod.rs"
+    echo
     FAILED=1
 fi
 

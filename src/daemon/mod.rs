@@ -37,7 +37,7 @@ pub(crate) fn launch_or_activate(
     {
         return;
     }
-    run_daemon(data_dir, custom_data_dir, true, after_update);
+    run_daemon(data_dir, custom_data_dir, true, after_update, None);
 }
 
 /// 仅后台入口（开机自启 / `--daemon`）：已有同版本后台或旧版实例运行则直接退出，否则静默常驻不自动弹窗。
@@ -54,7 +54,22 @@ pub(crate) fn run_daemon_only(
     {
         return;
     }
-    run_daemon(data_dir, custom_data_dir, false, after_update);
+    run_daemon(data_dir, custom_data_dir, false, after_update, None);
+}
+
+/// 外部互传入口（`--mishare-send`）：优先将待发送文件转发给已有后台，冷启动时抢锁成为后台并投递首批文件。
+pub(crate) fn launch_or_send_mishare(
+    data_dir: PathBuf,
+    custom_data_dir: Option<PathBuf>,
+    paths: Vec<PathBuf>,
+) {
+    if matches!(
+        single_instance::try_forward_mishare_send(&data_dir, &paths),
+        ProbeOutcome::HandledByExisting | ProbeOutcome::LegacyInstanceRunning
+    ) {
+        return;
+    }
+    run_daemon(data_dir, custom_data_dir, true, false, Some(paths));
 }
 
 fn run_daemon(
@@ -62,6 +77,7 @@ fn run_daemon(
     custom_data_dir: Option<PathBuf>,
     spawn_ui_on_start: bool,
     after_update: bool,
+    initial_mishare_send: Option<Vec<PathBuf>>,
 ) {
     crate::host::memory::configure_process_allocator();
 
@@ -91,10 +107,16 @@ fn run_daemon(
             Ok(Some(guard)) => guard,
             Ok(None) => {
                 // 并发启动竞争锁失败：等待胜出者绑定 IPC 后重试转发，然后退出。
-                for _ in 0..20 {
+                // Windows 经典右键冷启动多选文件时会并发拉起多个进程，将等待上限放宽至 10 秒确保零丢文件。
+                let max_attempts = if initial_mishare_send.is_some() { 200 } else { 20 };
+                for _ in 0..max_attempts {
                     std::thread::sleep(Duration::from_millis(50));
+                    let outcome = match initial_mishare_send.as_deref() {
+                        Some(paths) => single_instance::try_forward_mishare_send(&data_dir, paths),
+                        None => single_instance::try_connect_or_upgrade(&data_dir, spawn_ui_on_start),
+                    };
                     if matches!(
-                        single_instance::try_connect_or_upgrade(&data_dir, spawn_ui_on_start),
+                        outcome,
                         ProbeOutcome::HandledByExisting | ProbeOutcome::LegacyInstanceRunning
                     ) {
                         return;
@@ -129,6 +151,11 @@ fn run_daemon(
             return;
         }
     };
+
+    // 必须在 `start_runtime` 加载持久化语言偏好后再自校正右键菜单路径与多语言文案。
+    if let Err(err) = crate::host::windows_context_menu::sync_if_enabled() {
+        tracing::warn!(%err, "启动时自校正 Windows 右键互传菜单失败，继续运行");
+    }
 
     let open_notify = Arc::new(Notify::new());
     let quit_notify = Arc::new(Notify::new());
@@ -180,6 +207,10 @@ fn run_daemon(
         // 静默后台冷启动完成后立即释放初始化阶段的临时堆碎片与 SQLite 页缓存。
         runtime.trim_idle_memory();
         let _ = crate::host::memory::release_free_memory_to_os("daemon_cold_start_idle");
+    }
+
+    if let Some(paths) = initial_mishare_send {
+        ipc_server.dispatch_open_mishare_send(paths);
     }
 
     let open_mishare_cb: Arc<dyn Fn(Vec<PathBuf>) + Send + Sync> = {

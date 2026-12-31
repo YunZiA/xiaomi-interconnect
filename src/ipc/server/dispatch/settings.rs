@@ -80,6 +80,10 @@ pub(super) async fn handle(client: AppClient, req: SettingsRpc) -> AppResult<Rpc
                     settings.set_history_persistence(value).await?
                 }
                 BoolSettingKey::Autostart => settings.set_autostart(value).await?,
+                BoolSettingKey::WindowsContextMenu => {
+                    settings.set_windows_context_menu(value).await?
+                }
+                BoolSettingKey::WindowsSendTo => settings.set_windows_sendto(value).await?,
                 BoolSettingKey::ClipboardSync => settings.set_clipboard_sync_enabled(value).await?,
             }
             Ok(RpcResponse::Unit)

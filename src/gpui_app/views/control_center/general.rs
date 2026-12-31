@@ -177,6 +177,79 @@ impl ControlCenterModal {
                             .child(self.render_ttl_dropdown_row(palette, cx)),
                     ),
             )
+            .when(self.shows_windows_shell_menu_section(), |col| {
+                col.child(self.render_windows_shell_menu_section(palette, cx))
+            })
+    }
+
+    fn render_windows_shell_menu_section(
+        &self,
+        palette: ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(ui_section_label(
+                crate::i18n::tr("资源管理器菜单", "Explorer Menu"),
+                palette,
+            ))
+            .child(
+                card(palette)
+                    .child(ui_switch_row(
+                        "ctrl-win-context-menu-switch",
+                        crate::i18n::tr("文件右键互传菜单", "File Context Menu"),
+                        Some(crate::i18n::tr(
+                            "在文件右键菜单中添加「使用小米互传发送」（Windows 11 位于「显示更多选项」）",
+                            "Add \"Send with Xiaomi MiShare\" to file context menu (under \"Show more options\" on Windows 11)",
+                        )),
+                        self.snapshot(cx).windows_context_menu_enabled,
+                        false,
+                        palette,
+                        cx.listener(|this, _, _, cx| {
+                            let next = !this.snapshot(cx).windows_context_menu_enabled;
+                            this.update_setting(
+                                |snapshot| snapshot.windows_context_menu_enabled = next,
+                                move |client| async move {
+                                    client.settings().set_windows_context_menu(next).await
+                                },
+                                None,
+                                crate::i18n::tr(
+                                    "设置右键互传菜单失败",
+                                    "Failed to update file context menu",
+                                ),
+                                cx,
+                            );
+                        }),
+                    ))
+                    .child(ui_switch_row(
+                        "ctrl-win-sendto-switch",
+                        crate::i18n::tr("「发送到」菜单", "\"Send to\" Menu"),
+                        Some(crate::i18n::tr(
+                            "在右键「发送到」子菜单中添加小米互传快捷入口，支持多选文件一次发送",
+                            "Add Xiaomi MiShare to the right-click \"Send to\" submenu for multi-file sending",
+                        )),
+                        self.snapshot(cx).windows_sendto_enabled,
+                        true,
+                        palette,
+                        cx.listener(|this, _, _, cx| {
+                            let next = !this.snapshot(cx).windows_sendto_enabled;
+                            this.update_setting(
+                                |snapshot| snapshot.windows_sendto_enabled = next,
+                                move |client| async move {
+                                    client.settings().set_windows_sendto(next).await
+                                },
+                                None,
+                                crate::i18n::tr(
+                                    "设置「发送到」菜单失败",
+                                    "Failed to update \"Send to\" menu",
+                                ),
+                                cx,
+                            );
+                        }),
+                    )),
+            )
     }
 
     fn notification_category_switch(

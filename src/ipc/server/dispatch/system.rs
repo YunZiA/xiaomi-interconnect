@@ -19,10 +19,7 @@ pub(super) async fn handle(
             Ok(RpcResponse::Unit)
         }
         SystemRpc::OpenMiShareSend { paths } => {
-            if !paths.is_empty() {
-                state.enqueue_or_broadcast_open_mishare_send(paths);
-                (state.on_activate_ui)();
-            }
+            state.enqueue_open_mishare_send(paths);
             Ok(RpcResponse::Unit)
         }
         SystemRpc::SystemShutdown => {

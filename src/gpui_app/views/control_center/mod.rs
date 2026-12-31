@@ -58,6 +58,8 @@ pub(crate) struct ControlCenterModal {
     wifi_self_test: wifi_self_test::WifiSelfTestPanel,
     join_code: join_code::JoinPanel,
     logs: logs::LogPanel,
+    #[cfg(test)]
+    show_windows_shell_menu_for_test: bool,
 }
 
 #[cfg(test)]
@@ -242,6 +244,19 @@ impl ControlCenterModal {
             wifi_self_test: wifi_self_test::WifiSelfTestPanel::new(cx),
             join_code: join_code::JoinPanel::new(cx),
             logs: logs::LogPanel::new(cx),
+            #[cfg(test)]
+            show_windows_shell_menu_for_test: cfg!(target_os = "windows"),
+        }
+    }
+
+    pub(super) fn shows_windows_shell_menu_section(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.show_windows_shell_menu_for_test
+        }
+        #[cfg(not(test))]
+        {
+            cfg!(target_os = "windows")
         }
     }
     pub(crate) fn has_submodal_open(&self) -> bool {

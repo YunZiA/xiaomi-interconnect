@@ -69,7 +69,7 @@ cat > "$RELEASE_DIR/README.txt" <<README_EOF
 小米互联 Windows 发布包 ${PACKAGE_VERSION}
 
 直接运行：xiaomi_interconnect.exe
-  首次登录后可用「设置 → 开机自启」写入注册表自启项（带 --hidden，窗口最小化到托盘）。
+  首次登录后可用「设置 → 通用」开启开机自启（带 --hidden，窗口最小化到托盘）及资源管理器文件右键互传菜单 / 「发送到」菜单。
 
 防火墙放行说明：
   Windows 下 Wi-Fi Direct 虚拟网卡默认划归「公用网络」，若防火墙拦截本程序入站端口，会导致

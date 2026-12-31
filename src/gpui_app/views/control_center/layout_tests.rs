@@ -1296,3 +1296,56 @@ fn control_center_focus_trap_keeps_tab_inside_modal_and_confirm_submodal(
     // 避免未使用绑定告警。
     assert!(modal.read_with(cx, |m, _| m.has_submodal_open()));
 }
+
+#[gpui::test]
+fn windows_shell_menu_section_renders_below_clipboard_history_and_aligns(
+    cx: &mut TestAppContext,
+) {
+    let backend = TestBackend::new();
+    let (view, cx) = cx.add_window_view(|_, cx| {
+        let mut modal = settings(backend.client.clone(), cx);
+        modal.show_windows_shell_menu_for_test = true;
+        modal
+    });
+    cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
+    cx.run_until_parked();
+
+    click("ctrl-nav-general", cx);
+    let panel = cx.debug_bounds("settings-panel").unwrap();
+    let header = cx.debug_bounds("settings-title").unwrap();
+    let close = cx.debug_bounds("settings-close").unwrap();
+    let theme = cx.debug_bounds("settings-theme").unwrap();
+    let startup = cx.debug_bounds("ctrl-autostart-switch").unwrap();
+    assert_eq!(header.left(), startup.left());
+    assert_eq!(theme.right(), startup.right());
+    assert!(theme.top() >= header.bottom() && theme.bottom() < startup.top());
+    // 顶部四个通知分类开关不被底部新区块推挤出可视区。
+    for selector in [
+        "ctrl-clipboard-notification-switch",
+        "ctrl-mishare-notification-switch",
+        "ctrl-phone-notification-switch",
+        "ctrl-ringfind-notification-switch",
+    ] {
+        let bounds = cx.debug_bounds(selector).unwrap();
+        assert!(
+            bounds.top() >= header.bottom() && bounds.bottom() <= panel.bottom(),
+            "{selector} 应保持在首屏可视区域内: {bounds:?}"
+        );
+    }
+
+    scroll_to_clipboard_history(cx);
+    let retention = cx.debug_bounds("settings-retention").unwrap();
+    let ctx_switch = cx.debug_bounds("ctrl-win-context-menu-switch").unwrap();
+    let sendto_switch = cx.debug_bounds("ctrl-win-sendto-switch").unwrap();
+
+    assert!(ctx_switch.top() > retention.bottom());
+    assert!(sendto_switch.top() >= ctx_switch.bottom());
+    assert!(sendto_switch.bottom() <= panel.bottom());
+    assert_eq!(ctx_switch.left(), header.left());
+    assert_eq!(sendto_switch.left(), header.left());
+    assert!(ctx_switch.right() <= close.right());
+    assert!(sendto_switch.right() <= close.right());
+    assert_eq!(ctx_switch.right(), sendto_switch.right());
+    assert!(!view.read_with(cx, |v, cx| v.snapshot(cx).windows_context_menu_enabled));
+    assert!(!view.read_with(cx, |v, cx| v.snapshot(cx).windows_sendto_enabled));
+}

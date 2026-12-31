@@ -197,6 +197,20 @@ impl Runtime {
         Ok(())
     }
 
+    pub(crate) fn set_windows_context_menu_enabled(&self, enabled: bool) -> anyhow::Result<()> {
+        self.require_open()?;
+        crate::host::windows_context_menu::set_context_menu_enabled(enabled)?;
+        self.changes.notify(Domain::Settings);
+        Ok(())
+    }
+
+    pub(crate) fn set_windows_sendto_enabled(&self, enabled: bool) -> anyhow::Result<()> {
+        self.require_open()?;
+        crate::host::windows_context_menu::set_sendto_enabled(enabled)?;
+        self.changes.notify(Domain::Settings);
+        Ok(())
+    }
+
     pub(crate) fn clear_mishare_transfers(&self) -> CommandResult<()> {
         self.require_open()?;
         self.file_transfer.clear_transfers();

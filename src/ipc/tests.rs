@@ -1138,7 +1138,8 @@ async fn open_mishare_send_queues_for_cold_ui_and_delivers_once() {
     let received = tokio::time::timeout(Duration::from_secs(2), first_ui.wait_open_mishare_send())
         .await
         .expect("首个连入的 UI 客户端应立即收到暂存文件列表");
-    assert_eq!(received, expected);
+    assert_eq!(received.paths, expected);
+    assert!(!received.append);
 
     // 第二个后连入的 UI 客户端不得重复收到已消费的暂存列表。
     let second_ui = IpcClient::connect(&dir, ClientRole::Ui)
@@ -1148,7 +1149,8 @@ async fn open_mishare_send_queues_for_cold_ui_and_delivers_once() {
         tokio::time::timeout(Duration::from_millis(120), second_ui.wait_open_mishare_send()).await;
     assert!(second_res.is_err(), "第二个 UI 客户端不得重复消费暂存互传请求");
 
-    // 已连接的 UI 客户端应即时收到 Launcher 发来的 OpenMiShareSend RPC 并再次触发激活回调。
+    // 已连接的 UI 客户端应即时收到 Launcher 发来的 OpenMiShareSend RPC 并再次触发激活回调；
+    // 因距首批投递尚在默认续传窗口内，该批应标记为 append = true。
     let launcher = IpcClient::connect(&dir, ClientRole::Launcher)
         .await
         .expect("连接 Launcher 客户端");
@@ -1164,11 +1166,279 @@ async fn open_mishare_send_queues_for_cold_ui_and_delivers_once() {
         tokio::time::timeout(Duration::from_secs(2), first_ui.wait_open_mishare_send())
             .await
             .expect("已连接的 UI 客户端应即时收到 OpenMiShareSend 事件");
-    assert_eq!(live_received, live_expected);
+    assert_eq!(live_received.paths, live_expected);
+    assert!(live_received.append);
     assert!(
         activated.load(Ordering::SeqCst),
         "OpenMiShareSend RPC 应触发唤醒主界面回调"
     );
+
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn open_mishare_send_batches_concurrent_requests_and_deduplicates() {
+    let hex = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let dir = PathBuf::from(format!("/tmp/xi-ipc-msend-batch-{hex}"));
+    std::fs::create_dir_all(&dir).expect("创建多选聚合测试目录");
+    let runtime = Runtime::open_for_test(&dir).expect("打开测试运行时");
+    let server = IpcServer::start_with_mishare_batch_window(
+        runtime,
+        Arc::new(|| {}),
+        Arc::new(|| {}),
+        Duration::from_millis(80),
+        Duration::from_millis(300),
+        Duration::from_millis(80),
+    )
+    .expect("启动测试 IpcServer");
+
+    let ui = IpcClient::connect(&dir, ClientRole::Ui)
+        .await
+        .expect("连接 UI 客户端");
+    let launcher_a = IpcClient::connect(&dir, ClientRole::Launcher)
+        .await
+        .expect("连接 Launcher A");
+    let launcher_b = IpcClient::connect(&dir, ClientRole::Launcher)
+        .await
+        .expect("连接 Launcher B");
+
+    let f1 = PathBuf::from("/tmp/batch-1.jpg");
+    let f2 = PathBuf::from("/tmp/batch-2.pdf");
+    let f3 = PathBuf::from("/tmp/batch-3.zip");
+
+    launcher_a
+        .call_async(system_rpc::OpenMiShareSend {
+            paths: vec![f1.clone()],
+        })
+        .await
+        .expect("发送首个文件");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    launcher_b
+        .call_async(system_rpc::OpenMiShareSend {
+            paths: vec![f2.clone(), f1.clone()],
+        })
+        .await
+        .expect("发送第二个及重复文件");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    launcher_a
+        .call_async(system_rpc::OpenMiShareSend {
+            paths: vec![f3.clone()],
+        })
+        .await
+        .expect("发送第三个文件");
+
+    let merged = tokio::time::timeout(Duration::from_secs(2), ui.wait_open_mishare_send())
+        .await
+        .expect("聚合窗口到期后应收到合并后的批次");
+    assert_eq!(merged.paths, vec![f1, f2, f3]);
+    assert!(!merged.append);
+
+    // 确认该批次不会产生额外重复推送，同时等待超过 continuation_window（80ms）。
+    let extra = tokio::time::timeout(Duration::from_millis(120), ui.wait_open_mishare_send()).await;
+    assert!(extra.is_err(), "同一批次只应向 UI 推送一次");
+
+    // 续传窗口过期后发起的新请求应作为独立新批次（append = false）送达。
+    let f4 = PathBuf::from("/tmp/batch-next.txt");
+    launcher_b
+        .call_async(system_rpc::OpenMiShareSend {
+            paths: vec![f4.clone()],
+        })
+        .await
+        .expect("发送新一轮文件");
+    let next_batch = tokio::time::timeout(Duration::from_secs(2), ui.wait_open_mishare_send())
+        .await
+        .expect("新批次应独立送达");
+    assert_eq!(next_batch.paths, vec![f4]);
+    assert!(!next_batch.append);
+
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn open_mishare_send_flushes_at_max_wait_and_merges_for_cold_ui() {
+    let hex = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let dir = PathBuf::from(format!("/tmp/xi-ipc-msend-maxwait-{hex}"));
+    std::fs::create_dir_all(&dir).expect("创建冷启动多批合并测试目录");
+    let runtime = Runtime::open_for_test(&dir).expect("打开测试运行时");
+    let server = IpcServer::start_with_mishare_batch_window(
+        runtime,
+        Arc::new(|| {}),
+        Arc::new(|| {}),
+        Duration::from_millis(60),
+        Duration::from_millis(120),
+        Duration::from_millis(300),
+    )
+    .expect("启动测试 IpcServer");
+
+    let f1 = PathBuf::from("/tmp/cold-1.txt");
+    let f2 = PathBuf::from("/tmp/cold-2.txt");
+    let f3 = PathBuf::from("/tmp/cold-3.txt");
+
+    // 在无 UI 在线时持续以小于 debounce 的间隔投递，跨过 max_wait 触发至少两次刷出并合并进 pending_mishare_send。
+    server.dispatch_open_mishare_send(vec![f1.clone()]);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    server.dispatch_open_mishare_send(vec![f2.clone()]);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    server.dispatch_open_mishare_send(vec![f3.clone(), f1.clone()]);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let ui = IpcClient::connect(&dir, ClientRole::Ui)
+        .await
+        .expect("首个 UI 连入");
+    let received = tokio::time::timeout(Duration::from_secs(2), ui.wait_open_mishare_send())
+        .await
+        .expect("首个连入 UI 应一次性收到全部冷启动合并文件");
+    assert_eq!(received.paths, vec![f1, f2, f3]);
+    assert!(!received.append);
+
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn open_mishare_send_marks_max_wait_overflow_as_continuation_and_resets_after_window() {
+    let hex = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let dir = PathBuf::from(format!("/tmp/xi-ipc-msend-cont-{hex}"));
+    std::fs::create_dir_all(&dir).expect("创建续传溢出测试目录");
+    let runtime = Runtime::open_for_test(&dir).expect("打开测试运行时");
+    let server = IpcServer::start_with_mishare_batch_window(
+        runtime,
+        Arc::new(|| {}),
+        Arc::new(|| {}),
+        Duration::from_millis(60),
+        Duration::from_millis(100),
+        Duration::from_millis(250),
+    )
+    .expect("启动测试 IpcServer");
+
+    let ui = IpcClient::connect(&dir, ClientRole::Ui)
+        .await
+        .expect("连接 UI 客户端");
+    let launcher = IpcClient::connect(&dir, ClientRole::Launcher)
+        .await
+        .expect("连接 Launcher 客户端");
+
+    let f1 = PathBuf::from("/tmp/cont-1.txt");
+    let f2 = PathBuf::from("/tmp/cont-2.txt");
+    let f3 = PathBuf::from("/tmp/cont-3.txt");
+    let f4 = PathBuf::from("/tmp/cont-4.txt");
+    let f5 = PathBuf::from("/tmp/cont-5.txt");
+
+    // 连续投递跨过 max_wait（100ms），触发首批刷出后继续收到尾批。
+    launcher
+        .call_async(system_rpc::OpenMiShareSend {
+            paths: vec![f1.clone()],
+        })
+        .await
+        .expect("发送 f1");
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    launcher
+        .call_async(system_rpc::OpenMiShareSend {
+            paths: vec![f2.clone()],
+        })
+        .await
+        .expect("发送 f2");
+    tokio::time::sleep(Duration::from_millis(35)).await;
+    launcher
+        .call_async(system_rpc::OpenMiShareSend {
+            paths: vec![f3.clone()],
+        })
+        .await
+        .expect("发送 f3");
+
+    let batch1 = tokio::time::timeout(Duration::from_secs(2), ui.wait_open_mishare_send())
+        .await
+        .expect("首批应在 max_wait 到期时送达");
+    assert!(!batch1.append, "首批必须标记 append = false");
+
+    // 在 continuation_window（250ms）内到达的续传文件必须标记 append = true。
+    launcher
+        .call_async(system_rpc::OpenMiShareSend {
+            paths: vec![f4.clone()],
+        })
+        .await
+        .expect("发送续传文件 f4");
+    let batch2 = tokio::time::timeout(Duration::from_secs(2), ui.wait_open_mishare_send())
+        .await
+        .expect("续传批次应及时送达");
+    assert!(batch2.append, "续传批次必须标记 append = true");
+
+    let mut combined = batch1.paths;
+    combined.extend(batch2.paths);
+    assert_eq!(combined, vec![f1, f2, f3, f4]);
+
+    // 超过 continuation_window（250ms）后到达的新批次应重置为 append = false。
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    launcher
+        .call_async(system_rpc::OpenMiShareSend {
+            paths: vec![f5.clone()],
+        })
+        .await
+        .expect("发送窗口过期后的新批次 f5");
+    let batch3 = tokio::time::timeout(Duration::from_secs(2), ui.wait_open_mishare_send())
+        .await
+        .expect("新批次应送达");
+    assert_eq!(batch3.paths, vec![f5]);
+    assert!(!batch3.append, "续传窗口过期后的新批次必须标记 append = false");
+
+    server.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn open_mishare_send_cold_start_split_marks_in_flight_and_trailing_batches_as_append() {
+    let hex = &uuid::Uuid::new_v4().simple().to_string()[..8];
+    let dir = PathBuf::from(format!("/tmp/xi-ipc-msend-coldsplit-{hex}"));
+    std::fs::create_dir_all(&dir).expect("创建冷启动分批测试目录");
+    let runtime = Runtime::open_for_test(&dir).expect("打开测试运行时");
+    let server = IpcServer::start_with_mishare_batch_window(
+        runtime,
+        Arc::new(|| {}),
+        Arc::new(|| {}),
+        Duration::from_millis(80),
+        Duration::from_millis(160),
+        Duration::from_millis(300),
+    )
+    .expect("启动测试 IpcServer");
+
+    let f1 = PathBuf::from("/tmp/coldsplit-1.txt");
+    let f2 = PathBuf::from("/tmp/coldsplit-2.txt");
+    let f3 = PathBuf::from("/tmp/coldsplit-3.txt");
+
+    // 1. 无 UI 时首批刷入 pending_mishare_send。
+    server.dispatch_open_mishare_send(vec![f1.clone()]);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // 2. 第二批正在聚合（尚未到期），此时冷启动 UI 连入。
+    server.dispatch_open_mishare_send(vec![f2.clone()]);
+    let ui = IpcClient::connect(&dir, ClientRole::Ui)
+        .await
+        .expect("冷启动 UI 连入");
+
+    let first = tokio::time::timeout(Duration::from_secs(2), ui.wait_open_mishare_send())
+        .await
+        .expect("冷启动 UI 应先收到 pending 首批");
+    assert_eq!(first.paths, vec![f1]);
+    assert!(!first.append);
+
+    let second = tokio::time::timeout(Duration::from_secs(2), ui.wait_open_mishare_send())
+        .await
+        .expect("在途聚合尾批应随后送达");
+    assert_eq!(second.paths, vec![f2]);
+    assert!(
+        second.append,
+        "UI 连入时已在聚合的尾批必须被标记为 append = true"
+    );
+
+    // 3. 紧随其后在续传窗口内到达的第三批同样应标记为 append = true。
+    server.dispatch_open_mishare_send(vec![f3.clone()]);
+    let third = tokio::time::timeout(Duration::from_secs(2), ui.wait_open_mishare_send())
+        .await
+        .expect("紧随尾批到达的续传批次应送达");
+    assert_eq!(third.paths, vec![f3]);
+    assert!(third.append);
 
     server.stop();
     let _ = std::fs::remove_dir_all(&dir);

@@ -417,6 +417,10 @@ sequenceDiagram
 - 下拉传输面板顶部的拉手展开全部设备，上推收回横向设备栏，也可点击标题旁的设备数量切换。展开后，设备较多时可在设备区内滚动。
 - 拖入文件时自动展开全部可投送设备，横划后可见的两台仍在首排。在目标卡片上松手即可发送。拖到正文上、下边缘可自动滚动。取消拖拽会恢复原来的展开状态、横向位置和记录位置。
 - macOS 安装包内置访达右键扩展 `XiaomiInterconnectFinderSync.appex`（`com.apple.FinderSync`）：右键选中文件或目录时在一级菜单展示「使用小米互传发送」；点击后写入沙盒缓存清单并通过 `xiaomi-interconnect://mishare-send?manifest=...` 唤起主应用，校验并删除清单后切至「小米互传」页暂存待发文件、展开设备列表等待点击目标发送。
+- Windows 绿色单文件版在「设置 → 通用 → 资源管理器菜单」提供两项免管理员、免签名的独立开关（由 `src/host/windows_context_menu.rs` 单源维护，不写入 `config.json` 镜像）：
+  - **文件右键互传菜单**：写入 `HKCU\Software\Classes\*\shell\XiaomiInterconnectMiShare`（`MultiSelectModel = Document`），执行 `"<exe>" --mishare-send -- "%1"`。Windows 10 在一级右键直接显示，Windows 11 位于「显示更多选项」（Shift + 右键）。多选文件并发拉起的多个短进程经 `IpcServer` 200ms 滑动防抖 / 800ms 上限窗口去重合并后单次推给主界面（冷启动同样支持 10 秒重试转发与 `pending_mishare_send` 合并）。
+  - **「发送到」菜单**：在 `FOLDERID_SendTo` 目录创建当前语言对应的 `小米互传.lnk` / `Xiaomi MiShare.lnk`（参数 `--mishare-send --`），支持多选文件单进程一次传入。
+  - 后台启动加载语言偏好后及切换界面语言时自动调用 `windows_context_menu::sync_if_enabled()`，已启用项会在绿色版挪动目录或切换语言后自动校正可执行路径、图标与菜单文案（同时清理旧语言 `.lnk`）。
 - Linux 安装包不注册文件管理器右键菜单，也不安装 Nautilus 脚本；安装脚本会主动删除历史版本遗留的
   `com.xiaomi.interconnect.mishare.desktop` 与 `~/.local/share/nautilus/scripts/发送到小米设备 (MiShare)`。
 

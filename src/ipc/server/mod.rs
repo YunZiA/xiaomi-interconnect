@@ -10,7 +10,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
 
@@ -26,6 +26,13 @@ use super::protocol::{ClientRole, ServerEvent, WireMessage};
 use super::transport::{IpcListener, IpcStream};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// 外部互传多选并发进程的滑动防抖聚合窗口（合并 Windows 经典右键并发拉起的单文件请求）。
+const DEFAULT_MISHARE_BATCH_DEBOUNCE: Duration = Duration::from_millis(200);
+/// 外部互传短窗口聚合的最长等待上限，避免连续输入无限推迟界面反馈。
+const DEFAULT_MISHARE_BATCH_MAX_WAIT: Duration = Duration::from_millis(800);
+/// 外部互传续传判定窗口：前一批刚投递后在此窗口内到达的后续批次标记为 `append = true`，
+/// 避免多选溢出最长等待上限或冷启动分批时后批覆盖前批。
+const DEFAULT_MISHARE_BATCH_CONTINUATION_WINDOW: Duration = Duration::from_millis(1500);
 
 struct ConnectedClient {
     role: ClientRole,
@@ -137,11 +144,25 @@ impl PendingConfirmations {
     }
 }
 
-/// 活跃客户端连接表与待投递访达互传路径的单一事实源，合并于同一互斥锁下消除双锁序与投递竞态。
+/// 短窗口内正在聚合的外部互传文件路径批次（去重保序）。
+struct MiShareSendBatch {
+    paths: Vec<PathBuf>,
+    seen: HashSet<PathBuf>,
+    first_at: Instant,
+    deadline: Instant,
+    task_running: bool,
+    /// 是否属于上一批刚投递后的续传批次。
+    append: bool,
+}
+
+/// 活跃客户端连接表与待投递外部互传路径的单一事实源，合并于同一互斥锁下消除双锁序与投递竞态。
 #[derive(Default)]
 struct ClientRoutingTable {
     connections: HashMap<u64, ConnectedClient>,
     pending_mishare_send: Option<Vec<PathBuf>>,
+    mishare_batch: Option<MiShareSendBatch>,
+    /// 最近一次成功投递给在线 UI 的外部互传批次时间，用于续传窗口判定。
+    last_mishare_batch_delivered_at: Option<Instant>,
 }
 
 struct ServerState {
@@ -153,6 +174,9 @@ struct ServerState {
     routing: LatchMutex<ClientRoutingTable>,
     next_conn_id: AtomicU64,
     shutdown_tx: watch::Sender<bool>,
+    mishare_batch_debounce: Duration,
+    mishare_batch_max_wait: Duration,
+    mishare_batch_continuation_window: Duration,
 }
 
 impl ServerState {
@@ -210,27 +234,125 @@ impl ServerState {
         }
     }
 
-    fn enqueue_or_broadcast_open_mishare_send(&self, paths: Vec<PathBuf>) {
-        self.routing.with(|routing| {
-            let mut delivered = false;
-            for conn in routing.connections.values() {
-                if conn.role == ClientRole::Ui
-                    && conn
-                        .tx
-                        .send(WireMessage::Event(ServerEvent::OpenMiShareSend {
-                            paths: paths.clone(),
-                        }))
-                        .is_ok()
-                {
-                    delivered = true;
+    /// 将外部互传文件列表合入短窗口聚合批次，并立即触发主界面唤醒。
+    ///
+    /// 窗口内到达的多条请求（如 Windows 经典右键多选并发拉起的进程）会按首次出现顺序去重合并，
+    /// 到期后一次推送给在线主界面，或去重合并暂存至首个 `--ui` 连入后消费。
+    pub(super) fn enqueue_open_mishare_send(self: &Arc<Self>, paths: Vec<PathBuf>) {
+        let non_empty: Vec<PathBuf> = paths
+            .into_iter()
+            .filter(|path| !path.as_os_str().is_empty())
+            .collect();
+        if non_empty.is_empty() {
+            return;
+        }
+
+        let should_spawn = self.routing.with(|routing| {
+            let now = Instant::now();
+            let is_continuation = routing.last_mishare_batch_delivered_at.is_some_and(|at| {
+                now.saturating_duration_since(at) <= self.mishare_batch_continuation_window
+            });
+            let batch = routing.mishare_batch.get_or_insert_with(|| MiShareSendBatch {
+                paths: Vec::new(),
+                seen: HashSet::new(),
+                first_at: now,
+                deadline: now + self.mishare_batch_debounce,
+                task_running: false,
+                append: is_continuation,
+            });
+            for path in non_empty {
+                if batch.seen.insert(path.clone()) {
+                    batch.paths.push(path);
                 }
             }
-            if delivered {
-                routing.pending_mishare_send = None;
+            let max_deadline = batch.first_at + self.mishare_batch_max_wait;
+            batch.deadline = (now + self.mishare_batch_debounce).min(max_deadline);
+            if batch.task_running {
+                false
             } else {
-                routing.pending_mishare_send = Some(paths);
+                batch.task_running = true;
+                true
             }
         });
+
+        // 立即唤醒或冷启动主界面，避免白等防抖窗口。
+        (self.on_activate_ui)();
+
+        if should_spawn {
+            let state = Arc::clone(self);
+            let mut shutdown_rx = self.shutdown_tx.subscribe();
+            crate::host::async_rt::shared_runtime().spawn(async move {
+                loop {
+                    let sleep_until = state.routing.with(|routing| {
+                        let batch = routing.mishare_batch.as_ref()?;
+                        let now = Instant::now();
+                        (now < batch.deadline).then_some(batch.deadline)
+                    });
+                    if let Some(deadline) = sleep_until {
+                        tokio::select! {
+                            biased;
+                            res = shutdown_rx.changed() => {
+                                if res.is_err() || *shutdown_rx.borrow() {
+                                    state.routing.with(|routing| routing.mishare_batch = None);
+                                    return;
+                                }
+                            }
+                            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
+                        }
+                        continue;
+                    }
+
+                    let flushed = state.routing.with(|routing| {
+                        let Some(batch) = routing.mishare_batch.take() else {
+                            return Some(false);
+                        };
+                        let now = Instant::now();
+                        if now < batch.deadline {
+                            // 唤醒间隙有新文件顺延了防抖截止时间，放回继续等待。
+                            routing.mishare_batch = Some(batch);
+                            return None;
+                        }
+                        let paths = batch.paths;
+                        let append = batch.append;
+                        let mut delivered = false;
+                        for conn in routing.connections.values() {
+                            if conn.role == ClientRole::Ui
+                                && conn
+                                    .tx
+                                    .send(WireMessage::Event(ServerEvent::OpenMiShareSend {
+                                        paths: paths.clone(),
+                                        append,
+                                    }))
+                                    .is_ok()
+                            {
+                                delivered = true;
+                            }
+                        }
+                        if delivered {
+                            routing.pending_mishare_send = None;
+                            routing.last_mishare_batch_delivered_at = Some(now);
+                        } else {
+                            let pending = routing.pending_mishare_send.get_or_insert_with(Vec::new);
+                            for path in paths {
+                                if !pending.contains(&path) {
+                                    pending.push(path);
+                                }
+                            }
+                        }
+                        Some(true)
+                    });
+
+                    match flushed {
+                        Some(true) => {
+                            (state.on_activate_ui)();
+                            return;
+                        }
+                        Some(false) => return,
+                        None => continue,
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -245,6 +367,43 @@ impl IpcServer {
         runtime: Arc<Runtime>,
         on_activate_ui: Arc<dyn Fn() + Send + Sync>,
         on_shutdown: Arc<dyn Fn() + Send + Sync>,
+    ) -> io::Result<Arc<Self>> {
+        Self::start_inner(
+            runtime,
+            on_activate_ui,
+            on_shutdown,
+            DEFAULT_MISHARE_BATCH_DEBOUNCE,
+            DEFAULT_MISHARE_BATCH_MAX_WAIT,
+            DEFAULT_MISHARE_BATCH_CONTINUATION_WINDOW,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start_with_mishare_batch_window(
+        runtime: Arc<Runtime>,
+        on_activate_ui: Arc<dyn Fn() + Send + Sync>,
+        on_shutdown: Arc<dyn Fn() + Send + Sync>,
+        debounce: Duration,
+        max_wait: Duration,
+        continuation_window: Duration,
+    ) -> io::Result<Arc<Self>> {
+        Self::start_inner(
+            runtime,
+            on_activate_ui,
+            on_shutdown,
+            debounce,
+            max_wait,
+            continuation_window,
+        )
+    }
+
+    fn start_inner(
+        runtime: Arc<Runtime>,
+        on_activate_ui: Arc<dyn Fn() + Send + Sync>,
+        on_shutdown: Arc<dyn Fn() + Send + Sync>,
+        mishare_batch_debounce: Duration,
+        mishare_batch_max_wait: Duration,
+        mishare_batch_continuation_window: Duration,
     ) -> io::Result<Arc<Self>> {
         let rt = crate::host::async_rt::shared_runtime();
         let listener = {
@@ -264,6 +423,9 @@ impl IpcServer {
             routing: LatchMutex::new(ClientRoutingTable::default()),
             next_conn_id: AtomicU64::new(1),
             shutdown_tx,
+            mishare_batch_debounce,
+            mishare_batch_max_wait,
+            mishare_batch_continuation_window,
         });
 
         let accept_state = Arc::clone(&state);
@@ -302,13 +464,9 @@ impl IpcServer {
         })
     }
 
-    /// 向已连接主界面投递访达互传文件列表（若无界面连接则暂存至首个 `--ui` 连入后投递）并触发唤醒。
+    /// 向已连接主界面投递外部互传文件列表（经短窗口聚合后推送，无界面连接时暂存至首个 `--ui` 连入后消费）并触发唤醒。
     pub(crate) fn dispatch_open_mishare_send(&self, paths: Vec<PathBuf>) {
-        if paths.is_empty() {
-            return;
-        }
-        self.state.enqueue_or_broadcast_open_mishare_send(paths);
-        (self.state.on_activate_ui)();
+        self.state.enqueue_open_mishare_send(paths);
     }
 
     /// 向全部已连接客户端广播守护进程退出通知。
@@ -429,7 +587,7 @@ async fn handle_connection(
     let (tx, mut rx) = mpsc::unbounded_channel::<WireMessage>();
     let conn_id = state.next_conn_id.fetch_add(1, Ordering::Relaxed);
     let cloud_writer_epoch = state.client.allocate_cloud_writer_epoch();
-    let pending_mishare_send = state.routing.with(|routing| {
+    state.routing.with(|routing| {
         routing.connections.insert(
             conn_id,
             ConnectedClient {
@@ -438,14 +596,20 @@ async fn handle_connection(
             },
         );
         if hello == ClientRole::Ui {
-            routing.pending_mishare_send.take()
-        } else {
-            None
+            if let Some(paths) = routing.pending_mishare_send.take() {
+                routing.last_mishare_batch_delivered_at = Some(Instant::now());
+                // 冷启动竞态防护：UI 连入瞬间若已有尾批在聚合中，标记为续传追加而非覆盖，
+                // 并在同一把锁内先入队首批，确保发送顺序严格先于后续刷出任务。
+                if let Some(active) = routing.mishare_batch.as_mut() {
+                    active.append = true;
+                }
+                let _ = tx.send(WireMessage::Event(ServerEvent::OpenMiShareSend {
+                    paths,
+                    append: false,
+                }));
+            }
         }
     });
-    if let Some(paths) = pending_mishare_send {
-        let _ = tx.send(WireMessage::Event(ServerEvent::OpenMiShareSend { paths }));
-    }
 
     let (conn_closed_tx, conn_closed_rx) = watch::channel(false);
     let (writer_failed_tx, mut writer_failed_rx) = watch::channel(false);

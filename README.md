@@ -38,7 +38,7 @@
 ## Highlights
 
 - **Dual-Channel Cross-Device Clipboard**: Real-time bidirectional sync of plain text, rich text, and images between your computer and Xiaomi phones/tablets. Uses high-speed direct transfer on the same LAN and automatically falls back to Bluetooth Low Energy (BLE) for text when Wi-Fi is turned off on the phone.
-- **MiShare File Transfer**: Drag and drop files onto a device card for high-speed transfers, plus a built-in **Send with MiShare** Finder context menu on macOS. Supports high-speed LAN transfers with hotspot/BLE fallback, and prompts for confirmation on unauthorized inbound requests by default.
+- **MiShare File Transfer**: Drag and drop files onto a device card for high-speed transfers, plus a built-in **Send with MiShare** Finder context menu on macOS and optional File Explorer context menu / **Send to** integration on Windows (**Settings → General**). Supports high-speed LAN transfers with hotspot/BLE fallback, and prompts for confirmation on unauthorized inbound requests by default.
 - **Phone Notification Relay**: Pushes SMS messages, verification codes, and app notifications to your desktop in real time. Toast popups support one-click copying of verification codes or full text, and filter out media playback controls (such as track changes) by default.
 - **Screen Mirroring & Continuity**: Mirror your phone screen with desktop mouse reverse touch control in a dedicated hardware-rendered window, monitor phone screen state and battery in real time, ring your phone to find it, browse and download phone files remotely, and access Xiaomi Cloud (Photos, Notes, Tasks, and Find Device).
 - **Ultra-Lightweight Background Daemon & Built-In Updates**: Built natively in pure Rust + GPUI with automatic system light/dark theme switching. The background daemon stays in the system tray with zero GPU usage and frees all graphics memory as soon as the main window closes. Built-in stable / nightly update checks are available in **Settings → About**.
@@ -120,6 +120,8 @@ AppImage and `.tar.gz` still depend on system graphics libraries. If launch fail
 6. **Recommended macOS Setup**
    - **Switch to the standalone `MacBook` identity**: Open **Settings → Interconnect**, follow the prompt to request a standalone certificate for the first time, and switch to `MacBook` mode (prefers LAN and prevents automatic Wi-Fi switching by default for smoother same-network MiShare and Screen Mirroring reverse control).
    - **Enable Finder right-click sending**: Open macOS **System Settings → General → Login Items & Extensions → Finder Extensions** and enable the Xiaomi Interconnect extension to get **Send with MiShare** in Finder's right-click menu.
+7. **Windows Right-Click MiShare Menu (Optional)**
+   - Open **Settings → General → Explorer Menu** to toggle the per-user **File Context Menu** (top-level on Windows 10; under **Show more options** on Windows 11) or the **"Send to" Menu** shortcut without administrator privileges. Moving the portable executable or switching the UI language automatically refreshes the registered paths and labels.
 
 ---
 

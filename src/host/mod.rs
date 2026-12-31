@@ -26,6 +26,7 @@ pub mod ring_audio;
 pub(crate) mod slow_io;
 pub mod storage;
 pub mod updater;
+pub(crate) mod windows_context_menu;
 pub(crate) mod lock_policy;
 pub(crate) mod legacy_digest;
 pub(crate) mod legacy_stream;

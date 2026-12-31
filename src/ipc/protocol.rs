@@ -74,6 +74,23 @@ pub(crate) enum WireMessage {
     Event(ServerEvent),
 }
 
+/// 服务端推送至主界面的外部互传待发送批次。
+/// `append == true` 表示该批属于上一轮多选唤起的续传批次，UI 应去重追加而非覆盖。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ExternalMiShareSend {
+    pub(crate) paths: Vec<PathBuf>,
+    pub(crate) append: bool,
+}
+
+impl From<Vec<PathBuf>> for ExternalMiShareSend {
+    fn from(paths: Vec<PathBuf>) -> Self {
+        Self {
+            paths,
+            append: false,
+        }
+    }
+}
+
 /// 服务端向已连接客户端推送的事件。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum ServerEvent {
@@ -94,7 +111,12 @@ pub(crate) enum ServerEvent {
     /// 通知主界面进程置前并激活主窗口。
     ActivateWindow,
     /// 通知主界面进程进入互传页并暂存待发送的外部文件路径。
-    OpenMiShareSend { paths: Vec<PathBuf> },
+    /// `append == true` 表示该批属于上一轮多选唤起的续传批次，UI 应去重追加而非覆盖。
+    OpenMiShareSend {
+        paths: Vec<PathBuf>,
+        #[serde(default)]
+        append: bool,
+    },
     /// 通知客户端守护进程即将退出。
     Shutdown,
 }
@@ -111,6 +133,8 @@ pub(crate) enum BoolSettingKey {
     SpoofAsPad,
     HistoryPersistence,
     Autostart,
+    WindowsContextMenu,
+    WindowsSendTo,
     ClipboardSync,
 }
 

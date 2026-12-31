@@ -66,6 +66,8 @@ pub(crate) struct UiFullSnapshot {
     pub clipboard_sync_enabled: bool,
     pub mishare_save_dir: String,
     pub autostart_enabled: bool,
+    pub windows_context_menu_enabled: bool,
+    pub windows_sendto_enabled: bool,
     pub account_user_name: String,
 }
 
@@ -141,6 +143,10 @@ impl Runtime {
                     .into_owned()
             }),
             autostart_enabled: crate::host::autostart::is_enabled().unwrap_or(false),
+            windows_context_menu_enabled:
+                crate::host::windows_context_menu::is_context_menu_enabled().unwrap_or(false),
+            windows_sendto_enabled: crate::host::windows_context_menu::is_sendto_enabled()
+                .unwrap_or(false),
             account_user_name,
         }
     }

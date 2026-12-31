@@ -23,7 +23,8 @@ use crate::runtime::runtime_build_id;
 
 use super::framing::{read_frame, write_frame};
 use super::protocol::{
-    ClientRole, RpcRequest, RpcResponse, ServerEvent, SettingsRpc, TypedRpc, WireMessage,
+    ClientRole, ExternalMiShareSend, RpcRequest, RpcResponse, ServerEvent, SettingsRpc, TypedRpc,
+    WireMessage,
 };
 use super::transport::IpcStream;
 
@@ -79,7 +80,7 @@ struct IpcClientInner {
     disconnected_tx: watch::Sender<bool>,
     shutdown_tx: watch::Sender<bool>,
     activate_notify: Notify,
-    open_mishare_queue: LatchMutex<VecDeque<Vec<PathBuf>>>,
+    open_mishare_queue: LatchMutex<VecDeque<ExternalMiShareSend>>,
     open_mishare_notify: Notify,
 }
 
@@ -140,8 +141,9 @@ impl IpcClientInner {
             ServerEvent::ActivateWindow => {
                 self.activate_notify.notify_one();
             }
-            ServerEvent::OpenMiShareSend { paths } => {
-                self.open_mishare_queue.with(|queue| queue.push_back(paths));
+            ServerEvent::OpenMiShareSend { paths, append } => {
+                self.open_mishare_queue
+                    .with(|queue| queue.push_back(ExternalMiShareSend { paths, append }));
                 self.open_mishare_notify.notify_one();
             }
             ServerEvent::Shutdown => {
@@ -224,7 +226,7 @@ impl IpcClientInner {
         }
     }
 
-    fn pop_open_mishare_send(&self) -> Option<Vec<PathBuf>> {
+    fn pop_open_mishare_send(&self) -> Option<ExternalMiShareSend> {
         self.open_mishare_queue.with(|queue| queue.pop_front())
     }
 
@@ -401,14 +403,14 @@ impl IpcClient {
         self.inner.activate_notify.notified().await;
     }
 
-    /// 等待服务端推送下一次访达右键互传文件列表（无丢失唤醒）。
-    pub(crate) async fn wait_open_mishare_send(&self) -> Vec<PathBuf> {
+    /// 等待服务端推送下一次外部互传待发送文件批次（无丢失唤醒）。
+    pub(crate) async fn wait_open_mishare_send(&self) -> ExternalMiShareSend {
         loop {
             let notified = self.inner.open_mishare_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if let Some(paths) = self.inner.pop_open_mishare_send() {
-                return paths;
+            if let Some(send) = self.inner.pop_open_mishare_send() {
+                return send;
             }
             notified.await;
         }

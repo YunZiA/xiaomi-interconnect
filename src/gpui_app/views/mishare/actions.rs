@@ -16,16 +16,23 @@ pub(super) enum TransferAction {
 }
 
 impl MiShareView {
-    /// 暂存来自访达右键等外部入口的文件列表，并自动展开设备列表等待用户点选目标。
+    /// 暂存来自访达右键或 Windows 右键/发送到等外部入口的文件列表，并自动展开设备列表等待用户点选目标。
+    /// `append == true` 且已有暂存文件时，按到达顺序去重追加而非覆盖，并保留纯文件夹尾批前的已有文件。
     pub(crate) fn stage_external_send_files(
         &mut self,
         paths: Vec<PathBuf>,
+        append: bool,
         cx: &mut Context<Self>,
     ) {
         // 其他程序送来的文件不能继承工作台内为另一批文件做出的选择。
         self.take_send_mode();
-        let mut seen = HashSet::new();
-        let mut valid_files = Vec::new();
+        let appending = append && !self.pending_send_files.is_empty();
+        let mut seen: HashSet<PathBuf> = if appending {
+            self.pending_send_files.iter().cloned().collect()
+        } else {
+            HashSet::new()
+        };
+        let mut new_valid_files = Vec::new();
         let mut dir_count = 0usize;
 
         for path in paths {
@@ -33,29 +40,52 @@ impl MiShareView {
                 continue;
             }
             if path.is_file() {
-                valid_files.push(path);
+                new_valid_files.push(path);
             } else if path.is_dir() {
                 dir_count += 1;
             }
         }
 
-        if valid_files.is_empty() {
-            self.pending_send_files.clear();
-            let message = if dir_count > 0 {
-                tr(
-                    "小米互传暂不支持直接发送文件夹，请选择文件",
-                    "MiShare does not support sending folders directly. Please select files.",
-                )
-            } else {
-                tr("未找到可发送的本地文件", "No local files found to send")
-            };
-            self.show_toast(message, cx);
-            cx.notify();
-            return;
+        if appending {
+            if new_valid_files.is_empty() {
+                // 续传尾批仅包含文件夹或已暂存重复项时，保留已有待发文件不清空。
+                if dir_count > 0 {
+                    let file_count = self.pending_send_files.len();
+                    self.show_toast(
+                        match current_locale() {
+                            Locale::ZhCn => {
+                                format!("已忽略 {dir_count} 个文件夹，请点击目标设备发送其余 {file_count} 个文件")
+                            }
+                            Locale::EnUs => format!(
+                                "Ignored {dir_count} folder(s); click a device to send {file_count} file(s)"
+                            ),
+                        },
+                        cx,
+                    );
+                }
+                cx.notify();
+                return;
+            }
+            self.pending_send_files.extend(new_valid_files);
+        } else {
+            if new_valid_files.is_empty() {
+                self.pending_send_files.clear();
+                let message = if dir_count > 0 {
+                    tr(
+                        "小米互传暂不支持直接发送文件夹，请选择文件",
+                        "MiShare does not support sending folders directly. Please select files.",
+                    )
+                } else {
+                    tr("未找到可发送的本地文件", "No local files found to send")
+                };
+                self.show_toast(message, cx);
+                cx.notify();
+                return;
+            }
+            self.pending_send_files = new_valid_files;
         }
 
-        let file_count = valid_files.len();
-        self.pending_send_files = valid_files;
+        let file_count = self.pending_send_files.len();
         self.list.top();
         self.set_expanded(true, cx);
         if dir_count > 0 {

@@ -14,6 +14,30 @@ pub fn tray_tooltip() -> &'static str {
     super::common::app_name()
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn windows_context_menu_label() -> &'static str {
+    tr("使用小米互传发送", "Send with Xiaomi MiShare")
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const fn windows_sendto_shortcut_file_for(locale: Locale) -> &'static str {
+    match locale {
+        Locale::ZhCn => "小米互传.lnk",
+        Locale::EnUs => "Xiaomi MiShare.lnk",
+    }
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub fn windows_sendto_shortcut_file() -> &'static str {
+    windows_sendto_shortcut_file_for(current_locale())
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub const ALL_WINDOWS_SENDTO_SHORTCUT_FILES: &[&str] = &[
+    windows_sendto_shortcut_file_for(Locale::ZhCn),
+    windows_sendto_shortcut_file_for(Locale::EnUs),
+];
+
 pub fn notify_clipboard_received() -> &'static str {
     tr("收到剪贴板", "Clipboard Received")
 }

@@ -612,7 +612,12 @@ impl Runtime {
     ) -> anyhow::Result<()> {
         self.update_config(|config| config.language = language)?;
         #[cfg(not(test))]
-        crate::i18n::set_language_preference(language);
+        {
+            crate::i18n::set_language_preference(language);
+            if let Err(err) = crate::host::windows_context_menu::sync_if_enabled() {
+                tracing::warn!(%err, "切换语言后同步 Windows 右键互传菜单文案失败");
+            }
+        }
         self.clipboard.tray_flash_changed.notify_one();
         Ok(())
     }

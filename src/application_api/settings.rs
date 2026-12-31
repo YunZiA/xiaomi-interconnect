@@ -54,6 +54,8 @@ impl SettingsApi<'_> {
                     history_persistence_enabled: true,
                     history_ttl_seconds: ipc.history_ttl_seconds(),
                     autostart_enabled: false,
+                    windows_context_menu_enabled: false,
+                    windows_sendto_enabled: false,
                     clipboard_sync_enabled: true,
                     mishare_save_dir: ipc.mishare_save_dir().to_string_lossy().into_owned(),
                     language: ipc.language(),
@@ -80,6 +82,10 @@ impl SettingsApi<'_> {
             history_persistence_enabled: rt.history_persistence_enabled(),
             history_ttl_seconds: rt.get_history_ttl_seconds(),
             autostart_enabled: crate::host::autostart::is_enabled().unwrap_or(false),
+            windows_context_menu_enabled:
+                crate::host::windows_context_menu::is_context_menu_enabled().unwrap_or(false),
+            windows_sendto_enabled: crate::host::windows_context_menu::is_sendto_enabled()
+                .unwrap_or(false),
             clipboard_sync_enabled: rt.clipboard_sync_enabled(),
             mishare_save_dir: rt.mishare_save_dir().unwrap_or_else(|| {
                 rt.file_transfer
@@ -100,6 +106,8 @@ impl SettingsApi<'_> {
         set_spoof_as_pad => (SpoofAsPad, set_spoof_as_pad),
         set_history_persistence => (HistoryPersistence, set_clipboard_history_persistence),
         set_autostart => (Autostart, set_autostart_enabled),
+        set_windows_context_menu => (WindowsContextMenu, set_windows_context_menu_enabled),
+        set_windows_sendto => (WindowsSendTo, set_windows_sendto_enabled),
         set_clipboard_sync_enabled => (ClipboardSync, set_clipboard_sync_enabled),
     }
 

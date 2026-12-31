@@ -143,6 +143,11 @@ impl MiShareView {
         self.pending_send_files.len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_send_files_for_test(&self) -> &[PathBuf] {
+        &self.pending_send_files
+    }
+
     fn render_firewall_hint_banner(
         &self,
         layout: PageLayout,
