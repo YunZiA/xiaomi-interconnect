@@ -40,4 +40,4 @@ pwsh -File scripts/gen_gpui_shaders.ps1
 > 仓库中的 `scripts/gen_gpui_shaders.sh`（配合 Wine `vkd3d-shader`）仅保留作历史参考，**不应用于生产 Windows 发布包**。`vkd3d-shader 2.1` 在编译含 `SV_ClipDistance` 的 `monochrome_sprite_ps` / `subpixel_sprite_ps` 时存在已知的 DXBC `ISGN` 差异，可能导致部分 Windows 显卡驱动下文字渲染异常。
 
 > [!NOTE]
-> 待通过上述 `windows-latest` 工作流生成的 16 份微软原生 `fxc.exe` `.cso` 文件提交入库后，可在 `scripts/check_arch.sh` 的 `check_d3d11_shaders.py` 调用处追加 `--require-microsoft-fxc`，永久锁死防止非微软编译器产物回流。
+> `scripts/check_arch.sh` 已启用 `scripts/check_d3d11_shaders.py --require-microsoft-fxc`，强制校验全部 16 份 `.cso` 均为微软原生 `fxc.exe` 编译产物，永久拦截非微软编译器（如 `vkd3d-shader`）产物回流。

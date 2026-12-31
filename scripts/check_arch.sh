@@ -563,9 +563,7 @@ if ! rg -q 'DxgiFromVisual' src/services/mirror/wgpu_window/renderer.rs; then
     FAILED=1
 fi
 
-# Windows D3D11 预编译着色器防回退门禁
-# 待通过 .github/workflows/build-windows-shaders.yml 在 windows-latest 生成并提交微软原生 fxc.exe 的 16 份 .cso 后，
-# 可在下方追加 `--require-microsoft-fxc` 永久锁死，防止 Wine vkd3d-shader 产物回流。
+# Windows D3D11 预编译着色器防回退门禁（强制要求微软原生 fxc.exe 产物，永久禁止 Wine vkd3d-shader 回流）
 if ! python3 scripts/check_d3d11_shaders.py --self-test >/dev/null; then
     echo "[门禁失败] scripts/check_d3d11_shaders.py --self-test 自检失败"
     echo "scripts/check_d3d11_shaders.py"
@@ -573,7 +571,7 @@ if ! python3 scripts/check_d3d11_shaders.py --self-test >/dev/null; then
     FAILED=1
 fi
 
-if ! python3 scripts/check_d3d11_shaders.py; then
+if ! python3 scripts/check_d3d11_shaders.py --require-microsoft-fxc; then
     FAILED=1
 fi
 
