@@ -363,7 +363,39 @@ impl RemoteFilesView {
         self.refresh_remote_files(Some(device_id), cx);
     }
 
+    /// 连续输入搜索词时按 `SEARCH_DEBOUNCE` 防抖；清空输入时立即取消待发任务并恢复目录视图。
+    pub(crate) fn schedule_search_remote_files(
+        &mut self,
+        query: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_search_task = None;
+        if query.trim().is_empty() {
+            self.search_remote_files(query, cx);
+            return;
+        }
+        let account_generation = self.account_generation;
+        let revision = Arc::downgrade(&self.remote_revision);
+        let device_id = self.remote_file_device_id.clone();
+        let request_generation = self.request_generation;
+        self.pending_search_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SEARCH_DEBOUNCE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.pending_search_task = None;
+                if !this.remote_callback_current(&revision, cx)
+                    || this.account_generation != account_generation
+                    || this.remote_file_device_id != device_id
+                    || this.request_generation != request_generation
+                {
+                    return;
+                }
+                this.search_remote_files(query, cx);
+            });
+        }));
+    }
+
     pub(crate) fn search_remote_files(&mut self, query: String, cx: &mut Context<Self>) {
+        self.pending_search_task = None;
         let trimmed = query.trim().to_string();
         let dev_id = self
             .remote_file_device_id
@@ -393,6 +425,9 @@ impl RemoteFilesView {
             cx.notify();
             return;
         }
+        #[cfg(test)]
+        self.dispatched_searches
+            .push((dev_id.clone(), trimmed.clone()));
         let generation = self.begin_request(cx);
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {

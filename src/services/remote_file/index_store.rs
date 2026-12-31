@@ -116,6 +116,26 @@ fn subtree_bounds(dir_path: &str) -> (String, String) {
     (format!("{dir_path}/"), format!("{dir_path}0"))
 }
 
+/// 按字面子串进行大小写不敏感匹配；调用方须保证 `query_lower` 已转为小写。
+///
+/// ASCII 文本走零堆分配字节窗口比对；包含非 ASCII 字符时回退至 Rust 的 Unicode 小写折叠。
+pub(super) fn contains_case_insensitive_lower(haystack: &str, query_lower: &str) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() {
+        if !query_lower.is_ascii() {
+            return false;
+        }
+        let q = query_lower.as_bytes();
+        return haystack
+            .as_bytes()
+            .windows(q.len())
+            .any(|window| window.eq_ignore_ascii_case(q));
+    }
+    haystack.to_lowercase().contains(query_lower)
+}
+
 fn row_to_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<RemoteFileEntry> {
     let size: i64 = row.get(5)?;
     let category_code: i32 = row.get(8)?;
@@ -618,21 +638,48 @@ impl RemoteFileService {
             return Ok(Vec::new());
         }
         let conn = open_ro_at(&self.index_db_path(&norm_id))?;
-        let sql = format!(
-            "SELECT {SELECT_ENTRY_COLUMNS} FROM entries ORDER BY is_dir DESC, modified_at DESC"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let mut rows = stmt.query([])?;
-        let mut out = Vec::new();
+        let mut scan_stmt =
+            conn.prepare("SELECT rowid, path, name, is_dir, modified_at FROM entries")?;
+        let mut rows = scan_stmt.query([])?;
+        // 第一遍仅借用名称/路径筛选，只收集轻量排序键，避免对未命中行做全表排序和记录构造。
+        let mut candidates: Vec<(bool, i64, i64)> = Vec::new();
         while let Some(row) = rows.next()? {
-            let entry = row_to_entry(row)?;
-            if entry.name.to_lowercase().contains(query_lower)
-                || entry.path.to_lowercase().contains(query_lower)
+            let path = row.get_ref(1)?.as_str()?;
+            let name = row.get_ref(2)?.as_str()?;
+            if contains_case_insensitive_lower(name, query_lower)
+                || contains_case_insensitive_lower(path, query_lower)
             {
-                out.push(entry);
-                if out.len() >= limit {
-                    break;
-                }
+                let rowid: i64 = row.get(0)?;
+                let is_dir = row.get::<_, i64>(3)? != 0;
+                let modified_at: i64 = row.get(4)?;
+                candidates.push((is_dir, modified_at, rowid));
+            }
+        }
+        drop(rows);
+        drop(scan_stmt);
+
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let cmp = |a: &(bool, i64, i64), b: &(bool, i64, i64)| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+        };
+        if candidates.len() > limit {
+            candidates.select_nth_unstable_by(limit, cmp);
+            candidates.truncate(limit);
+        }
+        candidates.sort_unstable_by(cmp);
+
+        let fetch_sql = format!("SELECT {SELECT_ENTRY_COLUMNS} FROM entries WHERE rowid = ?1");
+        let mut fetch_stmt = conn.prepare(&fetch_sql)?;
+        let mut out = Vec::with_capacity(candidates.len());
+        for &(_, _, rowid) in &candidates {
+            match fetch_stmt.query_row(params![rowid], row_to_entry) {
+                Ok(entry) => out.push(entry),
+                Err(rusqlite::Error::QueryReturnedNoRows) => {}
+                Err(err) => return Err(err.into()),
             }
         }
         Ok(out)
@@ -759,5 +806,168 @@ impl RemoteFileService {
         open_ro_at(&db_path)
             .and_then(|conn| count_entries_in_conn(&conn))
             .unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 原先的全量排序再扫描基线实现，用于逐项核对先过滤再排序的内容与顺序完全一致。
+    fn baseline_query_search_entries(
+        db_path: &Path,
+        query_lower: &str,
+        limit: usize,
+    ) -> Vec<RemoteFileEntry> {
+        let conn = open_ro_at(db_path).unwrap();
+        let sql = format!(
+            "SELECT {SELECT_ENTRY_COLUMNS} FROM entries ORDER BY is_dir DESC, modified_at DESC"
+        );
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().unwrap() {
+            let entry = row_to_entry(row).unwrap();
+            if entry.name.to_lowercase().contains(query_lower)
+                || entry.path.to_lowercase().contains(query_lower)
+            {
+                out.push(entry);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
+    fn make_entry(path: &str, name: &str, is_dir: bool, modified_at: i64) -> RemoteFileEntry {
+        RemoteFileEntry {
+            id: path.to_string(),
+            name: name.to_string(),
+            path: path.to_string(),
+            parent_path: RemoteFileService::parent_remote_path(path),
+            is_dir,
+            size: if is_dir { 0 } else { 1024 },
+            modified_at,
+            mime_type: if is_dir {
+                "inode/directory".into()
+            } else {
+                "application/octet-stream".into()
+            },
+            category: RemoteFileCategory::Document,
+            source_engine: RemoteFileEngineKind::MilinkDistributedRpc,
+            mirror_resource_url: None,
+            local_cache_path: None,
+        }
+    }
+
+    #[test]
+    fn contains_case_insensitive_lower_matches_rust_unicode_folding() {
+        assert!(contains_case_insensitive_lower("Report_2026.PDF", "report"));
+        assert!(contains_case_insensitive_lower("Report_2026.PDF", "pdf"));
+        assert!(!contains_case_insensitive_lower("Report_2026.PDF", "报告单"));
+        assert!(contains_case_insensitive_lower("体检报告单.pdf", "报告单"));
+        assert!(contains_case_insensitive_lower("Été_vacances.jpg", &"É".to_lowercase()));
+        assert!(contains_case_insensitive_lower("Été_vacances.jpg", "été"));
+        assert!(contains_case_insensitive_lower("İstanbul_map.png", &"İ".to_lowercase()));
+        assert!(contains_case_insensitive_lower("İstanbul_map.png", "i"));
+        assert!(contains_case_insensitive_lower("100%_done_[v1]*? 'a'.txt", "%_done_[v1]*? 'a'"));
+        assert!(!contains_case_insensitive_lower("short", "longer_query"));
+        assert!(contains_case_insensitive_lower("anything", ""));
+    }
+
+    #[test]
+    fn query_search_entries_matches_baseline_across_unicode_specials_ties_and_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        let service = RemoteFileService::new("fixture-local", dir.path());
+        let peer = "FEED0002";
+
+        let mut entries = vec![
+            // 中文短词（目录、文件名、仅父路径命中）
+            make_entry("/sdcard/医疗/报告单", "报告单", true, 2000),
+            make_entry("/sdcard/医疗/报告单/体检.pdf", "体检.pdf", false, 2000),
+            make_entry("/sdcard/文档/2026报告单.pdf", "2026报告单.pdf", false, 2000),
+            make_entry("/sdcard/DCIM/照片合集", "照片合集", true, 1500),
+            make_entry("/sdcard/DCIM/照片合集/海边.jpg", "海边.jpg", false, 1800),
+            make_entry("/sdcard/Pictures/旅行照片_01.jpg", "旅行照片_01.jpg", false, 1800),
+            // 混合大小写与非 ASCII Unicode 折叠（É/é、İ）
+            make_entry("/sdcard/Work/Été", "Été", true, 3000),
+            make_entry("/sdcard/Work/été_notes.txt", "été_notes.txt", false, 3000),
+            make_entry("/sdcard/Work/REPORT_final.docx", "REPORT_final.docx", false, 2500),
+            make_entry("/sdcard/Work/İstanbul_guide.md", "İstanbul_guide.md", false, 2600),
+            // 特殊字符（不得按 SQL LIKE 通配符解释）
+            make_entry("/sdcard/Misc/100%_raw_[1]*? 'x' space.txt", "100%_raw_[1]*? 'x' space.txt", false, 2200),
+            make_entry("/sdcard/Misc/1000XrawX1X.txt", "1000XrawX1X.txt", false, 2300),
+            // 相同时间戳下的目录与文件混排
+            make_entry("/sdcard/Tie/tie_file_a.txt", "tie_file_a.txt", false, 5000),
+            make_entry("/sdcard/Tie/tie_dir_a", "tie_dir_a", true, 5000),
+            make_entry("/sdcard/Tie/tie_file_b.txt", "tie_file_b.txt", false, 5000),
+            make_entry("/sdcard/Tie/tie_dir_b", "tie_dir_b", true, 5000),
+        ];
+
+        // 超过 500 项命中数据（混合目录与文件、相同与不同时间戳），验证 select_nth + 排序 + 500 截断与基线逐项一致。
+        for i in 0..540i64 {
+            let is_dir = i % 17 == 0;
+            // 故意制造相同时间戳批次与非单调时间戳
+            let modified_at = 10_000 + ((i * 37) % 50) * 10;
+            let name = if is_dir {
+                format!("bulk_dir_{i:04}")
+            } else {
+                format!("bulk_file_{i:04}.dat")
+            };
+            let path = format!("/sdcard/Bulk/{name}");
+            entries.push(make_entry(&path, &name, is_dir, modified_at));
+        }
+
+        service.upsert_entries(peer, entries, false).unwrap();
+        let norm_id = canonical_peer_key(peer);
+        let db_path = service.index_db_path(&norm_id);
+
+        let queries = [
+            "报告单",
+            "照片",
+            "É",
+            "é",
+            "İ",
+            "report",
+            "%",
+            "_",
+            "*",
+            "?",
+            "[",
+            "'",
+            " ",
+            "100%_raw_[1]*? 'x' space",
+            "tie_",
+            "bulk_",
+            "不存在的关键词_xyz",
+        ];
+
+        for raw_query in queries {
+            let q = raw_query.to_lowercase();
+            let expected = baseline_query_search_entries(&db_path, &q, 500);
+            let actual = service.query_search_entries(peer, &q, 500).unwrap();
+            assert_eq!(
+                actual, expected,
+                "查询 `{raw_query}` 的结果内容或顺序与基线不一致"
+            );
+        }
+
+        // 单独核验特殊字符 `%` / `_` 没有误匹配 `1000XrawX1X.txt`，且超过 500 条命中被正确截断至 500 条。
+        let pct = service.query_search_entries(peer, "%", 500).unwrap();
+        assert_eq!(pct.len(), 1);
+        assert_eq!(pct[0].name, "100%_raw_[1]*? 'x' space.txt");
+
+        let tie = service.query_search_entries(peer, "tie_", 500).unwrap();
+        assert_eq!(tie.len(), 4);
+        assert!(tie[0].is_dir && tie[1].is_dir);
+        assert!(!tie[2].is_dir && !tie[3].is_dir);
+
+        let bulk = service.query_search_entries(peer, "bulk_", 500).unwrap();
+        assert_eq!(bulk.len(), 500);
+        // 所有目录必须排在文件之前
+        let first_file_idx = bulk.iter().position(|e| !e.is_dir).unwrap();
+        assert!(bulk[..first_file_idx].iter().all(|e| e.is_dir));
+        assert!(bulk[first_file_idx..].iter().all(|e| !e.is_dir));
     }
 }

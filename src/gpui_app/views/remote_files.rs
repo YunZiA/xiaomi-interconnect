@@ -32,6 +32,9 @@ mod upload;
 use name_editor::NameEdit;
 use toolbar::ToolbarMenu;
 
+/// 连续输入搜索时的防抖间隔：合并短时间内的按键变化，避免反复触发本地索引与远端 RPC 搜索。
+const SEARCH_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// 批量上传完成后的结果摘要，用于部分失败或全部失败时保留原因并支持一键重试失败项。
 #[derive(Clone, Debug)]
 pub(super) struct UploadBatchReport {
@@ -62,6 +65,10 @@ pub(crate) struct RemoteFilesView {
     toolbar_menu: Option<ToolbarMenu>,
     name_input: Entity<TextInput>,
     remote_file_search_input: Entity<TextInput>,
+    /// 待发防抖搜索任务；新输入、回车、清空、切换设备或离开页面时置 `None` 即自动取消。
+    pending_search_task: Option<gpui::Task<()>>,
+    #[cfg(test)]
+    dispatched_searches: Vec<(String, String)>,
 }
 
 impl_page_services!(RemoteFilesView);
@@ -92,7 +99,11 @@ impl RemoteFilesView {
         cx.subscribe(
             &remote_file_search_input,
             |this, _, event: &TextInputEvent, cx| match event {
-                TextInputEvent::Changed(text) | TextInputEvent::Submitted(text) => {
+                TextInputEvent::Changed(text) => {
+                    this.schedule_search_remote_files(text.clone(), cx);
+                }
+                TextInputEvent::Submitted(text) => {
+                    this.pending_search_task = None;
                     this.search_remote_files(text.clone(), cx);
                 }
             },
@@ -117,6 +128,7 @@ impl RemoteFilesView {
                 this.account_generation = generation;
                 this.remote_owner = owner;
                 this.remote_revision = Arc::new(profile.identity_revision);
+                this.pending_search_task = None;
                 this.request_generation = this.request_generation.wrapping_add(1);
                 this.remote_file_device_id =
                     default_remote_file_device_id(&this.snapshot(cx).devices);
@@ -166,6 +178,9 @@ impl RemoteFilesView {
             toolbar_menu: None,
             name_input,
             remote_file_search_input,
+            pending_search_task: None,
+            #[cfg(test)]
+            dispatched_searches: Vec::new(),
         }
     }
 
@@ -176,6 +191,7 @@ impl RemoteFilesView {
 
     /// 新的设备、目录、分类或搜索查询取代旧查询，迟到的结果不得覆盖当前列表。
     fn begin_request(&mut self, cx: &mut Context<Self>) -> u64 {
+        self.pending_search_task = None;
         self.name_edit = None;
         self.request_generation = self.request_generation.wrapping_add(1);
         self.remote_file_loading = true;
@@ -224,6 +240,7 @@ impl WorkspacePage for RemoteFilesView {
         self.reload_current_query(cx);
     }
     fn on_deactivate(&mut self, cx: &mut Context<Self>) {
+        self.pending_search_task = None;
         self.clear_confirmation(cx);
         self.close_popovers(cx);
         self.request_generation = self.request_generation.wrapping_add(1);
@@ -250,6 +267,7 @@ impl WorkspacePage for RemoteFilesView {
             return true;
         }
         if !self.remote_file_search_input.read(cx).text().is_empty() {
+            self.pending_search_task = None;
             self.remote_file_search_input
                 .update(cx, |i, cx| i.set_text_silent("", cx));
             self.refresh_remote_files(self.remote_file_device_id.clone(), cx);
@@ -1028,6 +1046,9 @@ mod entity_tests {
         });
     }
 }
+
+#[cfg(test)]
+mod search_tests;
 
 #[cfg(all(test, debug_assertions))]
 mod toolbar_tests;
