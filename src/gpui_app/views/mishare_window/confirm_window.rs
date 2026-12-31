@@ -38,6 +38,8 @@ pub enum ConfirmPhase {
 
 pub struct MiShareConfirmWindow {
     focus_handle: FocusHandle,
+    /// 通过 `text_setup` 单源实测验证后的界面字体；为 `None` 时保持 GPUI 默认系统字体。
+    ui_font: Option<gpui::SharedString>,
     /// 按从左到右的操作位置复用，失败且可重试时有四个按钮。
     action_focus: [FocusHandle; 4],
     client: Option<AppClient>,
@@ -91,6 +93,7 @@ impl MiShareConfirmWindow {
         };
         let win = Self {
             focus_handle: cx.focus_handle(),
+            ui_font: crate::gpui_app::text_setup::ui_font_for_app(cx),
             action_focus: std::array::from_fn(|_| cx.focus_handle()),
             client,
             window_handle,

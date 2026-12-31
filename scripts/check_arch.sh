@@ -369,6 +369,11 @@ check_absent \
     '\.text_size\(px\((11\.?0?|11\.5|12\.?0?|12\.5|13\.?0?|13\.5|14\.?0?|14\.5|15\.?0?)\)\)|\.rounded\(px\((4|6|7|8|10|12|14|16)\.0\)\)' src/gpui_app/
 
 check_absent \
+    "GPUI 字体探测与文本渲染模式配置必须统一收口至 text_setup.rs" \
+    '\b(all_font_names|set_text_rendering_mode)\s*\(' \
+    src/gpui_app/ --glob '*.rs' --glob '!text_setup.rs'
+
+check_absent \
     "设置中心界面文案禁止使用中点符号「·」拼接字段" \
     '·' src/gpui_app/views/control_center/ --glob '*.rs'
 
@@ -559,56 +564,29 @@ if ! rg -q 'DxgiFromVisual' src/services/mirror/wgpu_window/renderer.rs; then
 fi
 
 # Windows D3D11 预编译着色器防回退门禁
-if ! python3 - <<'PY'
-import pathlib, re, struct, sys
-
-cfg_text = pathlib.Path(".cargo/config.toml").read_text(encoding="utf-8")
-if "GPUI_SHADERS_DIR" not in cfg_text or "assets/windows/gpui_d3d11_shaders" not in cfg_text:
-    print("[门禁失败] .cargo/config.toml 必须配置 GPUI_SHADERS_DIR 指向 assets/windows/gpui_d3d11_shaders", file=sys.stderr)
-    sys.exit(1)
-
-shader_dir = pathlib.Path("assets/windows/gpui_d3d11_shaders")
-modules = [
-    "quad", "opaque_quad", "shadow", "path_tile",
-    "underline", "monochrome_sprite", "subpixel_sprite", "polychrome_sprite",
-]
-for mod in modules:
-    for suffix in ("vs", "ps"):
-        path = shader_dir / f"{mod}_{suffix}.cso"
-        if not path.is_file():
-            print(f"[门禁失败] 缺少 Windows D3D11 预编译着色器: {path}", file=sys.stderr)
-            sys.exit(1)
-        raw = path.read_bytes()
-        if len(raw) < 28 or raw[:4] != b"DXBC" or struct.unpack_from("<I", raw, 24)[0] != len(raw):
-            print(f"[门禁失败] Windows D3D11 预编译着色器格式无效: {path}", file=sys.stderr)
-            sys.exit(1)
-
-checksum_file = shader_dir / "CRATE_CHECKSUM"
-if not checksum_file.is_file():
-    print(f"[门禁失败] 缺少 {checksum_file}", file=sys.stderr)
-    sys.exit(1)
-expected_checksum = checksum_file.read_text(encoding="utf-8").strip()
-
-lock_text = pathlib.Path("Cargo.lock").read_text(encoding="utf-8")
-match = re.search(
-    r'\[\[package\]\]\s+name = "gpui_renderer_d3d11"\s+version = "[^"]+"\s+source = "[^"]+"\s+checksum = "([0-9a-f]+)"',
-    lock_text,
-)
-if not match:
-    print("[门禁失败] Cargo.lock 中未找到 gpui_renderer_d3d11 包条目", file=sys.stderr)
-    sys.exit(1)
-actual_checksum = match.group(1)
-if actual_checksum != expected_checksum:
-    print(
-        f"[门禁失败] gpui_renderer_d3d11 校验和已变更（Cargo.lock={actual_checksum}, CRATE_CHECKSUM={expected_checksum}），"
-        "请使用 scripts/gen_gpui_shaders.sh 重新生成 .cso 并更新 CRATE_CHECKSUM",
-        file=sys.stderr,
-    )
-    sys.exit(1)
-PY
-then
+# 待通过 .github/workflows/build-windows-shaders.yml 在 windows-latest 生成并提交微软原生 fxc.exe 的 16 份 .cso 后，
+# 可在下方追加 `--require-microsoft-fxc` 永久锁死，防止 Wine vkd3d-shader 产物回流。
+if ! python3 scripts/check_d3d11_shaders.py --self-test >/dev/null; then
+    echo "[门禁失败] scripts/check_d3d11_shaders.py --self-test 自检失败"
+    echo "scripts/check_d3d11_shaders.py"
+    echo
     FAILED=1
 fi
+
+if ! python3 scripts/check_d3d11_shaders.py; then
+    FAILED=1
+fi
+
+# 界面偏好（ui_prefs.json）与 Windows DirectComposition 兼容开关单源防回退门禁
+check_absent \
+    "ui_prefs.json 必须统一收口至 src/host/ui_prefs.rs，禁止在其他模块直接拼接或读写" \
+    'ui_prefs\.json' \
+    src/ --glob '*.rs' --glob '!**/host/ui_prefs.rs'
+
+check_absent \
+    "GPUI_DISABLE_DIRECT_COMPOSITION 环境变量读写必须统一收口至 src/host/ui_prefs.rs" \
+    'GPUI_DISABLE_DIRECT_COMPOSITION' \
+    src/ --glob '*.rs' --glob '!**/host/ui_prefs.rs'
 
 # 单网卡并发直连防回退门禁（docs/single_nic_concurrent_direct_plan.md §13.2）
 check_absent \

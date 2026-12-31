@@ -175,6 +175,64 @@ impl ChildSupervisor {
         }
     }
 
+    /// 返回监管器所属的数据目录路径。
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(crate) fn data_dir(&self) -> &std::path::Path {
+        &self.data_dir
+    }
+
+    /// 若当前有正在运行的 `--ui` 主界面进程，则仅优雅关闭它（不影响后台与其他弹窗子进程）并返回 `true`。
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    fn stop_running_ui_for_restart(&self) -> bool {
+        if self.shutdown_requested.load(Ordering::Acquire) {
+            return false;
+        }
+        let mut tracked = self.ui_child.with(|slot| {
+            if let Some((child, _)) = slot.as_mut() {
+                if !matches!(child.try_wait(), Ok(None)) {
+                    *slot = None;
+                }
+            }
+            slot.take().map(|(child, _)| child)
+        });
+        let had_ipc_ui = self.ipc_server.has_ui_client();
+        if tracked.is_none() && !had_ipc_ui {
+            return false;
+        }
+
+        self.ipc_server.broadcast_ui_shutdown();
+
+        let deadline = Instant::now() + SHUTDOWN_WAIT_TIMEOUT;
+        while Instant::now() < deadline {
+            if let Some(child) = tracked.as_mut() {
+                if !matches!(child.try_wait(), Ok(None)) {
+                    tracked = None;
+                }
+            }
+            if tracked.is_none() && !self.ipc_server.has_ui_client() {
+                break;
+            }
+            std::thread::sleep(SHUTDOWN_POLL_INTERVAL);
+        }
+
+        if let Some(mut child) = tracked {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        !self.shutdown_requested.load(Ordering::Acquire)
+    }
+
+    /// 仅在主界面当前处于运行状态时重启 `--ui` 子进程以应用新的图形渲染偏好；不影响后台守护进程与辅助弹窗。
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub(crate) fn restart_ui_if_running(&self) -> bool {
+        if !self.stop_running_ui_for_restart() {
+            return false;
+        }
+        self.activate_or_spawn_ui();
+        true
+    }
+
     /// 以单一所有权登记辅助子进程及其退出清理回调；有受监管子进程时由唯一轻量轮询线程负责回收，全部为空即自动退出。
     pub(crate) fn track_child_with_cleanup(
         &self,
@@ -461,6 +519,89 @@ mod tests {
         }
         #[cfg(not(unix))]
         let _ = pid;
+
+        server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_running_ui_for_restart_returns_false_when_no_ui_is_running() {
+        let (dir, server, supervisor) = test_supervisor();
+        assert!(!supervisor.stop_running_ui_for_restart());
+        assert!(!supervisor.restart_ui_if_running());
+        server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_running_ui_for_restart_terminates_ui_child_without_touching_extra_children() {
+        let (dir, server, supervisor) = test_supervisor();
+        let ui_child = spawn_long_running_child();
+        let ui_pid = ui_child.id();
+        supervisor.ui_child.with(|slot| {
+            *slot = Some((ui_child, Instant::now()));
+        });
+
+        let extra_exited = Arc::new(AtomicBool::new(false));
+        let extra_exited_flag = Arc::clone(&extra_exited);
+        supervisor.track_child_with_cleanup(
+            spawn_long_running_child(),
+            Box::new(move || {
+                extra_exited_flag.store(true, Ordering::Release);
+            }),
+        );
+
+        assert!(supervisor.stop_running_ui_for_restart());
+        assert!(supervisor.ui_child.with(|slot| slot.is_none()));
+        assert!(
+            !extra_exited.load(Ordering::Acquire),
+            "重启 --ui 不得误杀其他辅助子进程"
+        );
+
+        #[cfg(unix)]
+        {
+            // SAFETY: 信号 0 仅探测指定 PID 是否存在，不向进程发送任何信号。
+            let rc = unsafe { libc::kill(ui_pid as libc::pid_t, 0) };
+            assert_eq!(rc, -1, "重启前旧 --ui 子进程应已终止并回收");
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ESRCH)
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = ui_pid;
+
+        supervisor.shutdown_all_children();
+        assert!(extra_exited.load(Ordering::Acquire));
+        server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn broadcast_ui_shutdown_only_notifies_ui_clients_and_preserves_confirm_clients() {
+        let (dir, server, _supervisor) = test_supervisor();
+        let ui_client = crate::ipc::IpcClient::connect(&dir, crate::ipc::protocol::ClientRole::Ui)
+            .await
+            .expect("连接 UI IPC 客户端");
+        let confirm_client =
+            crate::ipc::IpcClient::connect(&dir, crate::ipc::protocol::ClientRole::ConfirmWindow)
+                .await
+                .expect("连接 ConfirmWindow IPC 客户端");
+
+        assert!(server.broadcast_ui_shutdown());
+
+        tokio::time::timeout(Duration::from_secs(1), ui_client.wait_shutdown())
+            .await
+            .expect("UI 客户端应收到定向退出通知");
+
+        let confirm_got_shutdown =
+            tokio::time::timeout(Duration::from_millis(150), confirm_client.wait_shutdown())
+                .await
+                .is_ok();
+        assert!(
+            !confirm_got_shutdown,
+            "定向关闭 --ui 不得向互传确认弹窗客户端广播 Shutdown"
+        );
 
         server.stop();
         let _ = std::fs::remove_dir_all(&dir);

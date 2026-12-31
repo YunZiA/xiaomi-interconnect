@@ -7,6 +7,7 @@ mod desktop_events;
 #[cfg(target_os = "macos")]
 mod macos_unlock_guard;
 mod store;
+pub(crate) mod text_setup;
 pub mod theme;
 pub mod views;
 pub mod workspace;
@@ -291,6 +292,7 @@ fn open_mishare_confirm_window_in_app(
             ..Default::default()
         },
         move |window, cx| {
+            text_setup::log_window_gpu_diagnostics(window);
             window.on_window_should_close(cx, move |_window, cx| {
                 if !decision_sent_close.swap(true, std::sync::atomic::Ordering::AcqRel) {
                     if let Some(reply) = &reply_close {
@@ -363,6 +365,7 @@ pub fn run_mishare_confirm_window(
     optimize_gui_process_memory_and_gpu();
     build_gpui_application(MacosGpuiWindowRole::AuxiliaryDialog).run(move |cx: &mut App| {
         cx.set_quit_mode(gpui::QuitMode::LastWindowClosed);
+        text_setup::configure_text_setup(cx);
         components::focus::bind_keys(cx);
         mishare_window::bind_mishare_window_keys(cx);
         open_mishare_confirm_window_in_app(
@@ -414,6 +417,7 @@ fn run_mishare_confirm_ipc_window(
     optimize_gui_process_memory_and_gpu();
     build_gpui_application(MacosGpuiWindowRole::AuxiliaryDialog).run(move |cx: &mut App| {
             cx.set_quit_mode(gpui::QuitMode::LastWindowClosed);
+            text_setup::configure_text_setup(cx);
             components::focus::bind_keys(cx);
             mishare_window::bind_mishare_window_keys(cx);
             open_mishare_confirm_window_in_app(
@@ -609,6 +613,7 @@ pub(crate) fn run_ui_process(data_dir: PathBuf, dev_attach: bool) {
     }
     app.run(move |cx: &mut App| {
         cx.set_quit_mode(gpui::QuitMode::LastWindowClosed);
+        text_setup::configure_text_setup(cx);
         text_input::bind_text_input_keys(cx);
         components::focus::bind_keys(cx);
         workspace::bind_workspace_keys(cx);
@@ -635,6 +640,7 @@ pub(crate) fn run_ui_process(data_dir: PathBuf, dev_attach: bool) {
                 ..Default::default()
             },
             move |window, cx| {
+                text_setup::log_window_gpu_diagnostics(window);
                 window.on_window_should_close(cx, |window, _cx| {
                     handle_main_window_close(window)
                 });

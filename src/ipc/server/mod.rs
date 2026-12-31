@@ -493,6 +493,25 @@ impl IpcServer {
         });
     }
 
+    /// 仅向已连接的主界面客户端（`ClientRole::Ui`）广播退出通知，不影响独立确认弹窗等其他客户端。
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub(crate) fn broadcast_ui_shutdown(&self) -> bool {
+        self.state.routing.with(|routing| {
+            let mut delivered = false;
+            for conn in routing.connections.values() {
+                if conn.role == ClientRole::Ui
+                    && conn
+                        .tx
+                        .send(WireMessage::Event(ServerEvent::Shutdown))
+                        .is_ok()
+                {
+                    delivered = true;
+                }
+            }
+            delivered
+        })
+    }
+
     /// 登记一个待用户确认的互传接收提示，供弹窗进程通过 RPC 回传决策。
     pub(crate) fn register_prompt(&self, prompt_id: String, reply: ConfirmationReply) {
         self.state.confirmations.register_prompt(prompt_id, reply);

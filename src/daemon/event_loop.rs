@@ -70,7 +70,7 @@ mod linux {
     use crate::runtime::Runtime;
 
     use super::super::supervisor::ChildSupervisor;
-    use super::super::tray::AppTrayManager;
+    use super::super::tray::{AppTrayManager, TrayInitConfig};
     use super::make_tray_callbacks;
 
     pub(super) fn run(
@@ -80,7 +80,7 @@ mod linux {
         quit_notify: Arc<Notify>,
     ) {
         let (on_open, on_quit) = make_tray_callbacks(&open_notify, &quit_notify);
-        let mut tray = match AppTrayManager::init(on_open, on_quit) {
+        let mut tray = match AppTrayManager::init(TrayInitConfig { on_open, on_quit }) {
             Ok(tray) => Some(tray),
             Err(err) => {
                 tracing::warn!(%err, "Linux 系统托盘初始化失败，后台服务继续运行");
@@ -161,12 +161,13 @@ mod windows_loop {
     use crate::runtime::Runtime;
 
     use super::super::supervisor::ChildSupervisor;
-    use super::super::tray::AppTrayManager;
+    use super::super::tray::{AppTrayManager, TrayInitConfig};
     use super::make_tray_callbacks;
 
     const WM_APP_OPEN: u32 = WM_APP + 1;
     const WM_APP_QUIT: u32 = WM_APP + 2;
     const WM_APP_FLASH: u32 = WM_APP + 3;
+    const WM_APP_TOGGLE_COMPAT_RENDER: u32 = WM_APP + 4;
 
     pub(super) fn run(
         runtime: Arc<Runtime>,
@@ -177,7 +178,18 @@ mod windows_loop {
         // SAFETY: `GetCurrentThreadId` 为无前置条件的只读 Win32 线程查询，返回当前主线程 ID 供后台任务跨线程投递消息。
         let main_tid = unsafe { GetCurrentThreadId() };
         let (on_open, on_quit) = make_tray_callbacks(&open_notify, &quit_notify);
-        let mut tray = match AppTrayManager::init(on_open, on_quit) {
+        let compat_toggle_notify = Arc::new(Notify::new());
+        let on_toggle_compat_render: Arc<dyn Fn() + Send + Sync> = {
+            let notify = Arc::clone(&compat_toggle_notify);
+            Arc::new(move || notify.notify_one())
+        };
+        let compat_render_checked = crate::host::ui_prefs::load(supervisor.data_dir()).compat_render;
+        let mut tray = match AppTrayManager::init(TrayInitConfig {
+            on_open,
+            on_quit,
+            compat_render_checked,
+            on_toggle_compat_render,
+        }) {
             Ok(tray) => Some(tray),
             Err(err) => {
                 tracing::warn!(%err, "Windows 系统托盘初始化失败，后台服务继续运行");
@@ -218,6 +230,17 @@ mod windows_loop {
                             let _ = PostThreadMessageW(main_tid, WM_APP_OPEN, WPARAM(0), LPARAM(0));
                         }
                     }
+                    _ = compat_toggle_notify.notified() => {
+                        // SAFETY: `main_tid` 为主线程 ID，`WM_APP_TOGGLE_COMPAT_RENDER` 为自定义无指针负载消息。
+                        unsafe {
+                            let _ = PostThreadMessageW(
+                                main_tid,
+                                WM_APP_TOGGLE_COMPAT_RENDER,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                        }
+                    }
                     _ = bridge_rt.wait_for_tray_flash_change() => {
                         // SAFETY: `main_tid` 为主线程 ID，`WM_APP_FLASH` 为自定义无指针负载消息。
                         unsafe {
@@ -244,7 +267,41 @@ mod windows_loop {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     match msg.message {
                         WM_QUIT | WM_APP_QUIT => break 'main_loop,
-                        WM_APP_OPEN => supervisor.activate_or_spawn_ui(),
+                        WM_APP_OPEN => {
+                            if let Some(tray) = tray.as_ref() {
+                                tray.set_compat_render_checked(
+                                    crate::host::ui_prefs::load(supervisor.data_dir()).compat_render,
+                                );
+                            }
+                            supervisor.activate_or_spawn_ui();
+                        }
+                        WM_APP_TOGGLE_COMPAT_RENDER => {
+                            let next_enabled = tray.as_ref().map_or_else(
+                                || !crate::host::ui_prefs::load(supervisor.data_dir()).compat_render,
+                                AppTrayManager::is_compat_render_checked,
+                            );
+                            match crate::host::ui_prefs::set_compat_render(
+                                supervisor.data_dir(),
+                                next_enabled,
+                            ) {
+                                Ok(()) => {
+                                    if let Some(tray) = tray.as_ref() {
+                                        tray.set_compat_render_checked(next_enabled);
+                                    }
+                                    tracing::info!(
+                                        status = i64::from(next_enabled),
+                                        "已切换 Windows 图形兼容模式配置"
+                                    );
+                                    supervisor.restart_ui_if_running();
+                                }
+                                Err(err) => {
+                                    if let Some(tray) = tray.as_ref() {
+                                        tray.set_compat_render_checked(!next_enabled);
+                                    }
+                                    tracing::warn!(%err, "保存 Windows 图形兼容模式配置失败");
+                                }
+                            }
+                        }
                         WM_APP_FLASH => {
                             let requested = runtime.take_tray_flash_requested();
                             if let Some(tray) = tray.as_mut() {
@@ -298,7 +355,7 @@ mod macos {
     use crate::runtime::Runtime;
 
     use super::super::supervisor::ChildSupervisor;
-    use super::super::tray::{AppTrayManager, TrayFlashState};
+    use super::super::tray::{AppTrayManager, TrayFlashState, TrayInitConfig};
     use super::make_tray_callbacks;
 
     /// 将常驻后台守护进程收敛为 `Accessory`（无 Dock 图标、无菜单栏抢占），未生效时打印诊断日志。
@@ -450,7 +507,7 @@ mod macos {
         }
 
         let (on_open, on_quit) = make_tray_callbacks(&open_notify, &quit_notify);
-        match AppTrayManager::init(on_open, on_quit) {
+        match AppTrayManager::init(TrayInitConfig { on_open, on_quit }) {
             Ok(tray) => {
                 MAIN_TRAY.with(|slot| {
                     *slot.borrow_mut() = Some(tray);

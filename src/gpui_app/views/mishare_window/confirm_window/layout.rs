@@ -56,6 +56,7 @@ impl Render for MiShareConfirmWindow {
             }))
             .size_full()
             .bg(palette.bg_canvas)
+            .when_some(self.ui_font.clone(), |root, family| root.font_family(family))
             .text_color(palette.text_primary)
             .overflow_hidden()
             .flex()

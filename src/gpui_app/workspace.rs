@@ -52,8 +52,8 @@ mod shortcuts;
 
 pub(crate) struct InterconnectWorkspace {
     pub(crate) focus_handle: FocusHandle,
-    /// 仅创建工作台时探测字体。系统没有 MiSans 时保留 GPUI 默认字体。
-    ui_font: Option<&'static str>,
+    /// 通过 `text_setup` 单源实测验证后的界面字体；为 `None` 时保持 GPUI 默认系统字体。
+    ui_font: Option<gpui::SharedString>,
     services: ViewServices,
     route: WorkspaceRoute,
     sidebar_popover_open: bool,
@@ -102,10 +102,7 @@ impl InterconnectWorkspace {
 
     fn with_services(services: ViewServices, cx: &mut Context<Self>) -> Self {
         let route = WorkspaceRoute::default();
-        let fonts = cx.text_system().all_font_names();
-        let ui_font = ["MiSans", "MiSans VF"]
-            .into_iter()
-            .find(|family| fonts.iter().any(|name| name == family));
+        let ui_font = crate::gpui_app::text_setup::ui_font_for_app(cx);
         let account_generation = services.runtime.read(cx).account_generation();
         let initial_snapshot = services.runtime.read(cx).snapshot();
         let announced_account = if initial_snapshot.logged_in {

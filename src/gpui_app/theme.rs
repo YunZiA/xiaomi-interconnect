@@ -1,13 +1,11 @@
 //! 界面主题模式（跟随系统 / 浅色 / 深色）、持久化读写与语义化色板定义。
 
-use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 #[cfg(not(test))]
 use std::{path::PathBuf, sync::OnceLock};
 
 use gpui::{rgb, rgba, Hsla, WindowAppearance};
-use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemeMode {
@@ -59,31 +57,16 @@ impl ThemeMode {
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct UiPrefsFile {
-    #[serde(default)]
-    theme_mode: String,
-}
-
 static CURRENT_THEME_MODE: AtomicU8 = AtomicU8::new(0);
 #[cfg(not(test))]
-static THEME_PREFS_PATH: OnceLock<PathBuf> = OnceLock::new();
+static THEME_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
-fn read_theme_mode(path: &Path) -> ThemeMode {
-    fs::read(path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<UiPrefsFile>(&bytes).ok())
-        .map_or(ThemeMode::System, |prefs| {
-            ThemeMode::from_key(&prefs.theme_mode)
-        })
+fn read_theme_mode(data_dir: &Path) -> ThemeMode {
+    ThemeMode::from_key(&crate::host::ui_prefs::load(data_dir).theme_mode)
 }
 
-fn write_theme_mode(path: &Path, mode: ThemeMode) -> anyhow::Result<()> {
-    let payload = UiPrefsFile {
-        theme_mode: mode.as_key().to_string(),
-    };
-    crate::host::atomic_file::write(path, &serde_json::to_vec_pretty(&payload)?)?;
-    Ok(())
+fn write_theme_mode(data_dir: &Path, mode: ThemeMode) -> anyhow::Result<()> {
+    crate::host::ui_prefs::set_theme_mode_key(data_dir, mode.as_key())
 }
 
 /// UI 启动时注入所属数据目录，一次性加载主题；渲染阶段只读内存。
@@ -92,10 +75,9 @@ pub(super) fn initialize_theme_preferences(data_dir: &Path) {
     let _ = data_dir;
     #[cfg(not(test))]
     {
-        THEME_PREFS_PATH.get_or_init(|| {
-            let path = data_dir.join("ui_prefs.json");
-            CURRENT_THEME_MODE.store(read_theme_mode(&path).to_u8(), Ordering::Release);
-            path
+        THEME_DATA_DIR.get_or_init(|| {
+            CURRENT_THEME_MODE.store(read_theme_mode(data_dir).to_u8(), Ordering::Release);
+            data_dir.to_path_buf()
         });
     }
 }
@@ -105,12 +87,12 @@ pub fn current_theme_mode() -> ThemeMode {
     ThemeMode::from_u8(CURRENT_THEME_MODE.load(Ordering::Acquire))
 }
 
-/// 更新当前主题模式并持久化写入 `ui_prefs.json`。
+/// 更新当前主题模式并持久化写入界面偏好文件。
 pub fn set_current_theme_mode(mode: ThemeMode) {
     CURRENT_THEME_MODE.store(mode.to_u8(), Ordering::Release);
     #[cfg(not(test))]
-    if let Some(path) = THEME_PREFS_PATH.get() {
-        if let Err(error) = write_theme_mode(path, mode) {
+    if let Some(data_dir) = THEME_DATA_DIR.get() {
+        if let Err(error) = write_theme_mode(data_dir, mode) {
             tracing::warn!(%error, "保存界面主题偏好失败");
         }
     }
@@ -431,16 +413,18 @@ mod tests {
     #[test]
     fn theme_preferences_are_scoped_and_replace_existing_file() {
         let root = std::env::temp_dir().join(format!("theme-fixture-{}", uuid::Uuid::new_v4()));
-        let first = root.join("first/ui_prefs.json");
-        let second = root.join("second/ui_prefs.json");
+        let first = root.join("first");
+        let second = root.join("second");
         assert_eq!(read_theme_mode(&first), ThemeMode::System);
+        crate::host::ui_prefs::set_compat_render(&first, true).unwrap();
         write_theme_mode(&first, ThemeMode::Dark).unwrap();
         write_theme_mode(&second, ThemeMode::Light).unwrap();
         write_theme_mode(&first, ThemeMode::System).unwrap();
         assert_eq!(read_theme_mode(&first), ThemeMode::System);
         assert_eq!(read_theme_mode(&second), ThemeMode::Light);
-        assert_eq!(fs::read_dir(first.parent().unwrap()).unwrap().count(), 1);
-        let _ = fs::remove_dir_all(root);
+        assert!(crate::host::ui_prefs::load(&first).compat_render);
+        assert_eq!(std::fs::read_dir(&first).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

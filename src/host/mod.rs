@@ -25,6 +25,7 @@ pub mod notify;
 pub mod ring_audio;
 pub(crate) mod slow_io;
 pub mod storage;
+pub(crate) mod ui_prefs;
 pub mod updater;
 pub(crate) mod windows_context_menu;
 pub(crate) mod lock_policy;

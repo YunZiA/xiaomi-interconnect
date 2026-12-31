@@ -6,6 +6,11 @@ pub fn tray_open() -> &'static str {
     tr("打开小米互联", "Open Xiaomi Interconnect")
 }
 
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn tray_compat_render() -> &'static str {
+    tr("图形兼容模式", "Graphics Compatibility Mode")
+}
+
 pub fn tray_quit() -> &'static str {
     tr("退出", "Quit")
 }

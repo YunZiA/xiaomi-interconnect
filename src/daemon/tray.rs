@@ -3,6 +3,8 @@
 use anyhow::Result;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+#[cfg(target_os = "windows")]
+use tray_icon::menu::CheckMenuItem;
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder, TrayIconEvent,
     menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem},
@@ -74,9 +76,21 @@ fn should_open_window_on_tray_event(event: &TrayIconEvent, menu_on_left_click: b
     )
 }
 
+/// 初始化系统托盘所需的回调与平台专属初始状态。
+pub(super) struct TrayInitConfig {
+    pub(super) on_open: Arc<dyn Fn() + Send + Sync>,
+    pub(super) on_quit: Arc<dyn Fn() + Send + Sync>,
+    #[cfg(target_os = "windows")]
+    pub(super) compat_render_checked: bool,
+    #[cfg(target_os = "windows")]
+    pub(super) on_toggle_compat_render: Arc<dyn Fn() + Send + Sync>,
+}
+
 pub(crate) struct AppTrayManager {
     tray: TrayIcon,
     open_item: MenuItem,
+    #[cfg(target_os = "windows")]
+    compat_render_item: CheckMenuItem,
     quit_item: MenuItem,
     applied_locale: std::cell::Cell<crate::i18n::Locale>,
     normal_icon: Icon,
@@ -85,10 +99,7 @@ pub(crate) struct AppTrayManager {
 }
 
 impl AppTrayManager {
-    pub(crate) fn init(
-        on_open: Arc<dyn Fn() + Send + Sync>,
-        on_quit: Arc<dyn Fn() + Send + Sync>,
-    ) -> Result<Self> {
+    pub(crate) fn init(config: TrayInitConfig) -> Result<Self> {
         // Windows 默认以浅色主题绘制 Win32 弹出菜单；必须在创建菜单前为进程启用深色菜单支持。
         #[cfg(target_os = "windows")]
         enable_system_dark_menus();
@@ -96,8 +107,23 @@ impl AppTrayManager {
         let locale = crate::i18n::current_locale();
         let menu = Menu::new();
         let open_item = MenuItem::new(crate::i18n::host::tray_open(), true, None);
+        #[cfg(target_os = "windows")]
+        let compat_render_item = CheckMenuItem::new(
+            crate::i18n::host::tray_compat_render(),
+            true,
+            config.compat_render_checked,
+            None,
+        );
         let quit_item = MenuItem::new(crate::i18n::host::tray_quit(), true, None);
 
+        #[cfg(target_os = "windows")]
+        menu.append_items(&[
+            &open_item,
+            &compat_render_item,
+            &PredefinedMenuItem::separator(),
+            &quit_item,
+        ])?;
+        #[cfg(not(target_os = "windows"))]
         menu.append_items(&[
             &open_item,
             &PredefinedMenuItem::separator(),
@@ -108,13 +134,24 @@ impl AppTrayManager {
 
         // 原生回调可能来自其他线程。创建托盘前安装一次，只通知宿主，不直接操作窗口或图标。
         let open_id = open_item.id().clone();
+        #[cfg(target_os = "windows")]
+        let compat_render_id = compat_render_item.id().clone();
+        #[cfg(target_os = "windows")]
+        let on_toggle_compat_render = config.on_toggle_compat_render;
         let quit_id = quit_item.id().clone();
+        let on_open = config.on_open;
+        let on_quit = config.on_quit;
         let menu_open = Arc::clone(&on_open);
         MenuEvent::set_event_handler(Some(move |event: MenuEvent| {
             if event.id == open_id {
                 menu_open();
             } else if event.id == quit_id {
                 on_quit();
+            } else {
+                #[cfg(target_os = "windows")]
+                if event.id == compat_render_id {
+                    on_toggle_compat_render();
+                }
             }
         }));
         TrayIconEvent::set_event_handler(Some(move |event| {
@@ -138,6 +175,8 @@ impl AppTrayManager {
         Ok(Self {
             tray,
             open_item,
+            #[cfg(target_os = "windows")]
+            compat_render_item,
             quit_item,
             applied_locale: std::cell::Cell::new(locale),
             normal_icon,
@@ -153,8 +192,23 @@ impl AppTrayManager {
             return;
         }
         self.open_item.set_text(crate::i18n::host::tray_open());
+        #[cfg(target_os = "windows")]
+        self.compat_render_item
+            .set_text(crate::i18n::host::tray_compat_render());
         self.quit_item.set_text(crate::i18n::host::tray_quit());
         let _ = self.tray.set_tooltip(Some(crate::i18n::host::tray_tooltip()));
+    }
+
+    /// 读取 Windows 原生托盘中「图形兼容模式」勾选态（`muda` 在派发菜单事件前已完成翻转）。
+    #[cfg(target_os = "windows")]
+    pub(crate) fn is_compat_render_checked(&self) -> bool {
+        self.compat_render_item.is_checked()
+    }
+
+    /// 同步 Windows 原生托盘中「图形兼容模式」勾选态，确保与持久化单源一致。
+    #[cfg(target_os = "windows")]
+    pub(crate) fn set_compat_render_checked(&self, checked: bool) {
+        self.compat_render_item.set_checked(checked);
     }
 
     /// 切换托盘图标；macOS 常规态启用单色模板渲染以随浅色/深色菜单栏自适应，闪烁态切至同轮廓澎湃蓝高亮。
