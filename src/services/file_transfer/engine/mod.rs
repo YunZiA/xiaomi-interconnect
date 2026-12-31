@@ -33,6 +33,12 @@ pub(super) use super::{pc_http, protocol};
 use crate::services::{service_mask, InterconnectService};
 
 pub const DEFAULT_CHUNK_SIZE: usize = 512 * 1024; // 默认分块大小 512 KiB
+/// 固定端口 Express 入站同时活跃写盘流上限（每实例独立控制）。
+pub(super) const DEFAULT_EXPRESS_WRITER_PERMITS: usize = 4;
+/// 固定端口 Express 后台媒体后处理并发上限（每实例独立控制）。
+pub(super) const DEFAULT_EXPRESS_POSTPROCESS_PERMITS: usize = 2;
+/// 固定端口 Express 入站在途缓冲字节上限（4 MiB，每实例独立控制）。
+pub(super) const DEFAULT_EXPRESS_INFLIGHT_BYTES: usize = 4 * 1024 * 1024;
 
 /// 透传流式读取的同时计算实际发送字节的 SHA-256，防止文件在排队或发送期间被等长替换。
 pub(super) struct HashingReader<R> {
@@ -186,6 +192,14 @@ pub struct FileTransferEngine {
     primary_routing: std::sync::atomic::AtomicU8,
     /// 与投屏与主网保护共用的闭环速率与入站反压协调器。
     rate_coordinator: LatchMutex<Option<Arc<interconnect_core::sdk::TransferRateCoordinator>>>,
+    /// 固定端口 Express 入站写盘并发许可（实例级，默认 4）。
+    pub(super) express_writer_permits: Arc<tokio::sync::Semaphore>,
+    /// 固定端口 Express 后台媒体后处理并发许可（实例级，默认 2）。
+    pub(super) express_postprocess_permits: Arc<tokio::sync::Semaphore>,
+    /// 固定端口 Express 入站在途字节许可（实例级，默认 4 MiB）。
+    pub(super) express_inflight_bytes: Arc<tokio::sync::Semaphore>,
+    /// 用户取消传输时的即时唤醒通知，供慢盘背压或提交等待路径无轮询退出。
+    cancel_notify: Arc<tokio::sync::Notify>,
 }
 
 impl FileTransferEngine {
@@ -280,6 +294,16 @@ impl FileTransferEngine {
             device_type: std::sync::atomic::AtomicU32::new(DeviceMode::XiaomiPc.device_type()),
             primary_routing: std::sync::atomic::AtomicU8::new(Self::SEND | Self::RECEIVE),
             rate_coordinator: LatchMutex::new(None),
+            express_writer_permits: Arc::new(tokio::sync::Semaphore::new(
+                DEFAULT_EXPRESS_WRITER_PERMITS,
+            )),
+            express_postprocess_permits: Arc::new(tokio::sync::Semaphore::new(
+                DEFAULT_EXPRESS_POSTPROCESS_PERMITS,
+            )),
+            express_inflight_bytes: Arc::new(tokio::sync::Semaphore::new(
+                DEFAULT_EXPRESS_INFLIGHT_BYTES,
+            )),
+            cancel_notify: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -880,8 +904,40 @@ impl FileTransferEngine {
             }
         }
         self.abort_inbound(transfer_id);
+        self.cancel_notify.notify_waiters();
         self.progress_changed(transfer_id);
         self.save_persisted_transfers();
+    }
+
+    /// 等待指定传输被用户取消；在慢盘背压或提交等待期间可立即唤醒，无需轮询。
+    pub(super) async fn wait_cancelled(&self, transfer_id: &str) {
+        loop {
+            let notified = self.cancel_notify.notified();
+            tokio::pin!(notified);
+            // 先注册等待者再检查取消集合，避免与 `request_cancel` 并发时丢唤醒。
+            notified.as_mut().enable();
+            if self.is_cancelled(transfer_id) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    /// 等待给定传输集合中任意一条被用户取消，并返回首个命中的 `transfer_id`。
+    pub(super) async fn wait_any_cancelled(&self, transfer_ids: &[String]) -> String {
+        if transfer_ids.is_empty() {
+            return std::future::pending::<String>().await;
+        }
+        loop {
+            let notified = self.cancel_notify.notified();
+            tokio::pin!(notified);
+            // 先注册等待者再扫描取消集合，避免与 `request_cancel` 并发时丢唤醒。
+            notified.as_mut().enable();
+            if let Some(id) = transfer_ids.iter().find(|id| self.is_cancelled(id)) {
+                return id.clone();
+            }
+            notified.await;
+        }
     }
 
     pub(crate) fn cancel_active_transfers(&self) {
