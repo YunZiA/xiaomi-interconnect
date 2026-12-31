@@ -55,6 +55,20 @@ impl DeviceMode {
         }
     }
 
+    /// 出站互传在已认证 WLAN 上优先使用的服务线路。
+    ///
+    /// 手机只在 `com.miui.mishare.connectivity:miLyraShareTransfer` 通道上先交付
+    /// MiExpress TCP 多通道邀请（`TlvHandshake { port, lanes, key }`）；`miShareBasic`
+    /// 是历史原生 KCP 线路，手机按旧协议直接回文件流，无法获得多通道加速。
+    /// 小米电脑/平板身份保持对外宣告与直连策略不变，仅把出站 WLAN 线路切到该服务；
+    /// MacBook / OtherPc 的默认目标本来就是它。
+    pub fn mishare_wlan_send_target(self) -> &'static str {
+        match self {
+            Self::XiaomiPc | Self::XiaomiPad => "com.miui.mishare.connectivity:miLyraShareTransfer",
+            _ => self.mishare().target,
+        }
+    }
+
     pub fn os_type(self) -> i32 {
         match self {
             Self::MacBook => 5,

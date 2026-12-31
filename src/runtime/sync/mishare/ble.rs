@@ -227,7 +227,7 @@ mod tests {
     #[test]
     fn cancelled_revoked_or_already_submitted_files_never_request_acceptance_again() {
         use TransferPhase::*;
-        for phase in [None, Some(AwaitingAcceptance), Some(Transferring), Some(AwaitingConfirmation),
+        for phase in [None, Some(Preparing), Some(AwaitingAcceptance), Some(Transferring), Some(AwaitingConfirmation),
             Some(Completed), Some(Failed), Some(Cancelled), Some(OutcomeUnknown)] {
             assert!(wlan_retry_reason(DirectUnavailable.into(), phase, false).is_err());
         }

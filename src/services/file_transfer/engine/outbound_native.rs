@@ -349,10 +349,13 @@ impl FileTransferEngine {
             },
             |hashing_reader| {
                 let actual_hash = hashing_reader.finalize_hex();
-                ensure!(
-                    actual_hash == expected_hash,
-                    "发送过程中文件内容已发生变化，已中止提交（SHA-256 与声明不一致）"
-                );
+                // 发送方未声明摘要（字段为空）时跳过本地一致性断言，仍保持边读边加密发送。
+                if !expected_hash.is_empty() {
+                    ensure!(
+                        actual_hash == expected_hash,
+                        "发送过程中文件内容已发生变化，已中止提交（SHA-256 与声明不一致）"
+                    );
+                }
                 Ok(())
             },
         );

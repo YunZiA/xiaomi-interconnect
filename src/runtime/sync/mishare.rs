@@ -251,7 +251,7 @@ impl Runtime {
                 self.file_transfer.set_transfer_context(transfer_id, &target_name, "Wi-Fi", Some(file_path));
                 let timer = Timer::start(Stage::Wlan);
                 let result = self.file_transfer.send_file_via_native_wlan(
-                    &routes, peer, file_path, meta.clone(), &local_name, mode.mishare().target,
+                    &routes, peer, file_path, meta.clone(), &local_name, mode.mishare_wlan_send_target(),
                 );
                 timer.finish(result.is_err().then_some(Reason::Unavailable));
                 match result {
@@ -392,6 +392,7 @@ mod tests {
         assert!(native_wlan_fallback_is_safe(None));
         assert!(native_wlan_fallback_is_safe(Some(TransferPhase::Connecting)));
         for phase in [
+            TransferPhase::Preparing,
             TransferPhase::AwaitingAcceptance,
             TransferPhase::Transferring,
             TransferPhase::AwaitingConfirmation,

@@ -5,6 +5,12 @@ use crate::host::logging::{Operation, Reason, Stage, Timer, Trace};
 use interconnect_core::sdk::host_adapter::HostAdapter;
 use std::{path::PathBuf, sync::Arc};
 
+/// 发起前是否计算并校验整文件 SHA-256。
+///
+/// 暂设为 `false`：点发送即开始传输，请求中的摘要字段留空，发送链路对空摘要跳过本地一致性断言。
+/// 恢复校验时改为 `true`，后台发送线程会先补算摘要（「正在校验文件」阶段，可取消）再发起传输。
+const VERIFY_OUTBOUND_DIGEST: bool = false;
+
 pub(crate) struct MishareSendBatch {
     pub(crate) transfer_id: String,
     pub(crate) transfer_ids: Vec<String>,
@@ -43,6 +49,7 @@ impl Runtime {
                     .map_err(|reason| CommandError::new("mishare_direct_unavailable", reason))?)
             }
         };
+        // 发起阶段只读文件属性做轻量登记；整文件 SHA-256 留给后台发送线程计算，避免阻塞发送请求。
         let sender = self.mishare_sender();
         let mut tasks = Vec::with_capacity(paths.len());
         for path in paths {
@@ -52,7 +59,7 @@ impl Runtime {
             let path = path.clone();
             let transfer_id = uuid::Uuid::new_v4().to_string();
             let meta =
-                match crate::services::file_transfer::FileTransferEngine::prepare_outbound_meta(
+                match crate::services::file_transfer::FileTransferEngine::prepare_outbound_meta_shell(
                     &path,
                     &transfer_id,
                 ) {
@@ -138,20 +145,67 @@ impl Runtime {
                         return;
                     }
                 };
-                for (path_buf, meta) in tasks {
+                for (path_buf, mut meta) in tasks {
                     let tid = meta.transfer_id.clone();
                     let timer = Timer::start(Stage::BatchItem);
                     tracing::info!(%tid, "开始处理互传文件");
                     let fname = meta.file_name.clone();
-                    if ft.is_cancelled(&tid) {
+                    // 摘要计算按块反复复查取消与身份状态；身份 revision 检查读数较重，只在摘要前后各查一次。
+                    let still_valid = || {
+                        !ft.is_cancelled(&tid)
+                            && owner.cross_device_flow_enabled()
+                            && owner.account_session_generation() == account_generation
+                            && !sender.revoked(&owner)
+                            && !direct.as_ref().is_some_and(|request| request.revoked())
+                    };
+                    if !still_valid()
+                        || owner.sdk_host.snapshot().identity_revision != revision
+                    {
+                        ft.request_cancel(&tid);
                         timer.finish(Some(Reason::Cancelled));
                         continue;
                     }
-                    if !owner.cross_device_flow_enabled()
-                        || owner.account_session_generation() != account_generation
+                    // 后台补算整文件摘要：发起请求已毫秒级返回，任务在「正在校验文件」阶段即可见且可取消。
+                    if VERIFY_OUTBOUND_DIGEST {
+                        ft.set_transfer_phase(&tid, crate::services::file_transfer::engine::TransferPhase::Preparing);
+                        let digest_started = std::time::Instant::now();
+                        let digest =
+                            crate::services::file_transfer::FileTransferEngine::compute_outbound_digest(
+                                &path_buf,
+                                meta.file_size,
+                                || still_valid(),
+                                |_processed| {},
+                            );
+                        match digest {
+                            Ok(Some(hash)) => {
+                                meta.sha256_hash = hash;
+                                tracing::info!(
+                                    %tid,
+                                    bytes = meta.file_size,
+                                    elapsed_ms = digest_started.elapsed().as_millis() as u64,
+                                    "互传文件摘要计算完成"
+                                );
+                            }
+                            Ok(None) => {
+                                if !ft.is_cancelled(&tid) {
+                                    ft.request_cancel(&tid);
+                                }
+                                timer.finish(Some(Reason::Cancelled));
+                                continue;
+                            }
+                            Err(err) => {
+                                timer.finish(Some(Reason::Unavailable));
+                                tracing::warn!(%tid, ?err, "互传文件摘要计算失败");
+                                owner.set_last_error(format!("准备互传文件失败：{err:#}"));
+                                ft.mark_failed(&tid, format!("准备互传文件失败：{err:#}"));
+                                continue;
+                            }
+                        }
+                        // 摘要完成后回到常规连接阶段，建连与介质回退判定与摘要前移时保持一致。
+                        ft.set_transfer_phase(&tid, crate::services::file_transfer::engine::TransferPhase::Connecting);
+                    }
+                    if !still_valid()
                         || owner.sdk_host.snapshot().identity_revision != revision
-                        || sender.revoked(&owner)
-                        || direct.as_ref().is_some_and(|request| request.revoked())
                     {
                         ft.request_cancel(&tid);
                         timer.finish(Some(Reason::Cancelled));

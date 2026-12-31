@@ -204,6 +204,7 @@ impl MiShareTransferView {
     pub fn phase_label(&self) -> &'static str {
         match self.phase {
             TransferPhase::Connecting => crate::i18n::tr("正在连接", "Connecting"),
+            TransferPhase::Preparing => crate::i18n::tr("正在校验文件", "Preparing file"),
             TransferPhase::AwaitingAcceptance => {
                 crate::i18n::tr("等待接收确认", "Waiting for acceptance")
             }

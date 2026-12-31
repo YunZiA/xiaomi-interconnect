@@ -459,3 +459,10 @@ RUST_LOG=info,xiaomi_interconnect::services::file_transfer=debug,xiaomi_intercon
 - `MiShare background transfer completed` 中，`transport=continuity_kcp` 对应 WLAN，`transport=continuity_p2p_kcp` 对应直连。
 - 直连在请求收件前不可用且原 WLAN 仍有效时，可在本次传输的回退记录中看到 `P2P → WLAN`。
 - 全部失败：`MiShare background transfer failed`，同时 `last_error` 记录「隔空互传发送失败」。
+
+## 多通道 MiExpress 发送与发起前摘要（2026-12-31）
+
+- **协商通道默认启用**：`channel_adapter.rs` 的出站流对所有主身份（含 XiaomiPc）都先等待手机在加密控制通道给出的 MiExpress TCP 数据连接邀请（`TlvHandshake { port, lanes, key }`，lane 上限 16）；900 ms 内未收到邀请才回退原生 KCP 单流。此前以 `!express_enabled()` 限定只对 MacBook/OtherPc 开放，XiaomiPc 固定走 KCP 单流，实测约 13 MB/s。
+- **多 lane 并行**：`outbound_negotiated.rs` 并发建立全部数据连接（`TCP_NODELAY` + 4 MiB 收发缓冲）；`StreamRcvBegin.status = 1` 走有序单 lane（lane 0），`status = 2` 按 256 KiB 分块轮询分发到各 lane。每条 lane 独立写线程 + 深度 4 的队列，主线程在队列满时继续推进 KCP 控制并检查取消。全部 lane 以 `Flush` 屏障确认写完后，再在 lane 0 发送空分片 EOF。该路径不再经过 60 MiB/s 令牌桶。
+- **发起前摘要**：`runtime/ui_commands/mishare.rs` 的 `VERIFY_OUTBOUND_DIGEST` 目前为 `false`：发送请求只做文件属性登记并立即返回，`FileSendRequest` 的摘要字段留空；`outbound_native` / `outbound_express` / `outbound_negotiated` 对空摘要跳过本地 SHA-256 断言。恢复为 `true` 时由后台发送线程补算摘要（任务进入 `Preparing`「正在校验文件」阶段，可取消），算完再发起传输。
+- 验证：`engine/mod.rs` 单测覆盖轻量登记与后台摘要（取消、大小变化）；`outbound_negotiated/tests.rs` 覆盖有序与并行两种流模式的多 lane 分发及 lane 0 EOF。

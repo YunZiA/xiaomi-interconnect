@@ -163,7 +163,10 @@ impl StreamChannelHandler for MiShareStreamHandler {
         };
         if ctx.direction == interconnect_core::sdk::ChannelDirection::Outbound {
             anyhow::ensure!(self.0.primary_send_enabled(), "主身份未分配互传发送权限");
-            return self.0.serve_native_mishare(ctx, stream, !self.0.express_enabled());
+            // 所有主身份都先等待手机在控制通道给出的 MiExpress TCP 数据连接邀请（含多通道并行），
+            // 超时未提供时才回退原生 KCP 单流。此前以 `!express_enabled()` 限定只对 MacBook/OtherPc
+            // 开放协商，导致 XiaomiPc 身份固定走 KCP 单流，实测只有约 13 MB/s。
+            return self.0.serve_native_mishare(ctx, stream, true);
         }
         anyhow::ensure!(self.0.primary_receive_enabled(), "主身份未分配互传接收权限");
         // 自动接收只使用上游已验证证书提供的账号主体；D2D/旧通道不足以推断同账号。
