@@ -636,6 +636,21 @@ pub(super) fn admit_and_respond_inbound_request(
     Ok(InboundRequestOutcome::KeepRoute(job))
 }
 
+/// 仅当存在待建组的本地 Autonomous GO 路由时才向无线网卡驱动查询就绪超时，
+/// 避免空闲 WLAN 会话每轮触发同步 CoreWiFi/WLAN 驱动查询。
+fn resolve_local_go_prep_timeout(has_preparing: bool, p2p: Option<&P2pPolicy>) -> Option<Duration> {
+    if !has_preparing {
+        return None;
+    }
+    Some(
+        p2p.and_then(P2pPolicy::effective_readiness_timeout)
+            .map(|d| d.saturating_add(Duration::from_millis(500)))
+            .map_or(LOCAL_P2P_GO_PREP_TIMEOUT, |d| {
+                d.max(LOCAL_P2P_GO_PREP_TIMEOUT)
+            }),
+    )
+}
+
 /// 轮询处于后台 Autonomous GO 建组或等待 `ResponseAck` 宽限期的子路由。
 #[allow(clippy::too_many_arguments)]
 pub(super) fn poll_local_p2p_go_routes(
@@ -650,18 +665,23 @@ pub(super) fn poll_local_p2p_go_routes(
     stop: &StopToken,
 ) -> Result<()> {
     use std::sync::mpsc::TryRecvError;
-    let prep_timeout = p2p
-        .and_then(P2pPolicy::effective_readiness_timeout)
-        .map(|d| d.saturating_add(Duration::from_millis(500)))
-        .map_or(LOCAL_P2P_GO_PREP_TIMEOUT, |d| {
-            d.max(LOCAL_P2P_GO_PREP_TIMEOUT)
-        });
     let ids: Vec<u32> = routes
         .iter()
         .filter_map(|(&id, route)| {
             matches!(route.stage, RouteStage::PreparingLocalGo(_)).then_some(id)
         })
         .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let has_preparing = ids.iter().any(|id| {
+        matches!(
+            routes.get(id).map(|route| &route.stage),
+            Some(RouteStage::PreparingLocalGo(GoPhase::Preparing(_)))
+        )
+    });
+    let prep_timeout =
+        resolve_local_go_prep_timeout(has_preparing, p2p).unwrap_or(LOCAL_P2P_GO_PREP_TIMEOUT);
     for id in ids {
         let Some(mut route) = routes.remove(&id) else {
             continue;
@@ -1607,12 +1627,73 @@ pub(in crate::session) fn is_accepted_route_request_params(
 
 #[cfg(test)]
 mod tests {
-    use super::extract_p2p_offer;
-    use crate::transport::p2p::ROLE_PAIR_GC_GO;
+    use super::{extract_p2p_offer, resolve_local_go_prep_timeout};
+    use crate::driver_api::{
+        wifi_p2p::{
+            P2pAssociation, P2pCapabilities, P2pJoinConfig, WifiConnectionState, WifiInterfaceInfo,
+            WifiP2pDriver,
+        },
+        StopToken,
+    };
+    use crate::transport::p2p::{P2pPolicy, P2pPreference, ROLE_PAIR_GC_GO};
     use crate::wire::netbus_frame::{
         ConnectMediumServerConfig, KcpConfig, LogiConnServerAvailableFrame,
         LogiConnUpgradeFrame, WifiP2pConfig,
     };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    struct CountingWifiDriver {
+        wifi_info_calls: Arc<AtomicUsize>,
+    }
+
+    impl WifiP2pDriver for CountingWifiDriver {
+        fn capabilities(&self) -> P2pCapabilities {
+            P2pCapabilities::default()
+        }
+
+        fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {
+            self.wifi_info_calls.fetch_add(1, Ordering::SeqCst);
+            Some(WifiInterfaceInfo {
+                state: WifiConnectionState::Connected,
+                mac_addr: "02:00:00:00:00:01".into(),
+                frequency_mhz: 5180,
+                interface: None,
+            })
+        }
+
+        fn join_group(
+            &self,
+            _config: &P2pJoinConfig,
+            _stop: StopToken,
+        ) -> anyhow::Result<P2pAssociation> {
+            anyhow::bail!("unused in test")
+        }
+    }
+
+    #[test]
+    fn idle_local_go_poll_does_not_query_wifi_driver() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let driver = Arc::new(CountingWifiDriver {
+            wifi_info_calls: Arc::clone(&calls),
+        });
+        let policy = P2pPolicy::new(driver, P2pPreference::Auto);
+
+        assert!(resolve_local_go_prep_timeout(false, Some(&policy)).is_none());
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "无 PreparingLocalGo 路由时不得触发无线驱动查询"
+        );
+
+        assert!(resolve_local_go_prep_timeout(true, Some(&policy)).is_some());
+        assert!(
+            calls.load(Ordering::SeqCst) >= 1,
+            "存在 PreparingLocalGo 路由时应正常查询就绪超时"
+        );
+    }
 
     #[test]
     fn p2p_offer_uses_outer_kcp_endpoint_when_nested_endpoint_is_missing() {

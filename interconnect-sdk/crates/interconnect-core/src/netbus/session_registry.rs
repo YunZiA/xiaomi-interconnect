@@ -307,10 +307,13 @@ pub struct PendingPluginChannel {
     pub wire_trust: Option<u32>,
 }
 
+type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Default)]
 struct PeerMailbox {
     opens: VecDeque<PendingPluginChannel>,
     prefer_topics: bool,
+    waker: Option<WakeCallback>,
 }
 
 impl PeerMailbox {
@@ -320,6 +323,43 @@ impl PeerMailbox {
 
     fn append_opens(&mut self, opens: &mut VecDeque<PendingPluginChannel>) {
         self.opens.append(opens);
+    }
+
+    fn waker(&mut self) -> Option<WakeCallback> {
+        self.waker.clone()
+    }
+}
+
+fn collect_peer_wakers(entry: &PeerSessions, out: &mut Vec<WakeCallback>) {
+    for mailbox in entry
+        .connections
+        .iter()
+        .chain(entry.initializing.iter())
+        .chain(entry.topic_only.iter())
+        .chain(entry.direct_only.iter())
+    {
+        if let Some(waker) = mailbox.with(PeerMailbox::waker) {
+            out.push(waker);
+        }
+    }
+}
+
+fn collect_topic_wakers(
+    entry: &PeerSessions,
+    include_topic_only: bool,
+    out: &mut Vec<WakeCallback>,
+) {
+    for mailbox in &entry.connections {
+        if let Some(waker) = mailbox.with(PeerMailbox::waker) {
+            out.push(waker);
+        }
+    }
+    if include_topic_only {
+        for mailbox in &entry.topic_only {
+            if let Some(waker) = mailbox.with(PeerMailbox::waker) {
+                out.push(waker);
+            }
+        }
     }
 }
 
@@ -383,6 +423,7 @@ impl SessionHandle {
 
     /// 服务停止/账号切换后，所有旧物理会话和子通道注册失效。
     pub fn invalidate(&self) {
+        let mut wakers = Vec::new();
         self.sessions.with(|sessions| {
             self.routes.routes.with(|routes| {
                 self.routes.active.store(false, Ordering::Release);
@@ -391,13 +432,20 @@ impl SessionHandle {
                 }
                 routes.clear();
             });
+            for entry in sessions.values() {
+                collect_peer_wakers(entry, &mut wakers);
+            }
             sessions.clear();
         });
+        for wake in wakers {
+            wake();
+        }
     }
 
     /// 禁用服务时清理所有具体通道及尚未协商的请求；之后重新启用不会复活旧句柄。
     pub fn close_service(&self, service: &str) {
         let key = self.routes.policy.key(service);
+        let mut wakers = Vec::new();
         self.sessions.with(|sessions| {
             self.routes.routes.with(|routes| {
                 routes.retain(|(_, name, _), mailbox| {
@@ -412,10 +460,16 @@ impl SessionHandle {
                         pending
                             .opens
                             .retain(|pending| self.routes.policy.key(&pending.service_name) != key);
+                        if let Some(waker) = pending.waker() {
+                            wakers.push(waker);
+                        }
                     });
                 }
             }
         });
+        for wake in wakers {
+            wake();
+        }
     }
 
     pub fn active_peers(&self) -> Vec<ShortDeviceId> {
@@ -586,7 +640,8 @@ impl SessionHandle {
         bytes: Vec<u8>,
         wire_trust: Option<u32>,
     ) -> Result<(ChannelSender, DeliveryReceipt), ChannelSendError> {
-        self.sessions.with(|sessions| {
+        let mut waker = None;
+        let result = self.sessions.with(|sessions| {
             if !self.is_active() {
                 return Err(ChannelSendError::Closed(bytes));
             }
@@ -630,10 +685,15 @@ impl SessionHandle {
                             mailbox,
                         },
                     });
+                    waker = pending.waker();
                     Ok((sender, receipt))
                 })
             })
-        })
+        });
+        if let Some(wake) = waker {
+            wake();
+        }
+        result
     }
 
     /// 请求新通道，不发送占位消息；租约可用于取消尚未完成的协商。
@@ -644,7 +704,8 @@ impl SessionHandle {
         initial_payload: Option<Vec<u8>>,
         wire_trust: Option<u32>,
     ) -> anyhow::Result<ChannelSender> {
-        self.sessions.with(|sessions| {
+        let mut waker = None;
+        let result = self.sessions.with(|sessions| {
             anyhow::ensure!(self.is_active(), RouteRequestError::Inactive);
             let key = (peer.to_string(), self.routes.policy.key(service), RouteSlot::Send);
             anyhow::ensure!(
@@ -679,10 +740,15 @@ impl SessionHandle {
                         sender: guard,
                         wire_trust,
                     });
+                    waker = pending.waker();
                     Ok(sender)
                 })
             })
-        })
+        });
+        if let Some(wake) = waker {
+            wake();
+        }
+        result
     }
 
     pub(crate) fn enqueue_topic(
@@ -690,7 +756,8 @@ impl SessionHandle {
         peer: ShortDeviceId,
         envelope: crate::domain::topic::TopicEnvelope,
     ) -> anyhow::Result<DeliveryReceipt> {
-        self.sessions.with(|sessions| {
+        let mut wakers = Vec::new();
+        let result = self.sessions.with(|sessions| {
             anyhow::ensure!(self.is_active(), RouteRequestError::Inactive);
             let entry = sessions
                 .get_mut(&peer)
@@ -701,8 +768,13 @@ impl SessionHandle {
             let pending = PendingDelivery::new(envelope);
             let receipt = pending.receipt();
             entry.topics.push_back(PendingTopic { delivery: pending, audience: crate::domain::topic::TopicAudience::All });
+            collect_topic_wakers(entry, true, &mut wakers);
             Ok(receipt)
-        })
+        });
+        for wake in wakers {
+            wake();
+        }
+        result
     }
 
     /// 一次广播在当前认证对端集合中全有或全无入队；返回接受发布的对端数量。
@@ -723,7 +795,8 @@ impl SessionHandle {
     pub(crate) fn broadcast_topic_to(
         &self, local_id: &str, envelope: crate::domain::topic::TopicEnvelope, audience: crate::domain::topic::TopicAudience,
     ) -> anyhow::Result<Vec<(ShortDeviceId, DeliveryReceipt)>> {
-        self.sessions.with(|sessions| {
+        let mut wakers = Vec::new();
+        let result = self.sessions.with(|sessions| {
             anyhow::ensure!(self.is_active(), RouteRequestError::Inactive);
             let has_topics = |entry: &PeerSessions| !entry.connections.is_empty()
                 || (audience == crate::domain::topic::TopicAudience::All && !entry.topic_only.is_empty());
@@ -732,14 +805,20 @@ impl SessionHandle {
                 envelope.encode_sync(local_id, &[peer.to_string()])?;
             }
             let mut accepted = Vec::new();
+            let include_topic_only = audience == crate::domain::topic::TopicAudience::All;
             for (peer, entry) in sessions.iter_mut().filter(|(_, entry)| has_topics(entry)) {
                 entry.topics.retain(|topic| topic.delivery.is_queued());
                 let pending = PendingDelivery::new(envelope.clone());
                 accepted.push((*peer, pending.receipt()));
                 entry.topics.push_back(PendingTopic { delivery: pending, audience });
+                collect_topic_wakers(entry, include_topic_only, &mut wakers);
             }
             Ok(accepted)
-        })
+        });
+        for wake in wakers {
+            wake();
+        }
+        result
     }
 
     pub(crate) fn clear_topic(&self, key: &crate::domain::topic::TopicKey) {
@@ -776,26 +855,45 @@ fn ensure_topic_capacity(
 }
 
 impl SessionRegistration {
+    /// 注册出站通道开通请求、主题发布或会话失效时的唤醒回调。
+    pub fn set_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
+        self.mailbox.with(|mailbox| {
+            mailbox.waker = Some(waker);
+        });
+    }
+
     /// 在同一注册租约上提交 MessageCenter 就绪。尚未就绪或已经失效的连接不能接管待发消息。
     pub(crate) fn mark_message_center_ready(&mut self, peer: &PeerIdentity) -> anyhow::Result<()> {
         anyhow::ensure!(self.mode == RegistrationMode::Initializing && self.peer == peer.short_id,
             "MessageCenter 就绪与待初始化连接不匹配");
-        self.owner.sessions.with(|sessions| {
+        let mut wake_self = None;
+        let result = self.owner.sessions.with(|sessions| {
             anyhow::ensure!(self.owner.is_active(), "会话运行代次已经结束");
             let entry = sessions.get_mut(&self.peer).ok_or_else(|| anyhow::anyhow!("待初始化连接已失效"))?;
             anyhow::ensure!(entry.identity.cert_did == peer.cert_did, "MessageCenter 就绪证书身份不匹配");
             let index = entry.initializing.iter().position(|mailbox| Arc::ptr_eq(mailbox, &self.mailbox))
                 .ok_or_else(|| anyhow::anyhow!("待初始化连接已失效"))?;
             entry.initializing.remove(index);
+            let mut transferred = false;
             if let Some(previous) = entry.connections.last() {
                 let mut opens = previous.with(PeerMailbox::take_opens);
-                self.mailbox.with(|current| current.append_opens(&mut opens));
+                if !opens.is_empty() {
+                    transferred = true;
+                    self.mailbox.with(|current| current.append_opens(&mut opens));
+                }
+            }
+            if transferred || !entry.topics.is_empty() {
+                wake_self = self.mailbox.with(PeerMailbox::waker);
             }
             entry.connections.push(self.mailbox.clone());
             entry.identity = peer.clone();
             self.mode = RegistrationMode::Full;
             Ok(())
-        })
+        });
+        if let Some(wake) = wake_self {
+            wake();
+        }
+        result
     }
 
     pub fn take_open_requests(&self) -> Vec<PendingPluginChannel> {
@@ -836,6 +934,7 @@ impl SessionRegistration {
 
 impl Drop for SessionRegistration {
     fn drop(&mut self) {
+        let mut wakers = Vec::new();
         self.owner.sessions.with(|sessions| {
             if let Some(entry) = sessions.get_mut(&self.peer) {
                 let connections = match self.mode {
@@ -847,7 +946,14 @@ impl Drop for SessionRegistration {
                 connections.retain(|mailbox| !Arc::ptr_eq(mailbox, &self.mailbox));
                 if let Some(next) = connections.last().filter(|_| self.mode == RegistrationMode::Full) {
                     let mut opens = self.mailbox.with(PeerMailbox::take_opens);
-                    next.with(|target| target.append_opens(&mut opens));
+                    if !opens.is_empty() {
+                        next.with(|target| {
+                            target.append_opens(&mut opens);
+                            if let Some(waker) = target.waker() {
+                                wakers.push(waker);
+                            }
+                        });
+                    }
                 }
                 // 只支持 Topic 的 BLE 链路仍在时，也不能继续使用最后一条 WLAN 物理会话的 RPC/Stream 邮箱。
                 if entry.connections.is_empty() && entry.direct_only.is_empty() && self.mode != RegistrationMode::Topics {
@@ -863,11 +969,17 @@ impl Drop for SessionRegistration {
                 if entry.connections.is_empty() {
                     entry.topics.retain(|topic| !entry.topic_only.is_empty() && topic.audience == crate::domain::topic::TopicAudience::All);
                 }
+                if !entry.topics.is_empty() {
+                    collect_topic_wakers(entry, true, &mut wakers);
+                }
                 if entry.connections.is_empty() && entry.initializing.is_empty() && entry.topic_only.is_empty() && entry.direct_only.is_empty() {
                     sessions.remove(&self.peer);
                 }
             }
         });
+        for wake in wakers {
+            wake();
+        }
     }
 }
 
@@ -1538,5 +1650,43 @@ mod tests {
         let second = registration.take_open_requests().pop().expect("终止租约应重新排队建链");
         assert_ne!(second.sender.sender().lease_id(), old_sender.lease_id());
         assert_eq!(second.sender.take_pending(), vec![vec![2]]);
+    }
+
+    #[test]
+    fn session_registration_waker_fires_on_open_topic_and_invalidate() {
+        use std::sync::atomic::AtomicUsize;
+
+        let handle = SessionHandle::new(Arc::new(RoutePolicy::new(&[], &["fixture-service"])));
+        let peer = PeerIdentity::from_authenticated(Some("F1F2F3F4"), "fixture-did", None).unwrap();
+        let registration = handle.register(&peer).unwrap();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_clone = Arc::clone(&wakes);
+        registration.set_waker(Arc::new(move || {
+            wakes_clone.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        // 1. 通道开通入队触发唤醒。
+        let _sender = handle
+            .open_channel(peer.short_id, "fixture-service", None, None)
+            .unwrap();
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+
+        // 2. 主题入队触发唤醒。
+        let topic = crate::domain::topic::TopicEnvelope {
+            key: crate::domain::topic::TopicKey::Static(42),
+            sequence: 1,
+            base_data: vec![1],
+            extend_data: vec![2],
+        };
+        let _receipt = handle.enqueue_topic(peer.short_id, topic.clone()).unwrap();
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+
+        // 3. 主题广播触发唤醒。
+        assert_eq!(handle.broadcast_topic("01020304", topic).unwrap(), 1);
+        assert_eq!(wakes.load(Ordering::SeqCst), 3);
+
+        // 4. 会话代次失效触发唤醒。
+        handle.invalidate();
+        assert_eq!(wakes.load(Ordering::SeqCst), 4);
     }
 }

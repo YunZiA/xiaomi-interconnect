@@ -5,7 +5,7 @@ use std::{fmt, future::Future, pin::Pin, str::FromStr};
 use tokio::{sync::{mpsc, watch}, task::JoinHandle};
 
 mod lifecycle;
-pub use lifecycle::{StopRequested, StopToken};
+pub use lifecycle::{StopRequested, StopToken, StopWakeGuard};
 pub mod wifi_p2p;
 pub mod network;
 mod gatt_peripheral;

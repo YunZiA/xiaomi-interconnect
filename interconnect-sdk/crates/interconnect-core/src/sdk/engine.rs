@@ -31,8 +31,14 @@ use crate::{
 };
 use anyhow::{ensure, Result};
 use std::net::SocketAddr;
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Condvar, Mutex,
+};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
 use std::time::Instant;
+use tokio::sync::Notify;
 mod ble;
 mod authenticated;
 pub(super) mod ble_extensions;
@@ -105,6 +111,12 @@ struct EngineInner {
     p2p: Arc<P2pPolicy>,
     ble: Arc<BleRoles>,
     ble_extensions: Arc<ble_extensions::BleExtensions>,
+    ble_worker_notify: Arc<Notify>,
+    ble_wake_seq: Arc<AtomicU64>,
+    #[cfg(test)]
+    discovery_wake_count: AtomicUsize,
+    #[cfg(test)]
+    ble_wake_count: AtomicUsize,
     host_snapshot: CriticalMutex<HostSnapshot>,
     lifecycle: Mutex<Lifecycle>,
     stopped: Condvar,
@@ -232,6 +244,12 @@ impl InterconnectEngine {
                 topics: Arc::new(crate::message_center::TopicRegistry::default()),
                 ble: Arc::new(BleRoles::default()),
                 ble_extensions: Arc::new(ble_extensions::BleExtensions::default()),
+                ble_worker_notify: Arc::new(Notify::new()),
+                ble_wake_seq: Arc::new(AtomicU64::new(0)),
+                #[cfg(test)]
+                discovery_wake_count: AtomicUsize::new(0),
+                #[cfg(test)]
+                ble_wake_count: AtomicUsize::new(0),
                 host_snapshot: CriticalMutex::new(host_snapshot, "宿主身份快照"),
                 lifecycle: Mutex::new(Lifecycle {
                     state: EngineState::Created,
@@ -378,7 +396,9 @@ impl InterconnectEngine {
             .local_ble_short_id
             .to_string();
         envelope.encode_sync(&local_id, &[peer.to_string()]).map_err(|e| SdkError::at(SdkErrorCode::InvalidArgument, e))?;
-        sessions.enqueue_topic(peer, envelope).map_err(SdkError::from)
+        let receipt = sessions.enqueue_topic(peer, envelope).map_err(SdkError::from)?;
+        self.inner.wake_ble_worker();
+        Ok(receipt)
     }
 
     /// 对当前已认证对端广播主题；返回全量接受入队的对端数，不代表对端已完成业务处理。
@@ -428,7 +448,9 @@ impl InterconnectEngine {
         };
         envelope.validate().map_err(|e| SdkError::at(SdkErrorCode::InvalidArgument, e))?;
         let local_id = host.local_device.local_ble_short_id.to_string();
-        run.sessions.broadcast_topic_to(&local_id, envelope, audience).map_err(SdkError::from)
+        let receipts = run.sessions.broadcast_topic_to(&local_id, envelope, audience).map_err(SdkError::from)?;
+        self.inner.wake_ble_worker();
+        Ok(receipts)
     }
 
     /// 旧应用已生成历史兼容主题序列时的迁移入口，只接受当前明确绑定的物理会话代次。
@@ -464,7 +486,9 @@ impl InterconnectEngine {
             .local_device
             .local_ble_short_id
             .to_string();
-        sessions.broadcast_topic(&local_id, envelope).map_err(|e| SdkError::at(SdkErrorCode::InvalidArgument, e))
+        let sent = sessions.broadcast_topic(&local_id, envelope).map_err(|e| SdkError::at(SdkErrorCode::InvalidArgument, e))?;
+        self.inner.wake_ble_worker();
+        Ok(sent)
     }
 
     /// 切换已注册服务的启用状态并同步刷新 WLAN mDNS 广播能力声明。
@@ -493,6 +517,17 @@ impl InterconnectEngine {
     /// 调用方应结合 `snapshot()` 恢复一致状态。
     pub fn subscribe(&self, capacity: usize) -> std::sync::mpsc::Receiver<EngineEvent> {
         self.inner.events.subscribe(capacity)
+    }
+
+    /// 订阅非阻塞引擎事件流，并在每次事件投递（含队列满触发溢出）时调用唤醒回调。
+    pub fn subscribe_with_waker(
+        &self,
+        capacity: usize,
+        on_event: Arc<dyn Fn() + Send + Sync>,
+    ) -> std::sync::mpsc::Receiver<EngineEvent> {
+        self.inner
+            .events
+            .subscribe_with_waker(capacity, Some(on_event))
     }
 
     fn publish_state(&self, state: EngineState, generation: u64) {
@@ -1242,6 +1277,7 @@ impl InterconnectEngine {
                 authenticated.publish_info(info, &stop)?;
             }
         }
+        self.inner.wake_ble_worker();
         Ok(())
     }
 
@@ -1312,6 +1348,12 @@ impl InterconnectEngine {
 }
 
 impl EngineInner {
+    /// 递增 BLE 工作线程唤醒序号并通知等待方，用于宿主快照、A2 广播载荷与主题出队变更的即时驱动。
+    pub(super) fn wake_ble_worker(&self) {
+        self.ble_wake_seq.fetch_add(1, Ordering::Release);
+        self.ble_worker_notify.notify_waiters();
+    }
+
     pub(super) fn lock_lifecycle(&self) -> Result<std::sync::MutexGuard<'_, Lifecycle>> {
         self.lifecycle
             .lock()
@@ -1376,28 +1418,6 @@ fn wait_for_start(mut ready: tokio::sync::watch::Receiver<bool>, stop: &StopToke
             biased;
             _ = stop.cancelled() => false,
             result = ready.wait_for(|started| *started) => result.is_ok() && !stop.is_stopped(),
-        }
-    })
-}
-
-/// 在同步协议工作者中等待入站数据、停止信号或下一次维护时钟。
-/// 已关闭的接收端只等待时钟，不形成空转；有积压数据时立即唤醒。
-fn recv_or_tick<T>(
-    receiver: Option<&mut tokio::sync::mpsc::Receiver<T>>,
-    stop: &StopToken,
-    interval: std::time::Duration,
-) -> Option<T> {
-    crate::util::async_rt::block_on_borrowed(async {
-        tokio::select! {
-            biased;
-            _ = stop.cancelled() => None,
-            packet = async {
-                if let Some(receiver) = receiver {
-                    if let Some(packet) = receiver.recv().await { return packet; }
-                }
-                std::future::pending::<T>().await
-            } => Some(packet),
-            _ = tokio::time::sleep(interval) => None,
         }
     })
 }

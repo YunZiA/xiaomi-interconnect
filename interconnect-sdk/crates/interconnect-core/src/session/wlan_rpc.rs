@@ -329,6 +329,32 @@ impl WlanRpcSession {
         self.topic.ready()
     }
 
+    /// 计算下一次必须唤醒本会话处理定时任务的截止时间。
+    ///
+    /// 综合心跳到期、物理连接空闲超时与未完成子路由协商超时；若存在活跃代理路由或待处理本地 GO，
+    /// 则夹紧至 `now + 10ms` 以维持低延迟数据/建组推进。
+    pub fn next_deadline(&self, now: Instant) -> Instant {
+        let mut deadline = self
+            .next_heartbeat
+            .min(self.last_activity + PHYSICAL_IDLE_TIMEOUT);
+        for route in self.routes.values() {
+            if matches!(
+                route.stage,
+                RouteStage::EstablishedProxy(_) | RouteStage::PreparingLocalGo(_)
+            ) {
+                deadline = deadline.min(now + Duration::from_millis(10));
+            } else if !route.stage.is_established_data() {
+                let route_timeout = if route.wire_timeout_ms > 0 {
+                    OPEN_TIMEOUT.min(Duration::from_millis(u64::from(route.wire_timeout_ms)))
+                } else {
+                    OPEN_TIMEOUT
+                };
+                deadline = deadline.min(route.opened_at + route_timeout);
+            }
+        }
+        deadline
+    }
+
     pub(crate) fn take_networking_updates(&mut self) -> Vec<super::wlan_topic::NetworkingUpdate> {
         self.topic.take_networking_updates()
     }
@@ -1455,3 +1481,138 @@ fn handle_physical(auth: &mut AuthenticatedWlan, payload: &[u8]) -> Result<()> {
 use route_stage::{GoPhase, InboundAuthTarget};
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    use crate::{
+        identity::{bootstrap::BootstrapPaths, cert_enrol::local_test_identity::TestAuthority},
+        session::{
+            identity::IdentityStores,
+            wlan_auth::{accept_authenticated, connect_authenticated},
+        },
+        wire::kcp::{KcpWaitWake, XiaomiKcpListener},
+    };
+    use std::thread;
+
+    #[test]
+    fn next_deadline_tracks_heartbeat_idle_timeout_and_event_driven_keepalive() {
+        let authority = TestAuthority::new();
+        let (server_profile, server_identity) = authority.identity("fixture-account");
+        let (client_profile, client_identity) = authority.identity("fixture-account");
+        let root = std::env::temp_dir().join(format!("sdk-rpc-deadline-{}", uuid::Uuid::new_v4()));
+        let server_dir = root.join("server");
+        let client_dir = root.join("client");
+        let listener = XiaomiKcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let stop = StopToken::default();
+        let server_stop = stop.clone();
+
+        let server_thread = thread::spawn(move || {
+            let mut stores = IdentityStores::load_for_generation(
+                BootstrapPaths::for_data_dir(&server_dir),
+                &server_identity,
+                server_stop.clone(),
+            )
+            .unwrap();
+            let socket = listener.accept(Duration::from_secs(5)).unwrap();
+            let mut auth = accept_authenticated(
+                socket,
+                &server_identity,
+                &server_profile,
+                "测试服务端",
+                &mut stores,
+                &P2pPolicy::default(),
+                &server_stop,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            let mut session = WlanRpcSession::new(&auth);
+            let info = tests::local_info(&server_identity);
+            let registry = ServiceRegistry::default();
+            let wake = Arc::new(KcpWaitWake::new().unwrap());
+            let stop_wake = Arc::clone(&wake);
+            let _stop_wake_guard = server_stop.register_wake(Arc::new(move || stop_wake.notify()));
+            while !server_stop.is_stopped() {
+                let seen = wake.snapshot();
+                let _ = session.poll(&mut auth, &server_identity.uid, &info, &registry, Vec::new(), &server_stop);
+                let now = Instant::now();
+                let max_wait = session
+                    .next_deadline(now)
+                    .saturating_duration_since(now)
+                    .min(Duration::from_millis(500));
+                let wait = auth.transport().next_idle_wait(max_wait);
+                auth.transport().wait_readable_or_wake(&wake, seen, wait);
+            }
+        });
+
+        let mut stores = IdentityStores::load_for_generation(
+            BootstrapPaths::for_data_dir(&client_dir),
+            &client_identity,
+            stop.clone(),
+        )
+        .unwrap();
+        let mut auth = connect_authenticated(
+            endpoint,
+            &client_identity,
+            &client_profile,
+            "测试客户端",
+            &mut stores,
+            &P2pPolicy::default(),
+            &stop,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut session = WlanRpcSession::new(&auth);
+        let info = tests::local_info(&client_identity);
+        let registry = ServiceRegistry::default();
+
+        // 1. 初始 next_deadline 应由 next_heartbeat 决定（约 1s）。
+        let now = Instant::now();
+        let d = session.next_deadline(now);
+        assert!(d <= session.next_heartbeat);
+        assert!(d <= session.last_activity + PHYSICAL_IDLE_TIMEOUT);
+
+        // 2. 触发一次心跳后，验证对端回复保活且 last_activity 被刷新。
+        session.next_heartbeat = Instant::now();
+        session
+            .poll(&mut auth, &client_identity.uid, &info, &registry, Vec::new(), &stop)
+            .unwrap();
+        let before_reply = session.last_activity;
+        let wake = Arc::new(KcpWaitWake::new().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let seen = wake.snapshot();
+            session
+                .poll(&mut auth, &client_identity.uid, &info, &registry, Vec::new(), &stop)
+                .unwrap();
+            if session.last_activity > before_reply {
+                break;
+            }
+            let wait = auth.transport().next_idle_wait(Duration::from_millis(50));
+            auth.transport().wait_readable_or_wake(&wake, seen, wait);
+        }
+        assert!(
+            session.last_activity > before_reply,
+            "事件驱动心跳应收到对端保活应答并刷新 last_activity"
+        );
+
+        // 3. 验证空闲超时截止时间早于心跳时，next_deadline 反映空闲超时且 poll 报错断线。
+        session.last_activity = Instant::now() - PHYSICAL_IDLE_TIMEOUT - Duration::from_millis(10);
+        let now = Instant::now();
+        assert!(session.next_deadline(now) <= now);
+        let err = session
+            .poll(&mut auth, &client_identity.uid, &info, &registry, Vec::new(), &stop)
+            .err()
+            .expect("物理连接空闲超时应返回错误");
+        assert!(
+            err.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::TimedOut),
+            "物理连接空闲超时应返回 TimedOut: {err:#}"
+        );
+
+        stop.signal_stop();
+        server_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(root);
+    }
+}

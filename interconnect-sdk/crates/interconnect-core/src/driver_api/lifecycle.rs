@@ -1,14 +1,64 @@
 //! 运行代次的停止信号。
 
-use crate::util::lock_policy::CriticalMutex;
-use std::sync::Arc;
+use crate::util::lock_policy::{CriticalMutex, LatchMutex};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc,
+};
 use tokio::sync::watch;
 
-#[derive(Debug)]
+struct OnceWake {
+    fired: AtomicBool,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl OnceWake {
+    fn new(wake: Arc<dyn Fn() + Send + Sync>) -> Self {
+        Self {
+            fired: AtomicBool::new(false),
+            wake,
+        }
+    }
+
+    fn fire_once(&self) {
+        if !self.fired.swap(true, Ordering::AcqRel) {
+            (self.wake)();
+        }
+    }
+}
+
 struct StopState {
     stopped: watch::Sender<bool>,
     commit: Arc<CriticalMutex<()>>,
     parent: Option<StopToken>,
+    next_wake_id: AtomicU64,
+    wakers: LatchMutex<Vec<(u64, Arc<OnceWake>)>>,
+}
+
+/// 停止唤醒回调的 RAII 注销守卫；释放时从本令牌及所有祖先令牌摘除对应回调。
+#[must_use = "丢弃 StopWakeGuard 会立即注销停止唤醒回调"]
+pub struct StopWakeGuard {
+    entries: Vec<(StopToken, u64)>,
+}
+
+impl Drop for StopWakeGuard {
+    fn drop(&mut self) {
+        for (token, id) in self.entries.drain(..) {
+            token
+                .0
+                .wakers
+                .with(|wakers| wakers.retain(|(entry_id, _)| *entry_id != id));
+        }
+    }
+}
+
+impl std::fmt::Debug for StopState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StopState")
+            .field("stopped", &*self.stopped.borrow())
+            .field("parent", &self.parent)
+            .finish()
+    }
 }
 
 impl Default for StopState {
@@ -17,6 +67,8 @@ impl Default for StopState {
             stopped: watch::channel(false).0,
             commit: Arc::new(CriticalMutex::new((), "运行代次提交")),
             parent: None,
+            next_wake_id: AtomicU64::new(1),
+            wakers: LatchMutex::new(Vec::new()),
         }
     }
 }
@@ -42,7 +94,49 @@ impl StopToken {
             stopped: watch::channel(false).0,
             commit: self.0.commit.clone(),
             parent: Some(self.clone()),
+            next_wake_id: AtomicU64::new(1),
+            wakers: LatchMutex::new(Vec::new()),
         }))
+    }
+
+    /// 注册停止唤醒回调并返回 RAII 守卫；级联注册到所有祖先令牌，守卫释放时自动摘除，
+    /// 即使子令牌与父令牌先后停止或与注册并发竞争，回调也最多触发一次。
+    pub fn register_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) -> StopWakeGuard {
+        if self.is_stopped() {
+            wake();
+            return StopWakeGuard {
+                entries: Vec::new(),
+            };
+        }
+        let once = Arc::new(OnceWake::new(wake));
+        let mut entries = Vec::new();
+        let mut current = Some(self);
+        while let Some(token) = current {
+            let id = token.0.next_wake_id.fetch_add(1, Ordering::Relaxed);
+            token
+                .0
+                .wakers
+                .with(|wakers| wakers.push((id, Arc::clone(&once))));
+            entries.push((token.clone(), id));
+            current = token.0.parent.as_ref();
+        }
+        if self.is_stopped() {
+            for (token, id) in entries.drain(..) {
+                token
+                    .0
+                    .wakers
+                    .with(|wakers| wakers.retain(|(entry_id, _)| *entry_id != id));
+            }
+            once.fire_once();
+        }
+        StopWakeGuard { entries }
+    }
+
+    fn drain_wakers(&self) {
+        let wakers = self.0.wakers.with(std::mem::take);
+        for (_, once) in wakers {
+            once.fire_once();
+        }
     }
 
     /// 发出停止信号并等待所有通过 `with_running` 进行中的原子提交操作退出后再返回。
@@ -56,6 +150,7 @@ impl StopToken {
     /// 只撤销准入；引擎的异步清理阶段再等待已经开始的持久化事务。
     pub(crate) fn signal_stop(&self) {
         self.0.stopped.send_replace(true);
+        self.drain_wakers();
     }
 
     /// 返回当前代次是否已收到停止信号。
@@ -143,5 +238,86 @@ mod tests {
         let wait = token.cancelled();
         token.signal_stop();
         tokio::time::timeout(std::time::Duration::from_secs(1), wait).await.unwrap();
+    }
+
+    #[test]
+    fn register_wake_fires_on_stop_parent_stop_and_late_registration() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let parent = StopToken::default();
+        let child = parent.child();
+        let parent_wakes = Arc::new(AtomicUsize::new(0));
+        let child_wakes = Arc::new(AtomicUsize::new(0));
+
+        let p = Arc::clone(&parent_wakes);
+        let _parent_guard = parent.register_wake(Arc::new(move || {
+            p.fetch_add(1, Ordering::SeqCst);
+        }));
+        let c = Arc::clone(&child_wakes);
+        let _child_guard = child.register_wake(Arc::new(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        assert_eq!(parent_wakes.load(Ordering::SeqCst), 0);
+        assert_eq!(child_wakes.load(Ordering::SeqCst), 0);
+
+        // 父令牌停止应同时唤醒注册在父令牌与子令牌上的回调。
+        parent.signal_stop();
+        assert_eq!(parent_wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(child_wakes.load(Ordering::SeqCst), 1);
+
+        // 再次调用 signal_stop 不应重复触发已清空的回调。
+        parent.signal_stop();
+        assert_eq!(parent_wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(child_wakes.load(Ordering::SeqCst), 1);
+
+        // 已停止后晚注册的回调应立即触发一次。
+        let late = Arc::new(AtomicUsize::new(0));
+        let l = Arc::clone(&late);
+        let _late_guard = child.register_wake(Arc::new(move || {
+            l.fetch_add(1, Ordering::SeqCst);
+        }));
+        assert_eq!(late.load(Ordering::SeqCst), 1);
+
+        // 独立停止子令牌也应唤醒子令牌回调而不影响父令牌，且随后停止父令牌不重复触发。
+        let root = StopToken::default();
+        let leaf = root.child();
+        let leaf_wakes = Arc::new(AtomicUsize::new(0));
+        let lw = Arc::clone(&leaf_wakes);
+        let _leaf_guard = leaf.register_wake(Arc::new(move || {
+            lw.fetch_add(1, Ordering::SeqCst);
+        }));
+        leaf.signal_stop();
+        assert_eq!(leaf_wakes.load(Ordering::SeqCst), 1);
+        assert!(!root.is_stopped());
+        root.signal_stop();
+        assert_eq!(leaf_wakes.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn stop_wake_guard_drop_unregisters_from_child_and_parent_without_leaking() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let parent = StopToken::default();
+        let child = parent.child();
+        let payload = Arc::new(AtomicUsize::new(0));
+
+        // 反复注册并释放守卫后，父子令牌的唤醒表必须保持为空，且载荷强引用计数立刻回落为 1。
+        for _ in 0..100 {
+            let p = Arc::clone(&payload);
+            let guard = child.register_wake(Arc::new(move || {
+                p.fetch_add(1, Ordering::SeqCst);
+            }));
+            assert_eq!(Arc::strong_count(&payload), 2);
+            drop(guard);
+            assert_eq!(Arc::strong_count(&payload), 1);
+        }
+
+        assert_eq!(parent.0.wakers.with(|wakers| wakers.len()), 0);
+        assert_eq!(child.0.wakers.with(|wakers| wakers.len()), 0);
+
+        // 守卫释放后停止令牌不应再触发已注销回调。
+        parent.signal_stop();
+        assert_eq!(payload.load(Ordering::SeqCst), 0);
     }
 }

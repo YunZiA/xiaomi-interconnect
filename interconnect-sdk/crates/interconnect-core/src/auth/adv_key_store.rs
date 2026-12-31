@@ -5,7 +5,7 @@
 //! 会话密钥无关，且绝不由 UID/DID 数据派生。
 
 use std::{
-    collections::BTreeMap,
+    collections::{hash_map::Entry, BTreeMap, HashMap},
     path::{Path, PathBuf},
 };
 
@@ -76,6 +76,65 @@ struct AdvKeyState {
 }
 
 
+/// 单账号作用域的广播密钥只读短 ID 索引。
+///
+/// 刻意不实现 `Debug`，避免诊断日志泄露账号与设备标识。
+pub struct AccountAdvKeyLookup {
+    /// 4 字节短 ID 对应的远端 DID；`None` 表示该短 ID 存在冲突或无效记录，必须拒绝。
+    entries: HashMap<[u8; 4], Option<String>>,
+}
+
+impl AccountAdvKeyLookup {
+    fn from_file(file: &AdvKeyStoreFile, account_uid: &str) -> Option<Self> {
+        if file.account_uid != account_uid {
+            return None;
+        }
+        let mut entries: HashMap<[u8; 4], Option<String>> = HashMap::new();
+        for entry in &file.remote_keys {
+            let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&entry.did)
+            else {
+                continue;
+            };
+            if bytes.len() < 4 {
+                continue;
+            }
+            let short_id = [bytes[0], bytes[1], bytes[2], bytes[3]];
+            let valid = crate::device_type::supports_automatic_session_type(entry.device_type)
+                && decode_key(&entry.key_base64, "remote").is_ok();
+            match entries.entry(short_id) {
+                Entry::Vacant(slot) => {
+                    slot.insert(valid.then(|| entry.did.clone()));
+                }
+                Entry::Occupied(mut slot) => {
+                    // 同一 4 字节短 ID 出现多次（无论合法或非法）一律置为冲突并拒绝。
+                    slot.insert(None);
+                }
+            }
+        }
+        Some(Self { entries })
+    }
+
+    /// 按严格 8 位 ASCII 十六进制短 ID（不裁剪空白）查找唯一合法对端 DID。
+    pub fn find_peer_did(&self, short_id: &str) -> Option<String> {
+        let key = parse_strict_short_id_hex(short_id)?;
+        self.entries.get(&key)?.clone()
+    }
+}
+
+fn parse_strict_short_id_hex(short_id: &str) -> Option<[u8; 4]> {
+    let bytes = short_id.as_bytes();
+    if bytes.len() != 8 {
+        return None;
+    }
+    let mut out = [0u8; 4];
+    for (idx, pair) in bytes.chunks_exact(2).enumerate() {
+        let hi = (pair[0] as char).to_digit(16)?;
+        let lo = (pair[1] as char).to_digit(16)?;
+        out[idx] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
 /// 持久化的小米广播密钥状态。
 ///
 /// 本类型及其内部记录刻意省略 `Debug`，避免诊断输出泄露账号 ID、信任图与密钥字节。
@@ -85,6 +144,14 @@ pub struct AdvKeyStore {
 }
 
 impl AdvKeyStore {
+    /// 一次读取并解析指定账号的 `adv-keys.json`，构建本轮可复用的短 ID 查找表。
+    /// 读取失败、JSON 损坏或账号不匹配时返回 `None`。
+    pub fn load_account_lookup(path: &Path, account_uid: &str) -> Option<AccountAdvKeyLookup> {
+        let bytes = std::fs::read(path).ok()?;
+        let file: AdvKeyStoreFile = serde_json::from_slice(&bytes).ok()?;
+        AccountAdvKeyLookup::from_file(&file, account_uid)
+    }
+
     /// 从指定 `adv-keys.json` 读取本机 32 字节广播密钥。
     pub fn read_local_key(path: &Path) -> Option<[u8; ADV_KEY_LEN]> {
         let bytes = std::fs::read(path).ok()?;
@@ -371,35 +438,19 @@ fn find_peer_did_in_file(
     short_id: &str,
     account_uid: Option<&str>,
 ) -> Option<String> {
-    if account_uid.is_some_and(|uid| file.account_uid != uid) {
-        return None;
+    if let Some(uid) = account_uid {
+        return AccountAdvKeyLookup::from_file(file, uid)?.find_peer_did(short_id);
     }
-    let mut matched = None;
+    let target = parse_strict_short_id_hex(short_id)?;
     for entry in &file.remote_keys {
         let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(&entry.did) else {
             continue;
         };
-        if bytes.len() >= 4 {
-            let candidate = format!(
-                "{:02X}{:02X}{:02X}{:02X}",
-                bytes[0], bytes[1], bytes[2], bytes[3]
-            );
-            if candidate.eq_ignore_ascii_case(short_id) {
-                if account_uid.is_none() {
-                    return Some(entry.did.clone());
-                }
-                let valid_type = crate::device_type::supports_automatic_session_type(
-                    entry.device_type,
-                );
-                let valid_key = decode_key(&entry.key_base64, "remote").is_ok();
-                if !valid_type || !valid_key || matched.is_some() {
-                    return None;
-                }
-                matched = Some(entry.did.clone());
-            }
+        if bytes.len() >= 4 && bytes[..4] == target {
+            return Some(entry.did.clone());
         }
     }
-    matched
+    None
 }
 
 #[cfg(test)]
@@ -407,23 +458,34 @@ mod scoped_peer_tests {
     use super::*;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
+    fn make_remote(did: String, device_type: u32, key_base64: String) -> StoredRemoteAdvKey {
+        StoredRemoteAdvKey {
+            uid: "fixture-uid".to_owned(),
+            did,
+            device_type,
+            ability: None,
+            peer_public_key_sha256_base64: None,
+            key_base64,
+        }
+    }
+
+    fn make_file(account_uid: &str, remote_keys: Vec<StoredRemoteAdvKey>) -> AdvKeyStoreFile {
+        AdvKeyStoreFile {
+            version: STORE_VERSION,
+            account_uid: account_uid.to_owned(),
+            local_did: "fixture-local-did".to_owned(),
+            local_key_base64: BASE64.encode([1; 32]),
+            remote_keys,
+        }
+    }
+
     #[test]
     fn known_short_id_requires_current_account_supported_type_and_valid_key() {
         let did = URL_SAFE_NO_PAD.encode([1, 2, 3, 4, 5, 6, 7, 8]);
-        let mut file = AdvKeyStoreFile {
-            version: STORE_VERSION,
-            account_uid: "fictional-account-a".to_owned(),
-            local_did: "local-did".to_owned(),
-            local_key_base64: BASE64.encode([1; 32]),
-            remote_keys: vec![StoredRemoteAdvKey {
-                uid: "u".to_owned(),
-                did: did.clone(),
-                device_type: 2,
-                ability: None,
-                peer_public_key_sha256_base64: None,
-                key_base64: BASE64.encode([7; 32]),
-            }],
-        };
+        let mut file = make_file(
+            "fictional-account-a",
+            vec![make_remote(did.clone(), 2, BASE64.encode([7; 32]))],
+        );
         assert_eq!(
             find_peer_did_in_file(&file, "01020304", Some("fictional-account-a")).as_deref(),
             Some(did.as_str())
@@ -439,6 +501,107 @@ mod scoped_peer_tests {
         file.remote_keys[0].device_type = 1;
         file.remote_keys[0].key_base64 = "invalid-key".to_owned();
         assert!(find_peer_did_in_file(&file, "01020304", Some("fictional-account-a")).is_none());
+    }
+
+    #[test]
+    fn account_lookup_matches_file_scan_across_conflicts_validation_and_reload() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir(
+            std::env::temp_dir().join(format!("adv-key-lookup-test-{}", rand::random::<u64>())),
+        );
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("adv-keys.json");
+        let valid_key = BASE64.encode([9; 32]);
+        let bad_key = "not-base64-key".to_owned();
+
+        // 文件缺失时返回 None。
+        assert!(AdvKeyStore::load_account_lookup(&path, "fixture-account").is_none());
+
+        // JSON 损坏时返回 None。
+        crate::util::atomic_file::write(&path, b"{broken json").unwrap();
+        assert!(AdvKeyStore::load_account_lookup(&path, "fixture-account").is_none());
+
+        let did_ok = URL_SAFE_NO_PAD.encode([0xFE, 0xED, 0x00, 0x01, 1, 2, 3, 4]);
+        let did_bad_type = URL_SAFE_NO_PAD.encode([0xFE, 0xED, 0x00, 0x02, 1, 2, 3, 4]);
+        let did_bad_key = URL_SAFE_NO_PAD.encode([0xFE, 0xED, 0x00, 0x03, 1, 2, 3, 4]);
+        let did_dup_vv_1 = URL_SAFE_NO_PAD.encode([0xFE, 0xED, 0x00, 0x04, 1, 0, 0, 1]);
+        let did_dup_vv_2 = URL_SAFE_NO_PAD.encode([0xFE, 0xED, 0x00, 0x04, 2, 0, 0, 2]);
+        let did_dup_iv_1 = URL_SAFE_NO_PAD.encode([0xFE, 0xED, 0x00, 0x05, 1, 0, 0, 1]);
+        let did_dup_iv_2 = URL_SAFE_NO_PAD.encode([0xFE, 0xED, 0x00, 0x05, 2, 0, 0, 2]);
+        let did_dup_vi_1 = URL_SAFE_NO_PAD.encode([0xFE, 0xED, 0x00, 0x06, 1, 0, 0, 1]);
+        let did_dup_vi_2 = URL_SAFE_NO_PAD.encode([0xFE, 0xED, 0x00, 0x06, 2, 0, 0, 2]);
+
+        let file = make_file(
+            "fixture-account",
+            vec![
+                make_remote(did_ok.clone(), 1, valid_key.clone()),
+                make_remote(did_bad_type, 3, valid_key.clone()),
+                make_remote(did_bad_key, 1, bad_key.clone()),
+                // 合法 + 合法冲突
+                make_remote(did_dup_vv_1, 1, valid_key.clone()),
+                make_remote(did_dup_vv_2, 2, valid_key.clone()),
+                // 非法 + 合法冲突
+                make_remote(did_dup_iv_1, 3, valid_key.clone()),
+                make_remote(did_dup_iv_2, 1, valid_key.clone()),
+                // 合法 + 非法冲突
+                make_remote(did_dup_vi_1, 1, valid_key.clone()),
+                make_remote(did_dup_vi_2, 1, bad_key.clone()),
+            ],
+        );
+        crate::util::atomic_file::write(&path, &serde_json::to_vec(&file).unwrap()).unwrap();
+
+        // 账号不符返回 None。
+        assert!(AdvKeyStore::load_account_lookup(&path, "other-account").is_none());
+
+        let lookup = AdvKeyStore::load_account_lookup(&path, "fixture-account")
+            .expect("匹配账号应成功加载查找表");
+
+        // 逐项与 find_peer_did_in_file 对照，包含大小写与非法短 ID 格式（不 trim）。
+        for short_id in [
+            "FEED0001",
+            "feed0001",
+            " FEED0001 ",
+            "FEED000",
+            "FEED00012",
+            "FEED000G",
+            "FEED0002",
+            "FEED0003",
+            "FEED0004",
+            "FEED0005",
+            "FEED0006",
+            "FEED9999",
+        ] {
+            assert_eq!(
+                lookup.find_peer_did(short_id),
+                find_peer_did_in_file(&file, short_id, Some("fixture-account")),
+                "short_id={short_id} 结果应与单次扫描一致"
+            );
+        }
+        assert_eq!(lookup.find_peer_did("FEED0001").as_deref(), Some(did_ok.as_str()));
+        assert_eq!(lookup.find_peer_did("feed0001").as_deref(), Some(did_ok.as_str()));
+        assert!(lookup.find_peer_did(" FEED0001 ").is_none());
+        assert!(lookup.find_peer_did("FEED0002").is_none());
+        assert!(lookup.find_peer_did("FEED0003").is_none());
+        assert!(lookup.find_peer_did("FEED0004").is_none());
+        assert!(lookup.find_peer_did("FEED0005").is_none());
+        assert!(lookup.find_peer_did("FEED0006").is_none());
+
+        // 更新文件后重新加载应反映最新凭据。
+        let did_new = URL_SAFE_NO_PAD.encode([0xFE, 0xED, 0x00, 0x09, 9, 8, 7, 6]);
+        let updated = make_file(
+            "fixture-account",
+            vec![make_remote(did_new.clone(), 4, valid_key)],
+        );
+        crate::util::atomic_file::write(&path, &serde_json::to_vec(&updated).unwrap()).unwrap();
+        let reloaded = AdvKeyStore::load_account_lookup(&path, "fixture-account")
+            .expect("更新后应成功重载");
+        assert!(reloaded.find_peer_did("FEED0001").is_none());
+        assert_eq!(reloaded.find_peer_did("FEED0009").as_deref(), Some(did_new.as_str()));
     }
 }
 

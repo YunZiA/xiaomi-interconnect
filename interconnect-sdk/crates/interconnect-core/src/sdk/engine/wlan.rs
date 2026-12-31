@@ -20,10 +20,11 @@ use crate::{
         wlan_auth::{accept_authenticated_for_services, connect_authenticated_for_peer_tracked, AuthenticatedWlan},
         wlan_rpc::WlanRpcSession,
     },
-    wire::kcp::{XiaomiKcpListener, XiaomiKcpSession},
+    wire::kcp::{KcpWaitWake, XiaomiKcpListener, XiaomiKcpSession},
     util::lock_policy::CriticalMutex,
 };
 use anyhow::{ensure, Context, Result};
+use sha2::Digest as _;
 use std::{
     io::ErrorKind,
     net::SocketAddr,
@@ -341,6 +342,16 @@ impl EngineInner {
         };
         let message_center_root = connection.is_message_center_root();
         let mut registration = if message_center_root { sessions.register_initializing_wlan(&peer)? } else { sessions.register_direct_session(&peer)? };
+        let wake = Arc::new(KcpWaitWake::new()?);
+        connection.transport().set_wait_wake(Some(Arc::clone(&wake)));
+        let _stop_wake_guard = {
+            let stop_wake = Arc::clone(&wake);
+            stop.register_wake(Arc::new(move || stop_wake.notify()))
+        };
+        {
+            let reg_wake = Arc::clone(&wake);
+            registration.set_waker(Arc::new(move || reg_wake.notify()));
+        }
         if let Some(task) = task { task.initializing(); }
         self.events
             .publish(EngineEvent::PeerAuthenticated { peer: peer.clone() });
@@ -359,9 +370,18 @@ impl EngineInner {
                 let request = connection.take_accepted_root_request().context("直接业务根缺少已接受 Request")?;
                 router.initialize_direct_root(&mut connection, request, &self.registry)?
             };
+            let peer_public_key_sha256: [u8; 32] =
+                sha2::Sha256::digest(connection.peer().public_key).into();
             while !stop.is_stopped() && sessions.is_active() {
+                let seen_wake = wake.snapshot();
                 ensure!(
-                    wlan.auth.stores.lock()?.contains_verified_peer(connection.peer()),
+                    wlan.auth
+                        .stores
+                        .lock()?
+                        .contains_verified_peer_with_fingerprint(
+                            connection.peer(),
+                            &peer_public_key_sha256,
+                        ),
                     "已认证 WLAN 对端的可信凭据已失效"
                 );
                 let local_info = wlan.auth.published.lock()?.1.clone();
@@ -804,7 +824,21 @@ impl EngineInner {
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                if connection.has_pending_messages() {
+                    continue;
+                }
+                let now = Instant::now();
+                let mut deadline = router.next_deadline(now);
+                let mut cap = Duration::from_millis(500);
+                if message_center_root && !ready_reported {
+                    deadline = deadline.min(ready_deadline);
+                    cap = cap.min(Duration::from_millis(10));
+                }
+                let max_wait = deadline.saturating_duration_since(now).min(cap);
+                let wait = connection.transport().next_idle_wait(max_wait);
+                connection
+                    .transport()
+                    .wait_readable_or_wake(&wake, seen_wake, wait);
             }
             if message_center_root && stop.is_stopped() {
                 if let Ok(published) = wlan.auth.published.lock() {
@@ -1096,5 +1130,97 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wlan_wait_wake_responds_fast_to_stop_token_and_outbound_registration_events() {
+        use crate::netbus::peer::PeerIdentity;
+        use crate::netbus::session_registry::RoutePolicy;
+
+        let listener = XiaomiKcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let endpoint = listener.local_addr().unwrap();
+        let mut client = XiaomiKcpSession::connect(endpoint).unwrap();
+        client.send_message(b"wake-bootstrap").unwrap();
+        let mut server = listener.accept(Duration::from_secs(1)).unwrap();
+        assert_eq!(server.receive_message(Duration::from_secs(1)).unwrap(), b"wake-bootstrap");
+        client.wait_send_drained(Duration::from_secs(1)).unwrap();
+
+        let stop = StopToken::default();
+        let sessions = SessionHandle::new(Arc::new(RoutePolicy::new(&[], &["fixture-rpc"])));
+        let peer = PeerIdentity::from_authenticated(Some("A1B2C3D4"), "fixture-did", None).unwrap();
+        let registration = sessions.register(&peer).unwrap();
+
+        let wake = Arc::new(KcpWaitWake::new().unwrap());
+        let _stop_wake_guard = {
+            let stop_wake = Arc::clone(&wake);
+            stop.register_wake(Arc::new(move || stop_wake.notify()))
+        };
+        {
+            let reg_wake = Arc::clone(&wake);
+            registration.set_waker(Arc::new(move || reg_wake.notify()));
+        }
+
+        // 1. 出站 topic 入队应在 < 20ms 内唤醒等待。
+        let seen = wake.snapshot();
+        let sessions_for_topic = sessions.clone();
+        let peer_id = peer.short_id;
+        let topic_sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            sessions_for_topic
+                .enqueue_topic(
+                    peer_id,
+                    crate::domain::topic::TopicEnvelope {
+                        key: crate::domain::topic::TopicKey::Static(7),
+                        sequence: 1,
+                        base_data: vec![1],
+                        extend_data: vec![2],
+                    },
+                )
+                .unwrap();
+        });
+        let started = Instant::now();
+        client.wait_readable_or_wake(&wake, seen, Duration::from_millis(500));
+        let topic_elapsed = started.elapsed();
+        topic_sender.join().unwrap();
+        assert!(
+            topic_elapsed < Duration::from_millis(20),
+            "出站 topic 唤醒耗时过长: {topic_elapsed:?}"
+        );
+        assert_eq!(registration.claim_topics().len(), 1);
+
+        // 2. 出站 channel open 应在 < 20ms 内唤醒等待。
+        let seen = wake.snapshot();
+        let sessions_for_open = sessions.clone();
+        let open_sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            let _ = sessions_for_open
+                .open_channel(peer_id, "fixture-rpc", None, None)
+                .unwrap();
+        });
+        let started = Instant::now();
+        client.wait_readable_or_wake(&wake, seen, Duration::from_millis(500));
+        let open_elapsed = started.elapsed();
+        open_sender.join().unwrap();
+        assert!(
+            open_elapsed < Duration::from_millis(20),
+            "出站 channel open 唤醒耗时过长: {open_elapsed:?}"
+        );
+        assert_eq!(registration.take_open_requests().len(), 1);
+
+        // 3. StopToken 停止应在 < 20ms 内唤醒等待。
+        let seen = wake.snapshot();
+        let stop_bg = stop.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            stop_bg.signal_stop();
+        });
+        let started = Instant::now();
+        client.wait_readable_or_wake(&wake, seen, Duration::from_millis(500));
+        let stop_elapsed = started.elapsed();
+        stopper.join().unwrap();
+        assert!(
+            stop_elapsed < Duration::from_millis(20),
+            "StopToken 停止唤醒耗时过长: {stop_elapsed:?}"
+        );
     }
 }

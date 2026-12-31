@@ -105,10 +105,17 @@ impl IdentityStores {
     }
 
     pub fn contains_verified_peer(&self, peer: &VerifiedXiaomiPeer) -> bool {
-        self.trusted_peers.get(&peer.subject.did).is_some_and(|credential| {
-            credential.subject().is_ok_and(|subject| subject == peer.subject)
-                && credential.public_key_bytes().is_ok_and(|key| key == peer.public_key)
-        })
+        self.trusted_peers.contains_verified_peer(peer)
+    }
+
+    /// 使用调用方预计算的公钥 SHA-256 指纹校验对端是否仍在当前可信集合中。
+    pub(crate) fn contains_verified_peer_with_fingerprint(
+        &self,
+        peer: &VerifiedXiaomiPeer,
+        fingerprint: &[u8; 32],
+    ) -> bool {
+        self.trusted_peers
+            .contains_verified_peer_with_fingerprint(peer, fingerprint)
     }
 
     /// 在已认证的当前代次线路上接收远端 AdvKey 后合并落盘，旧证书或旧运行代次不能写入。
@@ -229,6 +236,70 @@ mod store_tests {
             BootstrapPaths::for_data_dir(&root), &identity, StopToken::default(),
         ).is_err());
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn fingerprint_peer_check_rejects_revocation_account_switch_and_stopped_generation() {
+        let authority = TestAuthority::new();
+        let (_, local) = authority.identity("fixture-account-a");
+        let (_, remote) = authority.identity("fixture-account-a");
+        let (_, other_account_local) = authority.identity("fixture-account-b");
+        let peer = verify_xiaomi_leaf_at(
+            &remote.leaf_certificate_der().unwrap(),
+            &remote.level2_certificate_der().unwrap(),
+            crate::util::clock::unix_seconds(),
+        )
+        .unwrap();
+        let fingerprint: [u8; 32] = Sha256::digest(peer.public_key).into();
+
+        let root_a = std::env::temp_dir().join(format!(
+            "auth-fp-revoke-a-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let root_b = std::env::temp_dir().join(format!(
+            "auth-fp-revoke-b-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let paths_a = BootstrapPaths::for_data_dir(&root_a);
+        let paths_b = BootstrapPaths::for_data_dir(&root_b);
+        let stop = StopToken::default();
+
+        let mut stores =
+            IdentityStores::load_for_generation(paths_a.clone(), &local, stop.clone()).unwrap();
+        stores
+            .record_device_auth(&local, &peer, 11, 12, [7; 32])
+            .unwrap();
+
+        let parses_before = crate::auth::trusted_auth::public_key_parse_calls();
+        for _ in 0..1_000 {
+            assert!(stores.contains_verified_peer_with_fingerprint(&peer, &fingerprint));
+        }
+        assert_eq!(
+            crate::auth::trusted_auth::public_key_parse_calls() - parses_before,
+            0,
+            "重复校验同一已认证对端不应重复解析公钥"
+        );
+
+        // 换号后的新账号存储不得认可旧账号的可信凭据。
+        let other_stores = IdentityStores::load_for_generation(
+            paths_b,
+            &other_account_local,
+            StopToken::default(),
+        )
+        .unwrap();
+        assert!(!other_stores.contains_verified_peer_with_fingerprint(&peer, &fingerprint));
+
+        // 凭据撤销（移除文件并重载）后必须拒绝旧凭据。
+        std::fs::remove_file(&paths_a.trusted_peers).unwrap();
+        stores.reload_from_disk(&local).unwrap();
+        assert!(!stores.contains_verified_peer_with_fingerprint(&peer, &fingerprint));
+
+        // 运行代次停止后不得再刷新或提交旧代次认证材料。
+        stop.request_stop();
+        assert!(stores.reload_from_disk(&local).is_err());
+
+        let _ = std::fs::remove_dir_all(root_a);
+        let _ = std::fs::remove_dir_all(root_b);
     }
 }
 

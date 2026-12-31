@@ -30,6 +30,7 @@ const DEMUX_POLL_INTERVAL: Duration = Duration::from_millis(20);
 struct InboxState {
     queue: VecDeque<Vec<u8>>,
     fatal_error: Option<(io::ErrorKind, String)>,
+    wake: Option<Arc<super::KcpWaitWake>>,
 }
 
 /// 单个已路由对端的有界入站数据报邮箱。
@@ -44,26 +45,61 @@ impl PeerInbox {
         Self::default()
     }
 
-    fn push(&self, datagram: Vec<u8>) {
-        let Ok(mut state) = self.state.lock() else {
-            tracing::error!("KCP 会话收件箱锁已毒化，丢弃入站数据报");
-            return;
+    fn set_wake(&self, wake: Option<Arc<super::KcpWaitWake>>) {
+        let notify = {
+            let Ok(mut state) = self.state.lock() else {
+                return;
+            };
+            let has_pending = !state.queue.is_empty() || state.fatal_error.is_some();
+            state.wake = wake.clone();
+            if has_pending { wake } else { None }
         };
-        if state.queue.len() < MAX_INBOX_DATAGRAMS {
-            state.queue.push_back(datagram);
-            self.ready.notify_one();
+        if let Some(wake) = notify {
+            wake.notify();
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        let Ok(state) = self.state.lock() else {
+            return false;
+        };
+        !state.queue.is_empty() || state.fatal_error.is_some()
+    }
+
+    fn push(&self, datagram: Vec<u8>) {
+        let wake = {
+            let Ok(mut state) = self.state.lock() else {
+                tracing::error!("KCP 会话收件箱锁已毒化，丢弃入站数据报");
+                return;
+            };
+            if state.queue.len() < MAX_INBOX_DATAGRAMS {
+                state.queue.push_back(datagram);
+                self.ready.notify_one();
+                state.wake.clone()
+            } else {
+                None
+            }
+        };
+        if let Some(wake) = wake {
+            wake.notify();
         }
     }
 
     fn fail(&self, kind: io::ErrorKind, message: String) {
-        let Ok(mut state) = self.state.lock() else {
-            tracing::error!("KCP 会话收件箱锁已毒化，无法写入致命错误");
-            return;
+        let wake = {
+            let Ok(mut state) = self.state.lock() else {
+                tracing::error!("KCP 会话收件箱锁已毒化，无法写入致命错误");
+                return;
+            };
+            if state.fatal_error.is_none() {
+                state.fatal_error = Some((kind, message));
+            }
+            self.ready.notify_all();
+            state.wake.clone()
         };
-        if state.fatal_error.is_none() {
-            state.fatal_error = Some((kind, message));
+        if let Some(wake) = wake {
+            wake.notify();
         }
-        self.ready.notify_all();
     }
 
     fn drain_up_to(&self, out: &mut Vec<Vec<u8>>, limit: usize) -> io::Result<()> {
@@ -163,6 +199,14 @@ impl SessionInboxGuard {
 
     pub(super) fn wait_readable(&self, timeout: Duration) {
         self.inbox.wait_readable(timeout);
+    }
+
+    pub(super) fn set_wake(&self, wake: Option<Arc<super::KcpWaitWake>>) {
+        self.inbox.set_wake(wake);
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        self.inbox.has_pending()
     }
 }
 

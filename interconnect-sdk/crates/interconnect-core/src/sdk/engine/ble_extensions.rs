@@ -9,8 +9,15 @@ use crate::{
     util::lock_policy::{CriticalMutex, LatchMutex},
 };
 use anyhow::Result;
-use std::{collections::VecDeque, sync::{Arc, Weak}, time::{Duration, Instant}};
-use tokio::sync::mpsc;
+use std::{
+    collections::VecDeque,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Weak,
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, Notify};
 
 /// 每次引擎启动打开实际平台驱动；不存在适配器时 WLAN 仍可独立运行。
 pub trait BleDriverFactory: Send + Sync + 'static {
@@ -117,6 +124,8 @@ pub struct BleAdvertisementPublisher {
     stop: StopToken,
     roles: Arc<crate::ble_proto::BleRoles>,
     authenticated: Option<Weak<AuthenticatedGeneration>>,
+    ble_wake_seq: Arc<AtomicU64>,
+    ble_worker_notify: Arc<Notify>,
 }
 
 impl BleAdvertisementPublisher {
@@ -163,11 +172,15 @@ impl BleAdvertisementPublisher {
 
     fn update(&self, update: impl FnOnce(&mut RunState) -> SdkResult<()>) -> SdkResult<()> {
         sdk_require!(!self.stop.is_stopped(), Disconnected, "BLE 广播更新句柄已失效");
-        let mut state = self.extensions.state.lock()?;
-        sdk_require!(!self.stop.is_stopped(), Disconnected, "BLE 广播更新句柄已失效");
-        sdk_require!(state.generation == Some(self.generation) && state.identity_revision == self.identity_revision, Disconnected, "BLE 广播更新句柄已失效");
-        update(&mut state)?;
-        state.advertisement_revision = state.advertisement_revision.wrapping_add(1);
+        {
+            let mut state = self.extensions.state.lock()?;
+            sdk_require!(!self.stop.is_stopped(), Disconnected, "BLE 广播更新句柄已失效");
+            sdk_require!(state.generation == Some(self.generation) && state.identity_revision == self.identity_revision, Disconnected, "BLE 广播更新句柄已失效");
+            update(&mut state)?;
+            state.advertisement_revision = state.advertisement_revision.wrapping_add(1);
+        }
+        self.ble_wake_seq.fetch_add(1, Ordering::Release);
+        self.ble_worker_notify.notify_waiters();
         Ok(())
     }
 }
@@ -214,8 +227,15 @@ impl InterconnectEngine {
         let snapshot = self.inner.host_snapshot.lock().ok()?;
         if snapshot.account.is_none() || run.identity_revision != snapshot.identity_revision
             || run.stop.is_stopped() || !self.inner.ble.manufacturer_active(lifecycle.generation) { return None; }
-        Some(BleAdvertisementPublisher { extensions: self.inner.ble_extensions.clone(), generation: lifecycle.generation,
-            identity_revision: snapshot.identity_revision, stop: run.stop.clone(),
-            roles: self.inner.ble.clone(), authenticated: run.authenticated.as_ref().map(Arc::downgrade) })
+        Some(BleAdvertisementPublisher {
+            extensions: self.inner.ble_extensions.clone(),
+            generation: lifecycle.generation,
+            identity_revision: snapshot.identity_revision,
+            stop: run.stop.clone(),
+            roles: self.inner.ble.clone(),
+            authenticated: run.authenticated.as_ref().map(Arc::downgrade),
+            ble_wake_seq: self.inner.ble_wake_seq.clone(),
+            ble_worker_notify: self.inner.ble_worker_notify.clone(),
+        })
     }
 }

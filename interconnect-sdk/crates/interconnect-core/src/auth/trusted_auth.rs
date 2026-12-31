@@ -90,6 +90,8 @@ impl TrustedPeerCredential {
     }
 
     pub fn public_key_bytes(&self) -> anyhow::Result<[u8; 65]> {
+        #[cfg(test)]
+        record_public_key_parse();
         self.validate()?;
         let bytes =
             hex::decode(&self.public_key_hex).context("decode trusted Xiaomi public key")?;
@@ -1034,5 +1036,20 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
         different |= left ^ right;
     }
     different == 0
+}
+
+#[cfg(test)]
+thread_local! {
+    static PUBLIC_KEY_PARSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn record_public_key_parse() {
+    PUBLIC_KEY_PARSE_CALLS.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(test)]
+pub(crate) fn public_key_parse_calls() -> usize {
+    PUBLIC_KEY_PARSE_CALLS.with(|count| count.get())
 }
 

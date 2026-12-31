@@ -19,7 +19,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use crate::util::lock_policy::{CacheMutex, CriticalMutex};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::sync::Notify;
 use crate::host_api::HostAdapter;
 
 mod observations;
@@ -523,6 +525,8 @@ fn parse_lyra_app_data(data: &[u8]) -> Option<LyraAppData> {
 pub struct ContinuityDiscovery {
     daemon: Option<ServiceDaemon>,
     discovered: Arc<CacheMutex<BTreeMap<String, DiscoveredXiaomiDevice>>>,
+    change_seq: Arc<AtomicU64>,
+    changed: Arc<Notify>,
     p2p_policy: Arc<crate::transport::p2p::P2pPolicy>,
     host: Arc<dyn HostAdapter>,
     stopped: Arc<AtomicBool>,
@@ -530,58 +534,112 @@ pub struct ContinuityDiscovery {
 }
 
 impl ContinuityDiscovery {
+    fn notify_changed(&self) {
+        self.change_seq.fetch_add(1, Ordering::Release);
+        self.changed.notify_waiters();
+    }
+
+    /// 返回发现缓存单调递增的变更序号，供调用方在注册等待前记录已观测版本，避免竞态丢失唤醒。
+    pub fn change_seq(&self) -> u64 {
+        self.change_seq.load(Ordering::Acquire)
+    }
+
+    /// 返回发现缓存变更通知器，与 [`Self::change_seq`] 配合实现事件驱动唤醒。
+    pub fn change_notifier(&self) -> Arc<Notify> {
+        Arc::clone(&self.changed)
+    }
+
+    /// 计算最近一条 BLE 发现记录到期前的等待时长。
+    /// 无有效时间戳的 BLE 记录时返回 `None`；已有记录到期时返回 `Some(Duration::ZERO)`。
+    pub fn next_ble_expiry_wait(&self) -> Option<Duration> {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as i64;
+        let map = self.discovered.lock();
+        let mut earliest_remaining_ms: Option<u64> = None;
+        for device in map.values() {
+            if device.protocol != DiscoveryProtocol::XiaomiBle || device.observed_at_ms <= 0 {
+                continue;
+            }
+            let elapsed_ms = now_ms.saturating_sub(device.observed_at_ms);
+            let remaining_ms = if elapsed_ms > BLE_DISCOVERY_RETENTION_MS {
+                0
+            } else {
+                // get_discovered 使用 `<= BLE_DISCOVERY_RETENTION_MS` 判定保留，多加 1ms 避免边界提前唤醒。
+                u64::try_from(BLE_DISCOVERY_RETENTION_MS.saturating_sub(elapsed_ms))
+                    .unwrap_or(0)
+                    .saturating_add(1)
+            };
+            earliest_remaining_ms = Some(match earliest_remaining_ms {
+                Some(current) => current.min(remaining_ms),
+                None => remaining_ms,
+            });
+        }
+        earliest_remaining_ms.map(Duration::from_millis)
+    }
+
     pub fn record_ble_device(&self, device: DiscoveredXiaomiDevice) {
         let key = device.service_fullname.clone();
-        let mut map = self.discovered.lock();
-        if self.stopped.load(Ordering::Acquire) {
-            return;
-        }
-        // 保留独立 BLE 记录。mDNS 下线后仍可发现蓝牙，蓝牙续期也不会延长旧 WLAN 端点。
-        if let Some(existing) = map.values_mut().find(|d| {
-            d.protocol == DiscoveryProtocol::XiaomiBle
-                && super::endpoint_cache::same_device_id(&d.device_id, &device.device_id)
-        }) {
-            if existing.account_hash != device.account_hash {
-                // 部分广播不含账号摘要，不能用它清空或续期已知账号的端点。
-                if device.account_hash.is_none()
-                    && device.observed_at_ms.saturating_sub(existing.observed_at_ms) <= BLE_DISCOVERY_RETENTION_MS
-                {
-                    return;
-                }
-                *existing = device;
+        let changed = {
+            let mut map = self.discovered.lock();
+            if self.stopped.load(Ordering::Acquire) {
                 return;
             }
-            existing.observed_at_ms = device.observed_at_ms;
-            if device.device_type != "xiaomi_unknown" {
-                existing.device_type = device.device_type.clone();
+            // 保留独立 BLE 记录。mDNS 下线后仍可发现蓝牙，蓝牙续期也不会延长旧 WLAN 端点。
+            if let Some(existing) = map.values_mut().find(|d| {
+                d.protocol == DiscoveryProtocol::XiaomiBle
+                    && super::endpoint_cache::same_device_id(&d.device_id, &device.device_id)
+            }) {
+                if existing.account_hash != device.account_hash {
+                    // 部分广播不含账号摘要，不能用它清空或续期已知账号的端点。
+                    if device.account_hash.is_none()
+                        && device.observed_at_ms.saturating_sub(existing.observed_at_ms) <= BLE_DISCOVERY_RETENTION_MS
+                    {
+                        false
+                    } else {
+                        *existing = device;
+                        true
+                    }
+                } else {
+                    existing.observed_at_ms = device.observed_at_ms;
+                    if device.device_type != "xiaomi_unknown" {
+                        existing.device_type = device.device_type.clone();
+                    }
+                    if existing.has_wlan() {
+                        existing.medium_type = Some(256 | 2);
+                        existing.transport = "wlan + ble".to_string();
+                    }
+                    if existing.device_name.is_empty()
+                        || existing.name_source == "mdns_instance"
+                        || existing.device_name.starts_with("O/")
+                        || (existing.name_source != "ble_00150323"
+                            && existing.name_source != "ble_MessageCenter"
+                            && !device.device_name.is_empty()
+                            && !device.device_name.starts_with("O/")
+                            && !device.device_name.starts_with("Xiaomi Device")
+                            && (device.device_name.len() > existing.device_name.len()
+                                || existing.device_name.starts_with("Xiaomi Device")))
+                    {
+                        existing.device_name = device.device_name;
+                        existing.name_source = device.name_source;
+                    }
+                    if existing.model_name.is_empty() && !device.model_name.is_empty() {
+                        existing.model_name = device.model_name;
+                    }
+                    if existing.market_name.is_empty() && !device.market_name.is_empty() {
+                        existing.market_name = device.market_name;
+                    }
+                    true
+                }
+            } else {
+                tracing::debug!("发现新的 BLE 设备");
+                map.insert(key, device);
+                true
             }
-            if existing.has_wlan() {
-                existing.medium_type = Some(256 | 2);
-                existing.transport = "wlan + ble".to_string();
-            }
-            if existing.device_name.is_empty()
-                || existing.name_source == "mdns_instance"
-                || existing.device_name.starts_with("O/")
-                || (existing.name_source != "ble_00150323"
-                    && existing.name_source != "ble_MessageCenter"
-                    && !device.device_name.is_empty()
-                    && !device.device_name.starts_with("O/")
-                    && !device.device_name.starts_with("Xiaomi Device")
-                    && (device.device_name.len() > existing.device_name.len()
-                        || existing.device_name.starts_with("Xiaomi Device")))
-            {
-                existing.device_name = device.device_name;
-                existing.name_source = device.name_source;
-            }
-            if existing.model_name.is_empty() && !device.model_name.is_empty() {
-                existing.model_name = device.model_name;
-            }
-            if existing.market_name.is_empty() && !device.market_name.is_empty() {
-                existing.market_name = device.market_name;
-            }
-        } else {
-            tracing::debug!("发现新的 BLE 设备");
-            map.insert(key, device);
+        };
+        if changed {
+            self.notify_changed();
         }
     }
 
@@ -594,19 +652,27 @@ impl ContinuityDiscovery {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as i64;
-        let mut map = self.discovered.lock();
-        if self.stopped.load(Ordering::Acquire) {
-            return;
-        }
-        if let Some(existing) = map.values_mut().find(|d| {
-            d.protocol == DiscoveryProtocol::XiaomiBle
-                && super::endpoint_cache::same_device_id(&d.device_id, device_id)
-                && (d.account_hash.is_none() || d.account_hash == account_hash)
-        }) {
-            existing.observed_at_ms = now_ms;
-            if existing.account_hash.is_none() && account_hash.is_some() {
-                existing.account_hash = account_hash;
+        let changed = {
+            let mut map = self.discovered.lock();
+            if self.stopped.load(Ordering::Acquire) {
+                return;
             }
+            if let Some(existing) = map.values_mut().find(|d| {
+                d.protocol == DiscoveryProtocol::XiaomiBle
+                    && super::endpoint_cache::same_device_id(&d.device_id, device_id)
+                    && (d.account_hash.is_none() || d.account_hash == account_hash)
+            }) {
+                existing.observed_at_ms = now_ms;
+                if existing.account_hash.is_none() && account_hash.is_some() {
+                    existing.account_hash = account_hash;
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.notify_changed();
         }
     }
 
@@ -632,48 +698,64 @@ impl ContinuityDiscovery {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as i64;
-        let mut map = self.discovered.lock();
-        if self.stopped.load(Ordering::Acquire) {
-            return;
-        }
-        if let Some(existing) = map.values_mut().find(|d| {
-            d.protocol == DiscoveryProtocol::XiaomiBle
-                && super::endpoint_cache::same_device_id(&d.device_id, device_id)
-        }) {
-            existing.observed_at_ms = now_ms;
-            // GATT 返回单个端点。网络改变后，旧地址不能搭配本次返回的新端口。
-            existing.ip_addresses = vec![ip.to_string()];
-            existing.kcp_port = Some(kcp_port);
-            existing.kcp_endpoint_source = Some("ble_00150323".to_string());
-            existing.medium_type = Some(256 | 2);
-            existing.transport = "wlan + ble".to_string();
-            if !device_name.is_empty()
-                && (existing.device_name.is_empty()
-                    || existing.device_name.starts_with("Xiaomi Device"))
-            {
-                existing.device_name = device_name.to_string();
+        let changed = {
+            let mut map = self.discovered.lock();
+            if self.stopped.load(Ordering::Acquire) {
+                return;
             }
-            tracing::debug!("已更新 BLE 00150323 提供的 WLAN 端点");
-            // 同网段校验已通过：对端就在本机局域网内，不需要 Wi-Fi Direct。
-            self.p2p_policy.note_lan_peer_visible();
+            if let Some(existing) = map.values_mut().find(|d| {
+                d.protocol == DiscoveryProtocol::XiaomiBle
+                    && super::endpoint_cache::same_device_id(&d.device_id, device_id)
+            }) {
+                existing.observed_at_ms = now_ms;
+                // GATT 返回单个端点。网络改变后，旧地址不能搭配本次返回的新端口。
+                existing.ip_addresses = vec![ip.to_string()];
+                existing.kcp_port = Some(kcp_port);
+                existing.kcp_endpoint_source = Some("ble_00150323".to_string());
+                existing.medium_type = Some(256 | 2);
+                existing.transport = "wlan + ble".to_string();
+                if !device_name.is_empty()
+                    && (existing.device_name.is_empty()
+                        || existing.device_name.starts_with("Xiaomi Device"))
+                {
+                    existing.device_name = device_name.to_string();
+                }
+                tracing::debug!("已更新 BLE 00150323 提供的 WLAN 端点");
+                // 同网段校验已通过：对端就在本机局域网内，不需要 Wi-Fi Direct。
+                self.p2p_policy.note_lan_peer_visible();
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            self.notify_changed();
         }
     }
 
     pub fn clear_device_wlan_endpoint(&self, device_id: &str) {
-        let mut map = self.discovered.lock();
-        if self.stopped.load(Ordering::Acquire) {
-            return;
-        }
-        for existing in map.values_mut() {
-            if existing.protocol == DiscoveryProtocol::XiaomiBle
-                && super::endpoint_cache::same_device_id(&existing.device_id, device_id)
-            {
-                existing.ip_addresses.clear();
-                existing.kcp_port = None;
-                existing.kcp_endpoint_source = None;
-                existing.medium_type = Some(2);
-                existing.transport = "ble".to_string();
+        let changed = {
+            let mut map = self.discovered.lock();
+            if self.stopped.load(Ordering::Acquire) {
+                return;
             }
+            let mut changed = false;
+            for existing in map.values_mut() {
+                if existing.protocol == DiscoveryProtocol::XiaomiBle
+                    && super::endpoint_cache::same_device_id(&existing.device_id, device_id)
+                {
+                    existing.ip_addresses.clear();
+                    existing.kcp_port = None;
+                    existing.kcp_endpoint_source = None;
+                    existing.medium_type = Some(2);
+                    existing.transport = "ble".to_string();
+                    changed = true;
+                }
+            }
+            changed
+        };
+        if changed {
+            self.notify_changed();
         }
     }
 
@@ -684,28 +766,38 @@ impl ContinuityDiscovery {
         model_name: &str,
         market_name: &str,
     ) {
-        let mut map = self.discovered.lock();
-        if self.stopped.load(Ordering::Acquire) {
-            return;
-        }
-        for existing in map.values_mut() {
-            if super::endpoint_cache::same_device_id(&existing.device_id, device_id) {
-                if !device_name.is_empty()
-                    && (existing.device_name.is_empty()
-                        || existing.device_name.starts_with("Xiaomi Device")
-                        || existing.name_source == "instance"
-                        || existing.name_source == "ble_advertisement")
-                {
-                    existing.device_name = device_name.to_string();
-                    existing.name_source = "ble_00150323".to_string();
-                }
-                if !model_name.is_empty() && !crate::device_type::is_generic_pc_name(model_name) {
-                    existing.model_name = model_name.to_string();
-                }
-                if !market_name.is_empty() && !crate::device_type::is_generic_pc_name(market_name) {
-                    existing.market_name = market_name.to_string();
+        let changed = {
+            let mut map = self.discovered.lock();
+            if self.stopped.load(Ordering::Acquire) {
+                return;
+            }
+            let mut changed = false;
+            for existing in map.values_mut() {
+                if super::endpoint_cache::same_device_id(&existing.device_id, device_id) {
+                    if !device_name.is_empty()
+                        && (existing.device_name.is_empty()
+                            || existing.device_name.starts_with("Xiaomi Device")
+                            || existing.name_source == "instance"
+                            || existing.name_source == "ble_advertisement")
+                    {
+                        existing.device_name = device_name.to_string();
+                        existing.name_source = "ble_00150323".to_string();
+                        changed = true;
+                    }
+                    if !model_name.is_empty() && !crate::device_type::is_generic_pc_name(model_name) {
+                        existing.model_name = model_name.to_string();
+                        changed = true;
+                    }
+                    if !market_name.is_empty() && !crate::device_type::is_generic_pc_name(market_name) {
+                        existing.market_name = market_name.to_string();
+                        changed = true;
+                    }
                 }
             }
+            changed
+        };
+        if changed {
+            self.notify_changed();
         }
     }
 
@@ -715,6 +807,8 @@ impl ContinuityDiscovery {
         Ok(Self {
             daemon: Some(daemon),
             discovered: Arc::new(CacheMutex::new(BTreeMap::new(), "mDNS/BLE 设备发现缓存")),
+            change_seq: Arc::new(AtomicU64::new(0)),
+            changed: Arc::new(Notify::new()),
             p2p_policy,
             host,
             stopped: Arc::new(AtomicBool::new(false)),
@@ -727,6 +821,8 @@ impl ContinuityDiscovery {
         Self {
             daemon: None,
             discovered: Arc::new(CacheMutex::new(BTreeMap::new(), "mDNS/BLE 设备发现缓存")),
+            change_seq: Arc::new(AtomicU64::new(0)),
+            changed: Arc::new(Notify::new()),
             p2p_policy,
             host,
             stopped: Arc::new(AtomicBool::new(false)),
@@ -738,6 +834,8 @@ impl ContinuityDiscovery {
         let mut worker = self.worker.lock()?;
         anyhow::ensure!(!self.stopped.load(Ordering::Acquire) && worker.is_none(), "mDNS 浏览代次不可重复启动");
         let discovered = Arc::clone(&self.discovered);
+        let change_seq = Arc::clone(&self.change_seq);
+        let changed = Arc::clone(&self.changed);
         let receiver = self.daemon.as_ref().ok_or_else(|| anyhow::anyhow!("当前未启用 mDNS"))?.browse(LYRA_SERVICE)?;
         tracing::info!("Lyra discovery: browsing {LYRA_SERVICE}");
 
@@ -760,9 +858,14 @@ impl ContinuityDiscovery {
                         let key = device.service_fullname.clone();
                         tracing::debug!(addresses = device.ip_addresses.len(), "收到 Lyra mDNS 记录");
                         discovered.lock().insert(key, device);
+                        change_seq.fetch_add(1, Ordering::Release);
+                        changed.notify_waiters();
                     }
                     ServiceEvent::ServiceRemoved(_, fullname) => {
-                        discovered.lock().remove(&fullname);
+                        if discovered.lock().remove(&fullname).is_some() {
+                            change_seq.fetch_add(1, Ordering::Release);
+                            changed.notify_waiters();
+                        }
                     }
                     _ => {}
                 }
@@ -803,6 +906,7 @@ impl ContinuityDiscovery {
             let _ = worker.join();
         }
         self.discovered.lock().clear();
+        self.notify_changed();
     }
 }
 
@@ -1316,5 +1420,57 @@ mod ble_advertisement_tests {
         );
         assert!(service.get_property_val_str("AppData").is_some_and(|v| !v.is_empty()));
         assert!(service.get_property_val_str("TS").is_some_and(|v| !v.is_empty()));
+    }
+
+    #[test]
+    fn change_seq_and_next_ble_expiry_wait_track_mutations_and_expiry() {
+        let discovery = passive_discovery();
+        assert_eq!(discovery.change_seq(), 0);
+        assert_eq!(discovery.next_ble_expiry_wait(), None);
+
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        let mut device = DiscoveredXiaomiDevice::from_ble_advertisement(&advertisement(
+            vec![0x11, 0x22, 0x33, 0x44],
+            Some("示例手机"),
+        ))
+        .unwrap();
+        device.observed_at_ms = now_ms - (super::BLE_DISCOVERY_RETENTION_MS - 500);
+        discovery.record_ble_device(device.clone());
+        let seq1 = discovery.change_seq();
+        assert!(seq1 > 0);
+        let wait = discovery.next_ble_expiry_wait().expect("应返回 BLE 到期等待时长");
+        assert!(wait > std::time::Duration::ZERO && wait <= std::time::Duration::from_millis(600));
+
+        discovery.touch_ble_device("11223344", None);
+        let seq2 = discovery.change_seq();
+        assert!(seq2 > seq1);
+        let renewed_wait = discovery.next_ble_expiry_wait().expect("续期后应更新等待时长");
+        assert!(renewed_wait > std::time::Duration::from_secs(100));
+
+        discovery.update_device_wlan_endpoint("11223344", "示例手机", "192.0.2.20", 52117);
+        let seq3 = discovery.change_seq();
+        assert!(seq3 > seq2);
+
+        discovery.update_device_metadata("11223344", "示例新名称", "DemoModel", "DemoMarket");
+        let seq4 = discovery.change_seq();
+        assert!(seq4 > seq3);
+
+        discovery.clear_device_wlan_endpoint("11223344");
+        let seq5 = discovery.change_seq();
+        assert!(seq5 > seq4);
+
+        // 已过期的 BLE 条目应立即返回 Some(Duration::ZERO)。
+        let mut expired = device;
+        expired.observed_at_ms = now_ms - (super::BLE_DISCOVERY_RETENTION_MS + 10);
+        discovery.record_ble_device(expired);
+        assert_eq!(discovery.next_ble_expiry_wait(), Some(std::time::Duration::ZERO));
+
+        let seq_before_shutdown = discovery.change_seq();
+        discovery.shutdown();
+        assert!(discovery.change_seq() > seq_before_shutdown);
+        assert_eq!(discovery.next_ble_expiry_wait(), None);
     }
 }

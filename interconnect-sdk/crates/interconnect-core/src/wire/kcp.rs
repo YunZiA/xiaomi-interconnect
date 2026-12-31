@@ -12,9 +12,11 @@ use kcp::{get_conv, get_sn, Error as KcpError, Kcp, KCP_OVERHEAD};
 use std::collections::VecDeque;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+#[cfg(unix)]
+use std::sync::atomic::AtomicBool;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Arc,
+    Arc, Condvar, Mutex,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -302,6 +304,8 @@ enum KcpUdpInput {
     Connected {
         socket: UdpSocket,
         datagram_buffer: Vec<u8>,
+        #[cfg(windows)]
+        read_event: WinSockEvent,
     },
     #[cfg(any(windows, test))]
     Multiplexed {
@@ -542,6 +546,254 @@ fn configure_udp_socket_buffers(socket: &socket2::Socket) {
     let _ = socket.set_send_buffer_size(UDP_SOCKET_BUFFER_SIZE);
 }
 
+#[cfg(windows)]
+fn ensure_winsock_initialized() {
+    use std::sync::Once;
+    use windows_sys::Win32::Networking::WinSock::{WSAStartup, WSADATA};
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        let mut data = std::mem::MaybeUninit::<WSADATA>::zeroed();
+        // SAFETY: `data` 为有效可写栈缓冲区，调用 `WSAStartup(2.2)` 确保在首个套接字创建前即可安全调用 `WSACreateEvent`。
+        unsafe {
+            let _ = WSAStartup(0x0202, data.as_mut_ptr());
+        }
+    });
+}
+
+/// Windows 平台手动重置 WinSock 事件句柄封装，析构时自动释放。
+#[cfg(windows)]
+struct WinSockEvent(windows_sys::Win32::Networking::WinSock::WSAEVENT);
+
+#[cfg(windows)]
+impl WinSockEvent {
+    fn new() -> io::Result<Self> {
+        use windows_sys::Win32::Networking::WinSock::{
+            WSACreateEvent, WSAGetLastError, WSA_INVALID_EVENT,
+        };
+        ensure_winsock_initialized();
+        // SAFETY: 已确保 WinSock 初始化完成，`WSACreateEvent` 无输入指针依赖。
+        let handle = unsafe { WSACreateEvent() };
+        if handle == WSA_INVALID_EVENT {
+            // SAFETY: 紧随失败的 WinSock 调用读取线程局部错误码。
+            let code = unsafe { WSAGetLastError() };
+            return Err(io::Error::from_raw_os_error(code));
+        }
+        Ok(Self(handle))
+    }
+
+    fn set(&self) {
+        // SAFETY: `self.0` 由 `WSACreateEvent` 创建且在 `Drop` 前始终有效。
+        unsafe {
+            let _ = windows_sys::Win32::Networking::WinSock::WSASetEvent(self.0);
+        }
+    }
+
+    fn reset(&self) {
+        // SAFETY: `self.0` 由 `WSACreateEvent` 创建且在 `Drop` 前始终有效。
+        unsafe {
+            let _ = windows_sys::Win32::Networking::WinSock::WSAResetEvent(self.0);
+        }
+    }
+
+    fn as_handle(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        self.0 as windows_sys::Win32::Foundation::HANDLE
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinSockEvent {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` 由 `WinSockEvent::new` 独占创建，仅在 `Drop` 时关闭一次。
+        unsafe {
+            let _ = windows_sys::Win32::Networking::WinSock::WSACloseEvent(self.0);
+        }
+    }
+}
+
+/// KCP 等待循环的跨平台事件唤醒器。
+///
+/// Unix 平台维护非阻塞 `O_CLOEXEC` 管道供 `libc::poll` 与 UDP 套接字同时等待；
+/// Windows 平台维护原生 `WSAEVENT` 供 `WSAWaitForMultipleEvents` 与 `WSAEventSelect(FD_READ)` 同时等待；
+/// `Multiplexed` 分用路径与其他平台共用 `Mutex<u64>` + `Condvar` 序号唤醒。
+pub struct KcpWaitWake {
+    seq: Mutex<u64>,
+    cv: Condvar,
+    #[cfg(unix)]
+    read_fd: libc::c_int,
+    #[cfg(unix)]
+    write_fd: libc::c_int,
+    #[cfg(unix)]
+    pipe_notified: AtomicBool,
+    #[cfg(windows)]
+    wake_event: WinSockEvent,
+}
+
+impl std::fmt::Debug for KcpWaitWake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut s = f.debug_struct("KcpWaitWake");
+        s.field("seq", &self.snapshot());
+        #[cfg(unix)]
+        s.field("pipe_notified", &self.pipe_notified.load(Ordering::Relaxed));
+        s.finish()
+    }
+}
+
+impl KcpWaitWake {
+    /// 创建新的 KCP 事件唤醒器。
+    pub fn new() -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            let mut fds: [libc::c_int; 2] = [-1, -1];
+            // SAFETY: `fds` 为栈上有效的 2 元素数组指针，用于接收内核创建的管道读写端 fd。
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            for &fd in &fds {
+                // SAFETY: `fd` 为刚由 `libc::pipe` 成功返回的有效文件描述符。
+                let cloexec_rc = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+                if cloexec_rc != 0 {
+                    let err = io::Error::last_os_error();
+                    // SAFETY: `fds` 两个描述符由本次 `libc::pipe` 创建且尚未关闭。
+                    unsafe {
+                        libc::close(fds[0]);
+                        libc::close(fds[1]);
+                    }
+                    return Err(err);
+                }
+                // SAFETY: `fd` 为刚由 `libc::pipe` 成功返回的有效文件描述符。
+                let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+                if flags < 0 {
+                    let err = io::Error::last_os_error();
+                    // SAFETY: `fds` 两个描述符由本次 `libc::pipe` 创建且尚未关闭。
+                    unsafe {
+                        libc::close(fds[0]);
+                        libc::close(fds[1]);
+                    }
+                    return Err(err);
+                }
+                // SAFETY: `fd` 为刚由 `libc::pipe` 成功返回的有效文件描述符，保留原标志并叠加 `O_NONBLOCK`。
+                let nonblock_rc = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+                if nonblock_rc != 0 {
+                    let err = io::Error::last_os_error();
+                    // SAFETY: `fds` 两个描述符由本次 `libc::pipe` 创建且尚未关闭。
+                    unsafe {
+                        libc::close(fds[0]);
+                        libc::close(fds[1]);
+                    }
+                    return Err(err);
+                }
+            }
+            Ok(Self {
+                seq: Mutex::new(0),
+                cv: Condvar::new(),
+                read_fd: fds[0],
+                write_fd: fds[1],
+                pipe_notified: AtomicBool::new(false),
+            })
+        }
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                seq: Mutex::new(0),
+                cv: Condvar::new(),
+                wake_event: WinSockEvent::new()?,
+            })
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Ok(Self {
+                seq: Mutex::new(0),
+                cv: Condvar::new(),
+            })
+        }
+    }
+
+    /// 读取当前唤醒代次序号；在每轮业务处理前捕获，用于检测处理期间并发到达的新唤醒。
+    pub fn snapshot(&self) -> u64 {
+        self.seq.lock().map(|guard| *guard).unwrap_or(0)
+    }
+
+    /// 递增唤醒序号并通知所有等待方（`Condvar`、Unix 唤醒管道或 Windows `WSAEVENT`）。
+    pub fn notify(&self) {
+        if let Ok(mut seq) = self.seq.lock() {
+            *seq = seq.wrapping_add(1);
+            self.cv.notify_all();
+        }
+        #[cfg(unix)]
+        if !self.pipe_notified.swap(true, Ordering::AcqRel) {
+            let byte: [u8; 1] = [1];
+            // SAFETY: `self.write_fd` 由 `KcpWaitWake::new` 创建并在 `Drop` 前始终有效，
+            // `byte` 为栈上 1 字节只读缓冲区，非阻塞写入失败（如缓冲已满）可安全忽略。
+            unsafe {
+                let _ = libc::write(self.write_fd, byte.as_ptr().cast(), 1);
+            }
+        }
+        #[cfg(windows)]
+        self.wake_event.set();
+    }
+
+    /// 排空 Unix 唤醒管道中的积压字节并重置防重复写标记；遇到 `EINTR` 自动重试。
+    #[cfg(unix)]
+    pub fn drain_unix_pipe(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            // SAFETY: `self.read_fd` 由 `KcpWaitWake::new` 创建并在 `Drop` 前始终有效，
+            // `buf` 为栈上可写缓冲区且处于非阻塞模式，排空后返回 `EAGAIN`。
+            let n = unsafe { libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                continue;
+            }
+            if n < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        self.pipe_notified.store(false, Ordering::SeqCst);
+    }
+
+    #[cfg(unix)]
+    fn read_fd(&self) -> libc::c_int {
+        self.read_fd
+    }
+
+    #[cfg(windows)]
+    fn reset_win_event(&self) {
+        self.wake_event.reset();
+    }
+
+    #[cfg(windows)]
+    fn win_event_handle(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        self.wake_event.as_handle()
+    }
+
+    #[cfg(any(windows, test, not(unix)))]
+    fn wait_condvar(&self, observed_seq: u64, timeout: Duration) {
+        if timeout.is_zero() {
+            return;
+        }
+        let Ok(guard) = self.seq.lock() else {
+            return;
+        };
+        if *guard != observed_seq {
+            return;
+        }
+        let _ = self
+            .cv
+            .wait_timeout_while(guard, timeout, |seq| *seq == observed_seq);
+    }
+}
+
+#[cfg(unix)]
+impl Drop for KcpWaitWake {
+    fn drop(&mut self) {
+        // SAFETY: `self.read_fd` 与 `self.write_fd` 由 `KcpWaitWake::new` 独占创建，仅在 `Drop` 时关闭一次。
+        unsafe {
+            libc::close(self.read_fd);
+            libc::close(self.write_fd);
+        }
+    }
+}
+
 /// 等待非阻塞 UDP 套接字可读或超时到期，入站数据/ACK 到达时立即唤醒调用线程。
 ///
 /// 对小于 1 ms 的微突发平滑等待先执行非阻塞 `poll(0)` 检查可读事件，未就绪时再精确休眠，
@@ -605,6 +857,109 @@ fn wait_udp_readable(socket: &UdpSocket, timeout: Duration) {
 #[cfg(not(any(unix, windows)))]
 fn wait_udp_readable(_socket: &UdpSocket, timeout: Duration) {
     thread::sleep(timeout);
+}
+
+/// Unix 平台同时监听 UDP 套接字可读与 `KcpWaitWake` 唤醒管道；先排空再复核序号避免丢唤醒与旧字节伪唤醒。
+#[cfg(unix)]
+fn wait_udp_readable_or_wake(
+    socket: &UdpSocket,
+    wake: &KcpWaitWake,
+    observed_seq: u64,
+    timeout: Duration,
+) {
+    use std::os::fd::AsRawFd;
+    if timeout.is_zero() {
+        return;
+    }
+    wake.drain_unix_pipe();
+    if wake.snapshot() != observed_seq {
+        return;
+    }
+    let mut pfds = [
+        libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake.read_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let timeout_ms = if timeout < Duration::from_millis(1) {
+        1
+    } else {
+        timeout.as_millis().min(libc::c_int::MAX as u128) as libc::c_int
+    };
+    // SAFETY: `pfds` 为栈上有效的 2 元素 `pollfd` 数组，`socket` 与 `wake` 在本次调用期间保持借用有效。
+    let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+    if ready > 0 && (pfds[1].revents & libc::POLLIN) != 0 {
+        wake.drain_unix_pipe();
+    }
+}
+
+/// Windows 平台通过 `WSAEventSelect(FD_READ)` 与 `KcpWaitWake` 的原生 `WSAEVENT` 双源等待，
+/// 消除固定 20ms 轮询并在入站 UDP 或外部通知到达时立即唤醒。
+#[cfg(windows)]
+fn wait_udp_readable_or_wake(
+    socket: &UdpSocket,
+    read_event: &WinSockEvent,
+    wake: &KcpWaitWake,
+    observed_seq: u64,
+    timeout: Duration,
+) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Networking::WinSock::{
+        WSAEnumNetworkEvents, WSAPoll, WSAWaitForMultipleEvents, POLLIN, WSANETWORKEVENTS,
+        WSAPOLLFD,
+    };
+    if timeout.is_zero() {
+        return;
+    }
+    let raw_socket = socket.as_raw_socket() as usize;
+    let mut net_events = WSANETWORKEVENTS::default();
+    // SAFETY: `raw_socket` 与 `read_event.0` 在本次调用期间有效，`net_events` 为栈上可写结构体。
+    unsafe {
+        let _ = WSAEnumNetworkEvents(raw_socket, read_event.0, &mut net_events);
+    }
+    let mut pfd = WSAPOLLFD {
+        fd: raw_socket,
+        events: POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` 为栈上有效 `WSAPOLLFD`，0ms 非阻塞探测防止遗漏清除事件前已入缓冲的数据报。
+    let ready = unsafe { WSAPoll(&mut pfd, 1, 0) };
+    if ready > 0 && (pfd.revents & POLLIN) != 0 {
+        return;
+    }
+    // 先重置唤醒事件再复核序号，保证并发 `notify()` 不会在 reset 与 wait 之间丢唤醒。
+    wake.reset_win_event();
+    if wake.snapshot() != observed_seq {
+        return;
+    }
+    let timeout_ms = if timeout < Duration::from_millis(1) {
+        1u32
+    } else {
+        timeout.as_millis().min(i32::MAX as u128) as u32
+    };
+    let events: [HANDLE; 2] = [read_event.as_handle(), wake.win_event_handle()];
+    // SAFETY: `events` 为栈上有效的 2 元素 WinSock 事件句柄数组，调用期间保持存活。
+    unsafe {
+        let _ = WSAWaitForMultipleEvents(2, events.as_ptr(), 0, timeout_ms, 0);
+        let _ = WSAEnumNetworkEvents(raw_socket, read_event.0, &mut net_events);
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn wait_udp_readable_or_wake(
+    _socket: &UdpSocket,
+    wake: &KcpWaitWake,
+    observed_seq: u64,
+    timeout: Duration,
+) {
+    wake.wait_condvar(observed_seq, timeout.min(Duration::from_millis(20)));
 }
 
 /// 绑定启用 `SO_REUSEADDR`（macOS / BSD 同步启用 `SO_REUSEPORT`）的 UDP 套接字，
@@ -713,10 +1068,29 @@ impl XiaomiKcpSession {
         let output_socket = socket
             .try_clone()
             .context("clone Xiaomi KCP UDP output socket")?;
+        #[cfg(windows)]
+        let read_event = {
+            use std::os::windows::io::AsRawSocket;
+            use windows_sys::Win32::Networking::WinSock::{
+                WSAEventSelect, WSAGetLastError, FD_READ,
+            };
+            let event = WinSockEvent::new().context("create Windows KCP socket read event")?;
+            // SAFETY: `socket` 与 `event.0` 均有效，仅绑定 `FD_READ` 非阻塞可读事件通知。
+            let rc = unsafe { WSAEventSelect(socket.as_raw_socket() as usize, event.0, FD_READ as i32) };
+            if rc != 0 {
+                // SAFETY: 紧随失败的 `WSAEventSelect` 读取线程局部错误码。
+                let code = unsafe { WSAGetLastError() };
+                return Err(io::Error::from_raw_os_error(code))
+                    .context("bind Windows KCP socket FD_READ event");
+            }
+            event
+        };
         Self::from_parts(
             KcpUdpInput::Connected {
                 socket,
                 datagram_buffer: vec![0; UDP_DATAGRAM_BUFFER_LEN],
+                #[cfg(windows)]
+                read_event,
             },
             UdpOutputTarget::Connected(output_socket),
             initial_datagram,
@@ -894,6 +1268,7 @@ impl XiaomiKcpSession {
             KcpUdpInput::Connected {
                 socket,
                 datagram_buffer,
+                ..
             } => {
                 for _ in 0..MAX_DATAGRAMS_PER_POLL {
                     match socket.recv(datagram_buffer) {
@@ -994,6 +1369,67 @@ impl XiaomiKcpSession {
     /// 返回当前本地入站消息缓存中是否存在尚未消费的完整 KCP 消息。
     pub fn has_pending_messages(&self) -> bool {
         !self.pending_messages.is_empty()
+    }
+
+    /// 绑定或解除会话级事件唤醒器；`Multiplexed` 分用路径在入站数据或致命错误到达时立即触发。
+    pub fn set_wait_wake(&self, #[cfg_attr(not(any(windows, test)), allow(unused_variables))] wake: Option<Arc<KcpWaitWake>>) {
+        #[cfg(any(windows, test))]
+        if let KcpUdpInput::Multiplexed { inbox, .. } = &self.input {
+            inbox.set_wake(wake);
+        }
+    }
+
+    /// 判断 KCP 状态机当前是否处于静默状态（无在途待确认分段、无未消费入站消息且对端接收窗口非零）。
+    ///
+    /// 标准 `kcp::Kcp::check()` 在空队列时仍受 `interval=10ms` 约束，因此需通过本方法区分静默与在途态。
+    pub fn is_quiescent(&self) -> bool {
+        self.kcp.wait_snd() == 0 && self.pending_messages.is_empty() && self.kcp.rmt_wnd() > 0
+    }
+
+    /// 计算下次轮询前的建议等待时长：
+    /// 非静默时沿用 `1~5ms` KCP 节拍以保留重传与吞吐；静默时直接返回 `max_wait` 由事件与外层截止时间驱动。
+    pub fn next_idle_wait(&self, max_wait: Duration) -> Duration {
+        if self.is_quiescent() {
+            max_wait
+        } else {
+            self.next_poll_wait(max_wait)
+        }
+    }
+
+    /// 等待底层入站可读、`KcpWaitWake` 通知或 `timeout` 到期。
+    pub fn wait_readable_or_wake(
+        &self,
+        wake: &KcpWaitWake,
+        observed_seq: u64,
+        timeout: Duration,
+    ) {
+        if timeout.is_zero() || !self.pending_messages.is_empty() {
+            return;
+        }
+        if wake.snapshot() != observed_seq {
+            #[cfg(unix)]
+            wake.drain_unix_pipe();
+            return;
+        }
+        match &self.input {
+            #[cfg(windows)]
+            KcpUdpInput::Connected {
+                socket, read_event, ..
+            } => {
+                wait_udp_readable_or_wake(socket, read_event, wake, observed_seq, timeout);
+            }
+            #[cfg(not(windows))]
+            KcpUdpInput::Connected { socket, .. } => {
+                wait_udp_readable_or_wake(socket, wake, observed_seq, timeout);
+            }
+            #[cfg(any(windows, test))]
+            KcpUdpInput::Multiplexed { inbox, .. } => {
+                if inbox.has_pending() {
+                    return;
+                }
+                wake.wait_condvar(observed_seq, timeout);
+            }
+        }
     }
 
     /// 持续驱动 KCP 状态机，直到挂起发送分段数回落至 `max_pending_segments` 以下。
@@ -1410,3 +1846,222 @@ pub fn validate_kcp_datagram(datagram: &[u8]) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wait_wake_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn quiescent_state_distinguishes_in_flight_and_idle_waits() {
+        let listener = XiaomiKcpListener::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = XiaomiKcpSession::connect(addr).unwrap();
+        assert!(client.is_quiescent());
+        assert_eq!(
+            client.next_idle_wait(Duration::from_millis(500)),
+            Duration::from_millis(500)
+        );
+
+        client.send_message(b"quiescent-check").unwrap();
+        assert!(!client.is_quiescent());
+        assert!(client.next_idle_wait(Duration::from_millis(500)) <= Duration::from_millis(5));
+
+        let mut server = listener.accept(Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            server.receive_message(Duration::from_secs(1)).unwrap(),
+            b"quiescent-check"
+        );
+        client.wait_send_drained(Duration::from_secs(1)).unwrap();
+        assert!(client.is_quiescent());
+        assert_eq!(
+            client.next_idle_wait(Duration::from_millis(500)),
+            Duration::from_millis(500)
+        );
+    }
+
+    #[test]
+    fn idle_loopback_wakes_at_most_three_times_in_500ms_and_wakes_fast_on_inbound_or_notify() {
+        let listener = XiaomiKcpListener::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = XiaomiKcpSession::connect(addr).unwrap();
+        client.send_message(b"init").unwrap();
+        let mut server = listener.accept(Duration::from_secs(1)).unwrap();
+        assert_eq!(server.receive_message(Duration::from_secs(1)).unwrap(), b"init");
+        client.wait_send_drained(Duration::from_secs(1)).unwrap();
+
+        let wake = Arc::new(KcpWaitWake::new().unwrap());
+        let start = Instant::now();
+        let end = start + Duration::from_millis(500);
+        let mut wakeups = 0usize;
+        while Instant::now() < end {
+            let seen = wake.snapshot();
+            assert!(client.poll_messages().unwrap().is_empty());
+            let remaining = end.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let wait = client.next_idle_wait(remaining);
+            client.wait_readable_or_wake(&wake, seen, wait);
+            wakeups += 1;
+        }
+        assert!(
+            wakeups <= 3,
+            "500ms 空闲窗口唤醒次数过多: {wakeups}（预期 <= 3）"
+        );
+
+        // 验证入站 UDP 报文在 < 20ms 内唤醒等待。
+        let seen = wake.snapshot();
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(5));
+            server.send_message(b"inbound-wake").unwrap();
+            server
+        });
+        let wait_start = Instant::now();
+        client.wait_readable_or_wake(&wake, seen, Duration::from_millis(500));
+        let inbound_elapsed = wait_start.elapsed();
+        assert!(
+            inbound_elapsed < Duration::from_millis(20),
+            "入站 UDP 唤醒耗时过长: {inbound_elapsed:?}"
+        );
+        assert_eq!(
+            client.receive_message(Duration::from_secs(1)).unwrap(),
+            b"inbound-wake"
+        );
+        let _server = sender.join().unwrap();
+
+        // 验证外部 notify() 在 < 20ms 内唤醒等待。
+        let seen = wake.snapshot();
+        let wake_clone = Arc::clone(&wake);
+        let notifier = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(5));
+            wake_clone.notify();
+        });
+        let wait_start = Instant::now();
+        client.wait_readable_or_wake(&wake, seen, Duration::from_millis(500));
+        let notify_elapsed = wait_start.elapsed();
+        notifier.join().unwrap();
+        assert!(
+            notify_elapsed < Duration::from_millis(20),
+            "外部 notify 唤醒耗时过长: {notify_elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn packet_loss_retransmission_succeeds_under_event_driven_wait() {
+        // 中继代理丢弃客户端发送的第 2 个 PUSH 数据报，验证 KCP 重传在事件驱动等待下仍正常完成。
+        let listener = XiaomiKcpListener::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let server_addr = listener.local_addr().unwrap();
+        let proxy = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let proxy_addr = proxy.local_addr().unwrap();
+
+        let stop_proxy = Arc::new(AtomicBool::new(false));
+        let stop_proxy_bg = Arc::clone(&stop_proxy);
+        let proxy_thread = thread::spawn(move || {
+            let mut buf = [0u8; 65_535];
+            let mut client_addr = None;
+            let mut client_packets = 0usize;
+            while !stop_proxy_bg.load(Ordering::Acquire) {
+                match proxy.recv_from(&mut buf) {
+                    Ok((len, src)) => {
+                        if src == server_addr {
+                            if let Some(c) = client_addr {
+                                let _ = proxy.send_to(&buf[..len], c);
+                            }
+                        } else {
+                            client_addr = Some(src);
+                            client_packets += 1;
+                            // 丢弃第 2 个客户端上行报文以触发重传。
+                            if client_packets == 2 {
+                                continue;
+                            }
+                            let _ = proxy.send_to(&buf[..len], server_addr);
+                        }
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut client = XiaomiKcpSession::connect(proxy_addr).unwrap();
+        client.send_message(b"loss-test-1").unwrap();
+        let mut server = listener.accept(Duration::from_secs(2)).unwrap();
+        assert_eq!(server.receive_message(Duration::from_secs(2)).unwrap(), b"loss-test-1");
+        client.wait_send_drained(Duration::from_secs(2)).unwrap();
+
+        // 发送第 2 条消息（首包将被代理丢弃），由事件驱动循环等待 ACK 确认。
+        client.send_message(b"loss-test-2-retransmit").unwrap();
+        let wake = Arc::new(KcpWaitWake::new().unwrap());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut server_got_second = false;
+        while Instant::now() < deadline && (!server_got_second || !client.is_quiescent()) {
+            let seen = wake.snapshot();
+            for msg in server.poll_messages().unwrap() {
+                if msg == b"loss-test-2-retransmit" {
+                    server_got_second = true;
+                }
+            }
+            let _ = client.poll_messages().unwrap();
+            let wait = client.next_idle_wait(Duration::from_millis(500));
+            client.wait_readable_or_wake(&wake, seen, wait);
+        }
+        stop_proxy.store(true, Ordering::Release);
+        proxy_thread.join().unwrap();
+        assert!(server_got_second, "丢包后 KCP 重传未送达第 2 条消息");
+        assert!(client.is_quiescent(), "重传完成后客户端应回到静默态");
+    }
+
+    #[test]
+    fn multiplexed_session_wakes_fast_on_inbound_udp_and_external_notify() {
+        let mut listener = XiaomiKcpListener::bind((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = XiaomiKcpSession::connect(addr).unwrap();
+        client.send_message(b"mux-init").unwrap();
+
+        let mut server = listener.accept_via_demux(Duration::from_secs(2)).unwrap();
+        assert_eq!(server.receive_message(Duration::from_secs(1)).unwrap(), b"mux-init");
+
+        let wake = Arc::new(KcpWaitWake::new().unwrap());
+        server.set_wait_wake(Some(Arc::clone(&wake)));
+
+        // 验证 Multiplexed 路径入站 UDP 在 < 20ms 内唤醒。
+        let seen = wake.snapshot();
+        let sender = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(5));
+            client.send_message(b"mux-inbound").unwrap();
+            client
+        });
+        let wait_start = Instant::now();
+        server.wait_readable_or_wake(&wake, seen, Duration::from_millis(500));
+        let inbound_elapsed = wait_start.elapsed();
+        assert!(
+            inbound_elapsed < Duration::from_millis(20),
+            "Multiplexed 入站 UDP 唤醒耗时过长: {inbound_elapsed:?}"
+        );
+        assert_eq!(
+            server.receive_message(Duration::from_secs(1)).unwrap(),
+            b"mux-inbound"
+        );
+        let _client = sender.join().unwrap();
+
+        // 验证 Multiplexed 路径外部 notify() 在 < 20ms 内唤醒。
+        let seen = wake.snapshot();
+        let wake_clone = Arc::clone(&wake);
+        let notifier = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(5));
+            wake_clone.notify();
+        });
+        let wait_start = Instant::now();
+        server.wait_readable_or_wake(&wake, seen, Duration::from_millis(500));
+        let notify_elapsed = wait_start.elapsed();
+        notifier.join().unwrap();
+        assert!(
+            notify_elapsed < Duration::from_millis(20),
+            "Multiplexed 外部 notify 唤醒耗时过长: {notify_elapsed:?}"
+        );
+    }
+}

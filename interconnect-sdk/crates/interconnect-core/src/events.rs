@@ -10,7 +10,7 @@ pub use crate::domain::metadata::PeerMetadata;
 use crate::wire::sync_frame::TrustedDeviceInfoFrame;
 use crate::{service_contract::context::{CloseReason, MediumKind, ChannelLeaseId}, errors::SdkErrorCode};
 use crate::util::lock_policy::{CacheMutex, LatchMutex};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 
 /// 引擎对外广播的运行期事件。
 ///
@@ -83,8 +83,13 @@ struct MetadataState {
     peers: Vec<PeerMetadataSnapshot>,
 }
 
+struct Subscriber {
+    sender: mpsc::SyncSender<EngineEvent>,
+    on_event: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
 pub(super) struct EventBus {
-    subscribers: LatchMutex<Vec<mpsc::SyncSender<EngineEvent>>>,
+    subscribers: LatchMutex<Vec<Subscriber>>,
     ready: CacheMutex<Vec<ReadyEntry>>,
     metadata: CacheMutex<MetadataState>,
 }
@@ -101,8 +106,17 @@ impl Default for EventBus {
 
 impl EventBus {
     pub(super) fn subscribe(&self, capacity: usize) -> mpsc::Receiver<EngineEvent> {
+        self.subscribe_with_waker(capacity, None)
+    }
+
+    pub(super) fn subscribe_with_waker(
+        &self,
+        capacity: usize,
+        on_event: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> mpsc::Receiver<EngineEvent> {
         let (sender, receiver) = mpsc::sync_channel(capacity.max(1));
-        self.subscribers.with(|subscribers| subscribers.push(sender));
+        self.subscribers
+            .with(|subscribers| subscribers.push(Subscriber { sender, on_event }));
         receiver
     }
 
@@ -129,11 +143,22 @@ impl EventBus {
     }
 
     fn broadcast(&self, event: EngineEvent) {
+        let mut wakers = Vec::new();
         self.subscribers.with(|subscribers| {
-            subscribers.retain(|subscriber| {
-                !matches!(subscriber.try_send(event.clone()), Err(mpsc::TrySendError::Disconnected(_)))
+            subscribers.retain(|subscriber| match subscriber.sender.try_send(event.clone()) {
+                // 队列满时同样唤醒慢消费者，促使其排空队列并从快照补齐状态。
+                Ok(()) | Err(mpsc::TrySendError::Full(_)) => {
+                    if let Some(wake) = &subscriber.on_event {
+                        wakers.push(Arc::clone(wake));
+                    }
+                    true
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => false,
             });
         });
+        for wake in wakers {
+            wake();
+        }
     }
 
     /// 状态先更新再非阻塞投递；过期工作者不能把前一账号或运行代次的元数据带入新快照。
@@ -290,5 +315,33 @@ mod tests {
         bus.peer_metadata_updated(2, peer, MediumKind::Ble, metadata("新代次"));
         assert_eq!(bus.peer_metadata(2)[0].metadata.device_name, "新代次");
         assert!(bus.peer_metadata(1).is_empty());
+    }
+
+    #[test]
+    fn subscribe_with_waker_notifies_on_delivery_and_overflow_but_stops_after_disconnect() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let bus = EventBus::default();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = Arc::clone(&wakes);
+        let receiver = bus.subscribe_with_waker(
+            1,
+            Some(Arc::new(move || {
+                wakes_cb.fetch_add(1, Ordering::SeqCst);
+            })),
+        );
+        bus.publish(EngineEvent::PeerDiscovered {
+            device_id: "FEED0001".into(),
+        });
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        // 队列容量为 1 且未消费时，第二条事件触发 Full 溢出，但仍须唤醒订阅者。
+        bus.publish(EngineEvent::PeerUpdated {
+            device_id: "FEED0001".into(),
+        });
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
+        drop(receiver);
+        bus.publish(EngineEvent::PeerLost {
+            device_id: "FEED0001".into(),
+        });
+        assert_eq!(wakes.load(Ordering::SeqCst), 2);
     }
 }

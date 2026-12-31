@@ -124,6 +124,11 @@ impl AuthenticatedWlan {
         }
     }
 
+    /// 返回认证尾部缓存或底层 KCP 接收队列中是否已有待消费的完整消息。
+    pub fn has_pending_messages(&self) -> bool {
+        !self.pending.is_empty() || self.session.has_pending_messages()
+    }
+
     /// 认证末帧与后续逻辑帧可能同次 KCP 轮询到达，优先交付未消费的尾部。
     pub fn poll_messages(&mut self) -> Result<Vec<Vec<u8>>> {
         let mut messages: Vec<_> = self.pending.drain(..).collect();

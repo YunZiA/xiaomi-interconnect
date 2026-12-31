@@ -18,8 +18,15 @@ use crate::{
     },
 };
 use anyhow::{ensure, Context, Result};
-use std::{collections::{HashMap, HashSet}, sync::Arc, time::{Duration, Instant}};
-use tokio::sync::mpsc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::{mpsc, Notify};
 
 mod central;
 
@@ -53,6 +60,38 @@ fn advertisement(snapshot: &HostSnapshot, a2_payload: &[u8]) -> Result<XiaomiAdv
         );
     }
     Ok(builder)
+}
+
+/// 事件驱动等待 BLE 入站 GATT 报文、控制面唤醒通知、停止信号或下一次维护截止时间。
+/// 在注册 `Notify` 后复核唤醒序号，防止在状态读取与睡眠之间的竞态丢唤醒。
+fn wait_ble_event(
+    inbound: &mut mpsc::Receiver<InboundGattPacket>,
+    wake_seq: &AtomicU64,
+    wake_notify: &Notify,
+    seen_wake: u64,
+    wait_duration: Duration,
+    stop: &StopToken,
+) -> Option<InboundGattPacket> {
+    crate::util::async_rt::block_on_borrowed(async {
+        let notified = wake_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if wake_seq.load(Ordering::Acquire) != seen_wake {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => None,
+            packet = async {
+                if let Some(packet) = inbound.recv().await {
+                    return packet;
+                }
+                std::future::pending::<InboundGattPacket>().await
+            } => Some(packet),
+            _ = notified => None,
+            _ = tokio::time::sleep(wait_duration) => None,
+        }
+    })
 }
 
 struct RegisteredRoute {
@@ -156,9 +195,11 @@ impl EngineInner {
             && self.ble.generation() == Some(generation)
             && self.host_snapshot.lock().is_ok_and(|host| host.identity_revision == identity_revision)
             && authenticated.as_ref().is_none_or(|context| !context.stores.is_poisoned() && !context.published.is_poisoned());
+        let mut first = None;
         while active() {
-            let mut first = super::recv_or_tick(Some(&mut inbound), &stop, Duration::from_millis(10));
-            if !active() { break; }
+            #[cfg(test)]
+            self.ble_wake_count.fetch_add(1, Ordering::Relaxed);
+            let seen_wake = self.ble_wake_seq.load(Ordering::Acquire);
             let Ok(snapshot) = self.host_snapshot.lock().map(|host| host.clone()) else { break; };
             if Instant::now() >= next_device_info {
                 if let Some(context) = authenticated.as_ref() {
@@ -270,6 +311,25 @@ impl EngineInner {
                     }
                 }
             }
+            if !active() { break; }
+            let until_next_device_info = next_device_info.saturating_duration_since(Instant::now());
+            if until_next_device_info.is_zero() {
+                continue;
+            }
+            // 无活跃 BLE 连接时仅按 5 秒设备信息刷新周期兜底；存在连接或握手时缩短兜底至 100ms 以便及时收敛断链与过期。
+            let wait_duration = if seen_connections.is_empty() && registered.is_empty() {
+                until_next_device_info
+            } else {
+                until_next_device_info.min(Duration::from_millis(100))
+            };
+            first = wait_ble_event(
+                &mut inbound,
+                &self.ble_wake_seq,
+                &self.ble_worker_notify,
+                seen_wake,
+                wait_duration,
+                &stop,
+            );
         }
         for (_, registered) in registered.drain() {
             self.events.message_center_closed(generation, &registered.identity, MediumKind::Ble);
@@ -319,5 +379,320 @@ impl EngineInner {
         local_info: &TrustedDeviceInfoFrame, publication: &TopicEnvelope) -> Result<()> {
         let body = publication.encode_sync(&local_info.device_id, &[peer.short_id.to_string()])?;
         self.send_ble_module(generation, source, route, PayloadModule::MessageCenter, &body)
+    }
+}
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+    use crate::{
+        ble_proto::XiaomiBleAdvertisement,
+        driver_api::{
+            BleAdapterInfo, BleAddress, BleAddressKind, BleAdvConfig, BleAdvertiseSession,
+            BleCapabilities, BleDriver, BleEndpoint, BleEndpointScope, BleScanConfig,
+            BleScanSession, BoxFuture, ConnectionAdmission, GattConnection, GattConnectionId,
+            GattConnector, GattNotification, GattPeripheralLifetime, GattPeripheralNotifier,
+            GattPeripheralSession, GattResult, GattWriteContext, GattWriteKind,
+            encode_ble_0x55aa_fragments,
+        },
+        identity::{
+            bootstrap::BootstrapPaths, cert_enrol::local_test_identity::TestAuthority,
+            profile::account_hash_for_uid,
+        },
+        netbus::peer::ShortDeviceId,
+        sdk::{
+            engine::{tests::TestIdentity, DriverSet, InterconnectEngine},
+            host_adapter::{
+                AccountIdentity, HostAdapter, LocalCapabilities, LocalDeviceDescriptor,
+                LocalInterfaceInfo, LocalNetworkIdentity,
+            },
+            EngineConfig,
+        },
+        wire::ble_constants::{GATT_CHAR_FCC0_WRITE_UUID, XIAOMI_BLE_SERVICE_UUID_FCC0},
+    };
+    use std::sync::{atomic::AtomicBool, Mutex};
+
+    struct MutableHost {
+        snapshot: Mutex<HostSnapshot>,
+    }
+
+    impl HostAdapter for MutableHost {
+        fn snapshot(&self) -> HostSnapshot {
+            self.snapshot.lock().unwrap().clone()
+        }
+        fn hardware_descriptor(&self) -> crate::domain::hardware::HardwareDescriptor {
+            ["fixture", "fixture", "fixture", "fixture"].map(String::from).into()
+        }
+        fn local_interfaces(&self) -> Vec<LocalInterfaceInfo> { Vec::new() }
+        fn local_network_identity(&self) -> LocalNetworkIdentity { Default::default() }
+    }
+
+    struct IdleMockPeripheral {
+        lifetime: GattPeripheralLifetime,
+        config: GattServiceConfig,
+    }
+
+    struct IdlePeripheralSession(Arc<IdleMockPeripheral>);
+    impl GattPeripheralNotifier for IdlePeripheralSession {
+        fn supports_connection_target(&self) -> bool { true }
+        fn connection_active(&self, id: &GattConnectionId) -> bool {
+            self.0.lifetime.connection_endpoint(id).is_some()
+        }
+        fn queue_notifications(&self, _: Vec<GattNotification>) -> GattResult<()> { Ok(()) }
+    }
+    impl GattPeripheralSession for IdlePeripheralSession {
+        fn deactivate(&self) { self.0.lifetime.invalidate(); }
+        fn stop(&mut self) -> BoxFuture<'_, ()> { Box::pin(async { self.deactivate(); }) }
+    }
+
+    struct IdleMockAdvertiser {
+        adv_config: Arc<Mutex<Option<BleAdvConfig>>>,
+        stopped: Arc<AtomicBool>,
+    }
+    impl BleAdvertiseSession for IdleMockAdvertiser {
+        fn extended_supported(&self) -> bool { true }
+        fn update(&mut self, config: BleAdvConfig) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async move {
+                *self.adv_config.lock().unwrap() = Some(config);
+                Ok(())
+            })
+        }
+        fn stop(&mut self) -> BoxFuture<'_, ()> {
+            Box::pin(async { self.stopped.store(true, Ordering::Release); })
+        }
+    }
+
+    struct IdleMockDriver {
+        scope: BleEndpointScope,
+        peripheral: Mutex<Option<Arc<IdleMockPeripheral>>>,
+        adv_config: Arc<Mutex<Option<BleAdvConfig>>>,
+        advertiser_stopped: Arc<AtomicBool>,
+    }
+
+    impl GattConnector for IdleMockDriver {
+        fn endpoint_for_address(&self, address: BleAddress) -> Option<BleEndpoint> {
+            Some(self.scope.address_endpoint(address, BleAddressKind::Unknown))
+        }
+        fn owns_endpoint(&self, endpoint: &BleEndpoint) -> bool {
+            self.scope.native_id(endpoint).is_some()
+        }
+        fn is_connected<'a>(&'a self, _: &'a BleEndpoint) -> BoxFuture<'a, bool> {
+            Box::pin(async { false })
+        }
+        fn open<'a>(
+            &'a self,
+            _: BleEndpoint,
+            _: ConnectionAdmission<'a>,
+            _: &'a dyn crate::driver_api::BlePeerPolicy,
+        ) -> BoxFuture<'a, Result<GattConnection>> {
+            Box::pin(async { anyhow::bail!("测试仅使用外设和广播角色") })
+        }
+    }
+
+    impl BleDriver for IdleMockDriver {
+        fn capabilities(&self) -> BleCapabilities {
+            BleCapabilities {
+                serve: true,
+                advertise_manufacturer: true,
+                advertise_connectable: true,
+                ..Default::default()
+            }
+        }
+        fn local_adapter_info(&self) -> Option<BleAdapterInfo> { None }
+        fn start_scanner(&self, _: BleScanConfig) -> BoxFuture<'_, Result<Box<dyn BleScanSession>>> {
+            Box::pin(async { anyhow::bail!("测试仅使用外设和广播角色") })
+        }
+        fn start_advertiser(&self, config: BleAdvConfig) -> BoxFuture<'_, Result<Box<dyn BleAdvertiseSession>>> {
+            Box::pin(async move {
+                *self.adv_config.lock().unwrap() = Some(config);
+                self.advertiser_stopped.store(false, Ordering::Release);
+                Ok(Box::new(IdleMockAdvertiser {
+                    adv_config: self.adv_config.clone(),
+                    stopped: self.advertiser_stopped.clone(),
+                }) as Box<dyn BleAdvertiseSession>)
+            })
+        }
+        fn start_peripheral(&self, config: GattServiceConfig) -> BoxFuture<'_, Result<Box<dyn GattPeripheralSession>>> {
+            Box::pin(async move {
+                config.validate()?;
+                let state = Arc::new(IdleMockPeripheral {
+                    lifetime: GattPeripheralLifetime::default(),
+                    config,
+                });
+                *self.peripheral.lock().unwrap() = Some(state.clone());
+                Ok(Box::new(IdlePeripheralSession(state)) as Box<dyn GattPeripheralSession>)
+            })
+        }
+    }
+
+    #[test]
+    fn ble_worker_idle_zero_spurious_wakes_and_immediate_event_wakeup() {
+        let authority = TestAuthority::new();
+        let (profile, identity) = authority.identity("fixture-ble-wake-account");
+        let root = std::env::temp_dir().join(format!("sdk-ble-wake-{}", uuid::Uuid::new_v4()));
+        profile.save(&BootstrapPaths::for_data_dir(&root).profile).unwrap();
+        let short_id = ShortDeviceId::from_cert_did(&identity.did).unwrap();
+        let account_hash = account_hash_for_uid(&identity.uid);
+        let host = Arc::new(MutableHost {
+            snapshot: Mutex::new(HostSnapshot {
+                revision: 1,
+                identity_revision: 1,
+                local_device: LocalDeviceDescriptor {
+                    device_id: profile.did().into(),
+                    device_name: "fixture-initial".into(),
+                    device_type: identity.device_type,
+                    local_ble_short_id: short_id,
+                    model_name: "fixture".into(),
+                    capabilities: LocalCapabilities {
+                        business_services: vec![],
+                        mdns_extensions: vec![],
+                    },
+                },
+                account: Some(AccountIdentity {
+                    user_id: identity.uid.clone(),
+                    account_hash,
+                }),
+            }),
+        });
+        let driver = Arc::new(IdleMockDriver {
+            scope: BleEndpointScope::default(),
+            peripheral: Mutex::new(None),
+            adv_config: Arc::new(Mutex::new(None)),
+            advertiser_stopped: Arc::new(AtomicBool::new(false)),
+        });
+        let mut config = EngineConfig::new(root.clone());
+        config.network.discovery_enabled = false;
+        config.network.manage_wlan = false;
+        config.shutdown_timeout = Duration::from_secs(2);
+        let engine = InterconnectEngine::new(
+            config,
+            host.clone(),
+            Arc::new(TestIdentity(identity)),
+            DriverSet {
+                ble: Some(driver.clone()),
+                wifi_p2p: None,
+            },
+        )
+        .unwrap();
+
+        engine.start().unwrap();
+        // 等待工作线程完成首轮初始化并进入睡眠。
+        let init_deadline = Instant::now() + Duration::from_secs(1);
+        while engine.inner.ble_wake_count.load(Ordering::Relaxed) == 0 {
+            assert!(Instant::now() < init_deadline, "BLE 工作线程未进入首轮循环");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+
+        // 1. 无连接空闲窗口（250ms）内不得再每 10ms 空醒。
+        let before_idle = engine.inner.ble_wake_count.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(250));
+        let after_idle = engine.inner.ble_wake_count.load(Ordering::Relaxed);
+        assert_eq!(
+            after_idle, before_idle,
+            "BLE 工作线程在无连接空闲窗口内不应空醒"
+        );
+
+        // 2. 宿主快照变更应立即唤醒刷新广播，而非等待 5 秒。
+        {
+            let mut snapshot = host.snapshot.lock().unwrap();
+            snapshot.revision += 1;
+            snapshot.local_device.device_name = "fixture-renamed".into();
+        }
+        let host_wake_start = Instant::now();
+        engine.notify_host_changed().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let encoded = driver
+                .adv_config
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .extended_service_data
+                .as_ref()
+                .unwrap()
+                .1
+                .clone();
+            if encoded.windows(b"fixture-renamed".len()).any(|w| w == b"fixture-renamed") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "宿主改名未及时唤醒 BLE 线程刷新广播");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(host_wake_start.elapsed() < Duration::from_millis(500));
+
+        // 3. A2 广播载荷变更应立即唤醒刷新广播。
+        let publisher = engine.ble_advertisement_publisher().unwrap();
+        let a2_payload = vec![0xAA, 0xBB, 0xCC, 0xDD, 1, 2, 3, 4];
+        let a2_start = Instant::now();
+        publisher.publish_a2(a2_payload.clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let bytes = driver
+                .adv_config
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .extended_service_data
+                .as_ref()
+                .unwrap()
+                .1
+                .clone();
+            let parsed = XiaomiBleAdvertisement::parse_fcc0(BleAddress::default(), None, &bytes).unwrap();
+            if parsed.fcc0_a2_payload.as_ref() == Some(&a2_payload) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "A2 载荷更新未及时唤醒 BLE 线程刷新广播");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(a2_start.elapsed() < Duration::from_millis(500));
+
+        // 4. 入站 GATT 报文应立即唤醒 BLE 线程。
+        let before_inbound = engine.inner.ble_wake_count.load(Ordering::Relaxed);
+        let peripheral = driver.peripheral.lock().unwrap().clone().unwrap();
+        let service = peripheral
+            .config
+            .services
+            .iter()
+            .find(|def| def.uuid == XIAOMI_BLE_SERVICE_UUID_FCC0.as_u128())
+            .unwrap();
+        let conn = peripheral
+            .lifetime
+            .observe_connection(
+                driver.scope.issue(b"fixture-inbound-peer".to_vec(), None, BleAddressKind::Unknown),
+                service.handler.clone(),
+            )
+            .unwrap()
+            .0;
+        let write_ctx = GattWriteContext {
+            connection: conn.clone(),
+            service_uuid: service.uuid,
+            characteristic_uuid: GATT_CHAR_FCC0_WRITE_UUID.as_u128(),
+            kind: GattWriteKind::WithResponse,
+            offset: 0,
+            notifier: peripheral.lifetime.notifier(&conn.id),
+        };
+        let inbound_start = Instant::now();
+        for fragment in encode_ble_0x55aa_fragments(&[0x01, 0x02, 0x03, 0x04], 1, 40) {
+            crate::util::async_rt::block_on_borrowed(
+                peripheral.lifetime.write(service.handler.as_ref(), &write_ctx, &fragment),
+            )
+            .unwrap();
+        }
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while engine.inner.ble_wake_count.load(Ordering::Relaxed) <= before_inbound {
+            assert!(Instant::now() < deadline, "入站 GATT 报文未及时唤醒 BLE 线程");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(inbound_start.elapsed() < Duration::from_millis(500));
+
+        // 5. 停止信号应立即退出，不等待 5 秒定时器。
+        let stop_start = Instant::now();
+        engine.stop().unwrap();
+        assert!(stop_start.elapsed() < Duration::from_millis(500));
+        assert!(driver.advertiser_stopped.load(Ordering::Acquire));
+        let _ = std::fs::remove_dir_all(root);
     }
 }

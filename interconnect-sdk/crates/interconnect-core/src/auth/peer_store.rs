@@ -113,6 +113,39 @@ impl TrustedPeerStore {
         self.fingerprints.get(did).copied()
     }
 
+    /// 校验对端是否仍在当前可信集合中，优先复用预计算公钥指纹避免重复解析 P-256 公钥。
+    pub(crate) fn contains_verified_peer(&self, peer: &VerifiedXiaomiPeer) -> bool {
+        let peer_public_key_sha256 = public_key_sha256(&peer.public_key);
+        self.contains_verified_peer_with_fingerprint(peer, &peer_public_key_sha256)
+    }
+
+    /// 使用调用方预计算的公钥 SHA-256 指纹校验对端是否仍在当前可信集合中。
+    ///
+    /// 完整比对 `uid`、`did`、`device_type`、`ability` 与公钥指纹；仅当内存指纹缓存意外缺失时
+    /// 回退到解析凭据公钥字节的原路径。
+    pub(crate) fn contains_verified_peer_with_fingerprint(
+        &self,
+        peer: &VerifiedXiaomiPeer,
+        peer_public_key_sha256: &[u8; 32],
+    ) -> bool {
+        let Some(credential) = self.file.peers.get(&peer.subject.did) else {
+            return false;
+        };
+        if credential.uid != peer.subject.uid
+            || credential.did != peer.subject.did
+            || credential.device_type != peer.subject.device_type
+            || credential.ability != peer.subject.ability
+        {
+            return false;
+        }
+        match self.fingerprints.get(&peer.subject.did) {
+            Some(cached) => cached == peer_public_key_sha256,
+            None => credential
+                .public_key_bytes()
+                .is_ok_and(|key| key == peer.public_key),
+        }
+    }
+
     pub fn credentials(&self) -> impl Iterator<Item = &TrustedPeerCredential> {
         self.file.peers.values()
     }
@@ -304,6 +337,84 @@ mod tests {
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert!(!on_disk.peers.contains_key(&local.did));
         assert!(on_disk.peers.contains_key(&remote.did));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn contains_verified_peer_with_fingerprint_skips_reparsing_and_rejects_mismatches() {
+        let authority = TestAuthority::new();
+        let (_, local) = authority.identity("fixture-account");
+        let (_, remote) = authority.identity("fixture-account");
+        let (_, replacement_key_holder) = authority.identity("fixture-account");
+        let verified = |id: &DeviceIdentity| {
+            verify_xiaomi_leaf_at(
+                &id.leaf_certificate_der().unwrap(),
+                &id.level2_certificate_der().unwrap(),
+                crate::util::clock::unix_seconds(),
+            )
+            .unwrap()
+        };
+        let remote_peer = verified(&remote);
+        let replacement_peer_key = verified(&replacement_key_holder).public_key;
+        let dir = std::env::temp_dir().join(format!(
+            "trusted-peer-fingerprint-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let path = dir.join("trusted-peers.json");
+
+        let mut store = TrustedPeerStore::load(&path, &local).unwrap();
+        assert_eq!(
+            store.record_account_pair(&remote_peer).unwrap(),
+            TrustUpdate::Inserted
+        );
+
+        let fingerprint = public_key_sha256(&remote_peer.public_key);
+        let parses_before = crate::auth::trusted_auth::public_key_parse_calls();
+        for _ in 0..1_000 {
+            assert!(store.contains_verified_peer_with_fingerprint(&remote_peer, &fingerprint));
+        }
+        assert_eq!(
+            crate::auth::trusted_auth::public_key_parse_calls() - parses_before,
+            0,
+            "稳定会话重复校验 1,000 次时公钥解析增量必须为 0"
+        );
+
+        // 字段不符或指纹不符均必须拒绝。
+        let mut wrong_device_type = remote_peer.clone();
+        wrong_device_type.subject.device_type += 1;
+        assert!(!store.contains_verified_peer_with_fingerprint(&wrong_device_type, &fingerprint));
+
+        let mut wrong_ability = remote_peer.clone();
+        wrong_ability.subject.ability = Some(wrong_ability.subject.ability.unwrap_or(0) + 1);
+        assert!(!store.contains_verified_peer_with_fingerprint(&wrong_ability, &fingerprint));
+
+        let mut wrong_uid = remote_peer.clone();
+        wrong_uid.subject.uid = "fixture-wrong-pairwise-uid".to_owned();
+        assert!(!store.contains_verified_peer_with_fingerprint(&wrong_uid, &fingerprint));
+
+        let wrong_fingerprint = [0x5Au8; 32];
+        assert!(!store.contains_verified_peer_with_fingerprint(&remote_peer, &wrong_fingerprint));
+
+        // 缓存指纹意外缺失时回退原解析路径并维持语义一致。
+        store.fingerprints.remove(&remote_peer.subject.did);
+        let fallback_before = crate::auth::trusted_auth::public_key_parse_calls();
+        assert!(store.contains_verified_peer_with_fingerprint(&remote_peer, &fingerprint));
+        assert_eq!(
+            crate::auth::trusted_auth::public_key_parse_calls() - fallback_before,
+            1
+        );
+
+        // 凭据轮换（同 DID 换新公钥）后，旧凭据与旧指纹必须被拒绝，新凭据通过。
+        let mut rotated_peer = remote_peer.clone();
+        rotated_peer.public_key = replacement_peer_key;
+        let rotated_fingerprint = public_key_sha256(&rotated_peer.public_key);
+        assert_eq!(
+            store.record_account_pair(&rotated_peer).unwrap(),
+            TrustUpdate::Rotated
+        );
+        assert!(!store.contains_verified_peer_with_fingerprint(&remote_peer, &fingerprint));
+        assert!(store.contains_verified_peer_with_fingerprint(&rotated_peer, &rotated_fingerprint));
 
         let _ = std::fs::remove_dir_all(dir);
     }
