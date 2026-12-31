@@ -10,11 +10,11 @@ use std::str::FromStr;
 use std::sync::{Arc, Condvar};
 
 use ::smb::{
-    Client, ClientConfig, CreateDisposition, CreateOptions, DirAccessMask, File, FileAccessMask,
-    FileAttributes, FileBasicInformation, FileCreateArgs, FileDirectoryInformation,
-    FileDispositionInformation, FileEndOfFileInformation, FileFsFullSizeInformation,
-    FileFsSizeInformation, FileRenameInformation, FileTime, GetLen, ReadAt, Resource,
-    ResourceHandle, Status, UncPath, WriteAt,
+    binrw_util::file_time::FileTime, Client, ClientConfig, CreateDisposition, CreateOptions,
+    DirAccessMask, File, FileAccessMask, FileAttributes, FileBasicInformation, FileCreateArgs,
+    FileDirectoryInformation, FileDispositionInformation, FileEndOfFileInformation,
+    FileFsFullSizeInformation, FileFsSizeInformation, FileRenameInformation, GetLen, ReadAt,
+    Resource, ResourceHandle, Status, UncPath, WriteAt,
 };
 
 use crate::host::lock_policy::CriticalMutex;

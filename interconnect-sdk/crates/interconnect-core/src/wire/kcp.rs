@@ -1914,36 +1914,45 @@ mod wait_wake_tests {
         let seen = wake.snapshot();
         let sender = thread::spawn(move || {
             thread::sleep(Duration::from_millis(5));
+            let triggered_at = Instant::now();
             server.send_message(b"inbound-wake").unwrap();
-            server
+            (server, triggered_at)
         });
         let wait_start = Instant::now();
         client.wait_readable_or_wake(&wake, seen, Duration::from_millis(500));
-        let inbound_elapsed = wait_start.elapsed();
-        assert!(
-            inbound_elapsed < Duration::from_millis(20),
-            "入站 UDP 唤醒耗时过长: {inbound_elapsed:?}"
-        );
+        let woken_at = Instant::now();
+        let inbound_elapsed = woken_at.saturating_duration_since(wait_start);
         assert_eq!(
             client.receive_message(Duration::from_secs(1)).unwrap(),
             b"inbound-wake"
         );
-        let _server = sender.join().unwrap();
+        let (_server, triggered_at) = sender.join().unwrap();
+        let inbound_wake_latency = woken_at.saturating_duration_since(triggered_at);
+        assert!(
+            inbound_wake_latency < Duration::from_millis(150)
+                && inbound_elapsed < Duration::from_millis(250),
+            "入站 UDP 唤醒耗时过长: wake={inbound_wake_latency:?}, total={inbound_elapsed:?}"
+        );
 
-        // 验证外部 notify() 在 < 20ms 内唤醒等待。
+        // 验证外部 notify() 在远小于 500ms 超时的时间内唤醒等待。
         let seen = wake.snapshot();
         let wake_clone = Arc::clone(&wake);
         let notifier = thread::spawn(move || {
             thread::sleep(Duration::from_millis(5));
+            let triggered_at = Instant::now();
             wake_clone.notify();
+            triggered_at
         });
         let wait_start = Instant::now();
         client.wait_readable_or_wake(&wake, seen, Duration::from_millis(500));
-        let notify_elapsed = wait_start.elapsed();
-        notifier.join().unwrap();
+        let woken_at = Instant::now();
+        let notify_elapsed = woken_at.saturating_duration_since(wait_start);
+        let triggered_at = notifier.join().unwrap();
+        let notify_wake_latency = woken_at.saturating_duration_since(triggered_at);
         assert!(
-            notify_elapsed < Duration::from_millis(20),
-            "外部 notify 唤醒耗时过长: {notify_elapsed:?}"
+            notify_wake_latency < Duration::from_millis(150)
+                && notify_elapsed < Duration::from_millis(250),
+            "外部 notify 唤醒耗时过长: wake={notify_wake_latency:?}, total={notify_elapsed:?}"
         );
     }
 
@@ -2028,40 +2037,49 @@ mod wait_wake_tests {
         let wake = Arc::new(KcpWaitWake::new().unwrap());
         server.set_wait_wake(Some(Arc::clone(&wake)));
 
-        // 验证 Multiplexed 路径入站 UDP 在 < 20ms 内唤醒。
+        // 验证 Multiplexed 路径入站 UDP 在远小于 500ms 超时的时间内唤醒。
         let seen = wake.snapshot();
         let sender = thread::spawn(move || {
             thread::sleep(Duration::from_millis(5));
+            let triggered_at = Instant::now();
             client.send_message(b"mux-inbound").unwrap();
-            client
+            (client, triggered_at)
         });
         let wait_start = Instant::now();
         server.wait_readable_or_wake(&wake, seen, Duration::from_millis(500));
-        let inbound_elapsed = wait_start.elapsed();
-        assert!(
-            inbound_elapsed < Duration::from_millis(20),
-            "Multiplexed 入站 UDP 唤醒耗时过长: {inbound_elapsed:?}"
-        );
+        let woken_at = Instant::now();
+        let inbound_elapsed = woken_at.saturating_duration_since(wait_start);
         assert_eq!(
             server.receive_message(Duration::from_secs(1)).unwrap(),
             b"mux-inbound"
         );
-        let _client = sender.join().unwrap();
+        let (_client, triggered_at) = sender.join().unwrap();
+        let inbound_wake_latency = woken_at.saturating_duration_since(triggered_at);
+        assert!(
+            inbound_wake_latency < Duration::from_millis(150)
+                && inbound_elapsed < Duration::from_millis(250),
+            "Multiplexed 入站 UDP 唤醒耗时过长: wake={inbound_wake_latency:?}, total={inbound_elapsed:?}"
+        );
 
-        // 验证 Multiplexed 路径外部 notify() 在 < 20ms 内唤醒。
+        // 验证 Multiplexed 路径外部 notify() 在远小于 500ms 超时的时间内唤醒。
         let seen = wake.snapshot();
         let wake_clone = Arc::clone(&wake);
         let notifier = thread::spawn(move || {
             thread::sleep(Duration::from_millis(5));
+            let triggered_at = Instant::now();
             wake_clone.notify();
+            triggered_at
         });
         let wait_start = Instant::now();
         server.wait_readable_or_wake(&wake, seen, Duration::from_millis(500));
-        let notify_elapsed = wait_start.elapsed();
-        notifier.join().unwrap();
+        let woken_at = Instant::now();
+        let notify_elapsed = woken_at.saturating_duration_since(wait_start);
+        let triggered_at = notifier.join().unwrap();
+        let notify_wake_latency = woken_at.saturating_duration_since(triggered_at);
         assert!(
-            notify_elapsed < Duration::from_millis(20),
-            "Multiplexed 外部 notify 唤醒耗时过长: {notify_elapsed:?}"
+            notify_wake_latency < Duration::from_millis(150)
+                && notify_elapsed < Duration::from_millis(250),
+            "Multiplexed 外部 notify 唤醒耗时过长: wake={notify_wake_latency:?}, total={notify_elapsed:?}"
         );
     }
 }

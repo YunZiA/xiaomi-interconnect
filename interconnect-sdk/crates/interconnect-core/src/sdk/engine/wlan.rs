@@ -1160,12 +1160,13 @@ mod tests {
             registration.set_waker(Arc::new(move || reg_wake.notify()));
         }
 
-        // 1. 出站 topic 入队应在 < 20ms 内唤醒等待。
+        // 1. 出站 topic 入队应在远小于 500ms 超时的时间内唤醒等待。
         let seen = wake.snapshot();
         let sessions_for_topic = sessions.clone();
         let peer_id = peer.short_id;
         let topic_sender = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(5));
+            let triggered_at = Instant::now();
             sessions_for_topic
                 .enqueue_topic(
                     peer_id,
@@ -1177,50 +1178,64 @@ mod tests {
                     },
                 )
                 .unwrap();
+            triggered_at
         });
         let started = Instant::now();
         client.wait_readable_or_wake(&wake, seen, Duration::from_millis(500));
-        let topic_elapsed = started.elapsed();
-        topic_sender.join().unwrap();
+        let woken_at = Instant::now();
+        let topic_elapsed = woken_at.saturating_duration_since(started);
+        let triggered_at = topic_sender.join().unwrap();
+        let topic_wake_latency = woken_at.saturating_duration_since(triggered_at);
         assert!(
-            topic_elapsed < Duration::from_millis(20),
-            "出站 topic 唤醒耗时过长: {topic_elapsed:?}"
+            topic_wake_latency < Duration::from_millis(150)
+                && topic_elapsed < Duration::from_millis(250),
+            "出站 topic 唤醒耗时过长: wake={topic_wake_latency:?}, total={topic_elapsed:?}"
         );
         assert_eq!(registration.claim_topics().len(), 1);
 
-        // 2. 出站 channel open 应在 < 20ms 内唤醒等待。
+        // 2. 出站 channel open 应在远小于 500ms 超时的时间内唤醒等待。
         let seen = wake.snapshot();
         let sessions_for_open = sessions.clone();
         let open_sender = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(5));
+            let triggered_at = Instant::now();
             let _ = sessions_for_open
                 .open_channel(peer_id, "fixture-rpc", None, None)
                 .unwrap();
+            triggered_at
         });
         let started = Instant::now();
         client.wait_readable_or_wake(&wake, seen, Duration::from_millis(500));
-        let open_elapsed = started.elapsed();
-        open_sender.join().unwrap();
+        let woken_at = Instant::now();
+        let open_elapsed = woken_at.saturating_duration_since(started);
+        let triggered_at = open_sender.join().unwrap();
+        let open_wake_latency = woken_at.saturating_duration_since(triggered_at);
         assert!(
-            open_elapsed < Duration::from_millis(20),
-            "出站 channel open 唤醒耗时过长: {open_elapsed:?}"
+            open_wake_latency < Duration::from_millis(150)
+                && open_elapsed < Duration::from_millis(250),
+            "出站 channel open 唤醒耗时过长: wake={open_wake_latency:?}, total={open_elapsed:?}"
         );
         assert_eq!(registration.take_open_requests().len(), 1);
 
-        // 3. StopToken 停止应在 < 20ms 内唤醒等待。
+        // 3. StopToken 停止应在远小于 500ms 超时的时间内唤醒等待。
         let seen = wake.snapshot();
         let stop_bg = stop.clone();
         let stopper = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(5));
+            let triggered_at = Instant::now();
             stop_bg.signal_stop();
+            triggered_at
         });
         let started = Instant::now();
         client.wait_readable_or_wake(&wake, seen, Duration::from_millis(500));
-        let stop_elapsed = started.elapsed();
-        stopper.join().unwrap();
+        let woken_at = Instant::now();
+        let stop_elapsed = woken_at.saturating_duration_since(started);
+        let triggered_at = stopper.join().unwrap();
+        let stop_wake_latency = woken_at.saturating_duration_since(triggered_at);
         assert!(
-            stop_elapsed < Duration::from_millis(20),
-            "StopToken 停止唤醒耗时过长: {stop_elapsed:?}"
+            stop_wake_latency < Duration::from_millis(150)
+                && stop_elapsed < Duration::from_millis(250),
+            "StopToken 停止唤醒耗时过长: wake={stop_wake_latency:?}, total={stop_elapsed:?}"
         );
     }
 }

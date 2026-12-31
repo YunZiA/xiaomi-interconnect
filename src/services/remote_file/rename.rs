@@ -125,7 +125,7 @@ pub(super) fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
 
 #[cfg(windows)]
 pub(super) fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
-    use windows::{
+    use ::windows::{
         core::HSTRING,
         Win32::{
             Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS},
