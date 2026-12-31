@@ -1,0 +1,45 @@
+name: Build Windows D3D11 Shaders
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: 'utf-8'
+
+jobs:
+  build-shaders:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Fetch locked gpui_renderer_d3d11 sources
+        run: cargo fetch --locked --target x86_64-pc-windows-msvc
+
+      - name: Compile 16 D3D11 shaders with native Windows SDK fxc.exe
+        shell: pwsh
+        run: pwsh -File scripts/gen_gpui_shaders.ps1
+
+      - name: Write DXBC verification summary
+        shell: pwsh
+        run: |
+          python scripts/check_d3d11_shaders.py --require-microsoft-fxc --print-summary | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload native fxc.exe D3D11 shader artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: gpui-d3d11-shaders-native-fxc
+          path: |
+            assets/windows/gpui_d3d11_shaders/*.cso
+            assets/windows/gpui_d3d11_shaders/CRATE_CHECKSUM
+          if-no-files-found: error
+          retention-days: 14
