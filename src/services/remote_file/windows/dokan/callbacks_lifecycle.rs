@@ -30,6 +30,7 @@ pub fn cleanup(
             if !renamed && file.mark_delete_on_close().is_ok() {
                 // 随 drop 发送 SMB CLOSE，服务端按 disposition 原子删除。
                 drop(file);
+                context.attr_cache.invalidate_subtree(&path);
                 return Ok(());
             }
             drop(file);
@@ -37,11 +38,18 @@ pub fn cleanup(
     } else {
         drop(file_opt);
     }
-    match context.backend.delete(&path, is_directory || kind == RemoteHandleKind::Directory) {
+    let result = match context
+        .backend
+        .delete(&path, is_directory || kind == RemoteHandleKind::Directory)
+    {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
+    };
+    if result.is_ok() {
+        context.attr_cache.invalidate_subtree(&path);
     }
+    result
 }
 
 pub fn close_file(context: &Arc<DokanContext>, handle: HandleId) -> io::Result<()> {
@@ -125,6 +133,8 @@ pub fn rename(
     context
         .handles
         .update_path(handle, &from_remote, &to_remote)?;
+    context.attr_cache.invalidate_subtree(&from_remote);
+    context.attr_cache.invalidate_subtree(&to_remote);
     Ok(())
 }
 
@@ -133,6 +143,7 @@ pub fn mounted(_context: &Arc<DokanContext>) -> io::Result<()> {
 }
 
 pub fn unmounted(context: &Arc<DokanContext>) -> io::Result<()> {
+    context.attr_cache.clear();
     let _ = context.handles.clear()?;
     Ok(())
 }

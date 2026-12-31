@@ -15,6 +15,9 @@ pub fn list_directory(
 ) -> io::Result<Vec<(String, RemoteFsMetadata)>> {
     let remote_path = dokan_path_to_remote(path)?;
     let entries = context.backend.list_directory(&remote_path)?;
+    context
+        .attr_cache
+        .record_directory_entries(&remote_path, &entries);
     let pattern = pattern.filter(|value| !value.is_empty());
     let mut out = Vec::with_capacity(entries.len());
     for entry in entries {

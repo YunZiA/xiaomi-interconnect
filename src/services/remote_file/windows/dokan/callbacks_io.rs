@@ -3,7 +3,9 @@
 use std::io;
 use std::sync::Arc;
 
-use crate::services::remote_file::backend::{dokan_path_to_remote, RemoteFsOpenOptions};
+use crate::services::remote_file::backend::{
+    dokan_path_to_remote, RemoteFsFile, RemoteFsOpenOptions,
+};
 
 use super::super::handles::{HandleId, RemoteHandleKind};
 use super::DokanContext;
@@ -22,7 +24,8 @@ pub struct OpenedHandle {
     pub existed_before_open: bool,
 }
 
-/// 统一执行单次 `stat` 探测并打开或新建远端文件/目录句柄，避免重复网络往返。
+/// 统一执行属性探测并打开或新建远端文件/目录句柄：
+/// 非修改型打开优先复用目录枚举属性缓存以省去 `stat`，写/建/截断类操作同步失效对应路径缓存。
 pub fn create_or_open_file(
     context: &Arc<DokanContext>,
     path: &str,
@@ -32,7 +35,22 @@ pub fn create_or_open_file(
     create_disposition: u32,
 ) -> io::Result<OpenedHandle> {
     let remote_path = dokan_path_to_remote(path)?;
-    match context.backend.stat(&remote_path) {
+    let read_only_open = !options.write
+        && !options.create
+        && !options.create_new
+        && !options.truncate
+        && !options.delete_on_close
+        && create_disposition != FILE_CREATE;
+    let (meta_result, from_cache) = if read_only_open {
+        if let Some(cached) = context.attr_cache.get(&remote_path) {
+            (Ok(cached), true)
+        } else {
+            (context.backend.stat(&remote_path), false)
+        }
+    } else {
+        (context.backend.stat(&remote_path), false)
+    };
+    match meta_result {
         Ok(meta) => {
             if directory_request && !meta.is_dir {
                 return Err(io::Error::new(
@@ -82,7 +100,18 @@ pub fn create_or_open_file(
                 create_new: false,
                 ..options
             };
-            let file = context.backend.open(&remote_path, file_open_options)?;
+            let file = match context.backend.open(&remote_path, file_open_options) {
+                Ok(file) => file,
+                Err(error) => {
+                    if from_cache {
+                        context.attr_cache.invalidate_path(&remote_path);
+                    }
+                    return Err(error);
+                }
+            };
+            if options.truncate {
+                context.attr_cache.invalidate_path(&remote_path);
+            }
             let handle = context.handles.insert(
                 remote_path,
                 RemoteHandleKind::File,
@@ -101,6 +130,7 @@ pub fn create_or_open_file(
         Err(error) if error.kind() == io::ErrorKind::NotFound && options.create => {
             if directory_request {
                 context.backend.create_directory(&remote_path)?;
+                context.attr_cache.invalidate_path(&remote_path);
                 let handle = context.handles.insert(
                     remote_path,
                     RemoteHandleKind::Directory,
@@ -117,6 +147,7 @@ pub fn create_or_open_file(
                 });
             }
             let file = context.backend.open(&remote_path, options)?;
+            context.attr_cache.invalidate_path(&remote_path);
             let handle = context.handles.insert(
                 remote_path,
                 RemoteHandleKind::File,
@@ -134,6 +165,27 @@ pub fn create_or_open_file(
         }
         Err(error) => Err(error),
     }
+}
+
+/// 对会修改远端文件元数据的句柄操作做统一缓存失效包装：
+/// 操作前后均读取句柄路径并失效缓存，确保并发关闭、并发重命名或写中途失败时不会残留脏属性。
+fn with_mutating_file<T>(
+    context: &Arc<DokanContext>,
+    handle: HandleId,
+    operation: impl FnOnce(&mut dyn RemoteFsFile) -> io::Result<T>,
+) -> io::Result<T> {
+    let path_before = context.handles.path_of(handle);
+    let result = context.handles.with_file(handle, operation);
+    let path_after = context.handles.path_of(handle);
+    if let Some(path) = path_before.as_deref() {
+        context.attr_cache.invalidate_path(path);
+    }
+    if let Some(path) = path_after.as_deref() {
+        if path_before.as_deref() != Some(path) {
+            context.attr_cache.invalidate_path(path);
+        }
+    }
+    result
 }
 
 pub fn read_file(
@@ -154,7 +206,7 @@ pub fn write_file(
     write_to_end_of_file: bool,
     buffer: &[u8],
 ) -> io::Result<usize> {
-    context.handles.with_file(handle, |file| {
+    with_mutating_file(context, handle, |file| {
         let target_offset = if write_to_end_of_file {
             file.len()?
         } else {
@@ -165,7 +217,7 @@ pub fn write_file(
 }
 
 pub fn flush_file(context: &Arc<DokanContext>, handle: HandleId) -> io::Result<()> {
-    context.handles.with_file(handle, |file| file.flush())
+    with_mutating_file(context, handle, |file| file.flush())
 }
 
 pub fn set_end_of_file(
@@ -173,9 +225,7 @@ pub fn set_end_of_file(
     handle: HandleId,
     length: u64,
 ) -> io::Result<()> {
-    context
-        .handles
-        .with_file(handle, |file| file.set_len(length))
+    with_mutating_file(context, handle, |file| file.set_len(length))
 }
 
 /// 遵循 Windows NT `FileAllocationInformation` 语义：
@@ -185,7 +235,7 @@ pub fn set_allocation_size(
     handle: HandleId,
     alloc_size: u64,
 ) -> io::Result<()> {
-    context.handles.with_file(handle, |file| {
+    with_mutating_file(context, handle, |file| {
         if alloc_size < file.len()? {
             file.set_len(alloc_size)?;
         }

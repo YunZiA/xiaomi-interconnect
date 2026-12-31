@@ -23,10 +23,11 @@ pub mod ffi;
 
 static DOKAN_INIT_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// 单个 Dokan 挂载实例共享的数据面后端、句柄表与挂载代次。
+/// 单个 Dokan 挂载实例共享的数据面后端、句柄表、短时属性缓存与挂载代次。
 pub struct DokanContext {
     pub backend: Arc<dyn RemoteFsBackend>,
     pub handles: HandleTable,
+    pub attr_cache: callbacks_metadata::MetadataCache,
     pub generation: u64,
 }
 
@@ -35,6 +36,21 @@ impl DokanContext {
         Arc::new(Self {
             backend,
             handles: HandleTable::new(),
+            attr_cache: callbacks_metadata::MetadataCache::new(),
+            generation,
+        })
+    }
+
+    #[cfg(test)]
+    fn with_attr_cache_ttl(
+        backend: Arc<dyn RemoteFsBackend>,
+        generation: u64,
+        ttl: std::time::Duration,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            backend,
+            handles: HandleTable::new(),
+            attr_cache: callbacks_metadata::MetadataCache::with_ttl(ttl),
             generation,
         })
     }
@@ -144,6 +160,7 @@ impl DokanMount {
                 }
             }
         }
+        self.context.attr_cache.clear();
         let result = self.context.handles.clear().map(|_| ());
         if let Some(context_raw) = self.context_raw.take() {
             // SAFETY: 释放 `start` 中通过 `Arc::into_raw` 为 Dokan options 保留的额外强引用。
@@ -1411,5 +1428,1066 @@ mod tests {
         assert_eq!(harness.backend.stat_calls(), 1);
         // SAFETY: 测试中关闭文件句柄。
         unsafe { close_file(file_wide.as_ptr(), &mut info) };
+    }
+
+    #[test]
+    fn inflight_read_allows_concurrent_rename_delete_pending_cleanup_and_unmounted() {
+        use std::sync::{Condvar, Mutex};
+        use std::time::Duration;
+
+        struct Gate {
+            state: Mutex<(bool, bool)>,
+            cv: Condvar,
+        }
+
+        impl Gate {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    state: Mutex::new((false, false)),
+                    cv: Condvar::new(),
+                })
+            }
+
+            fn enter_and_wait(&self) {
+                let mut guard = self.state.lock().unwrap();
+                guard.0 = true;
+                self.cv.notify_all();
+                while !guard.1 {
+                    guard = self.cv.wait(guard).unwrap();
+                }
+            }
+
+            fn wait_entered(&self) {
+                let mut guard = self.state.lock().unwrap();
+                let timeout = Duration::from_secs(5);
+                while !guard.0 {
+                    let (next, res) = self.cv.wait_timeout(guard, timeout).unwrap();
+                    guard = next;
+                    assert!(!res.timed_out(), "等待句柄 A 进入读回调超时");
+                }
+            }
+
+            fn release(&self) {
+                let mut guard = self.state.lock().unwrap();
+                guard.1 = true;
+                self.cv.notify_all();
+            }
+        }
+
+        struct GatedFile {
+            inner: Box<dyn RemoteFsFile>,
+            gate: Option<Arc<Gate>>,
+        }
+
+        impl RemoteFsFile for GatedFile {
+            fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+                if let Some(gate) = self.gate.take() {
+                    gate.enter_and_wait();
+                }
+                self.inner.read_at(offset, buf)
+            }
+
+            fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<usize> {
+                self.inner.write_at(offset, data)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.inner.flush()
+            }
+
+            fn len(&self) -> io::Result<u64> {
+                self.inner.len()
+            }
+
+            fn set_len(&mut self, size: u64) -> io::Result<()> {
+                self.inner.set_len(size)
+            }
+
+            fn mark_delete_on_close(&mut self) -> io::Result<()> {
+                self.inner.mark_delete_on_close()
+            }
+        }
+
+        struct GatedBackend {
+            inner: LocalMountBackend,
+            target_path: String,
+            gate: Mutex<Option<Arc<Gate>>>,
+        }
+
+        impl RemoteFsBackend for GatedBackend {
+            fn stat(&self, path: &str) -> io::Result<RemoteFsMetadata> {
+                self.inner.stat(path)
+            }
+
+            fn list_directory(&self, path: &str) -> io::Result<Vec<RemoteFsMetadata>> {
+                self.inner.list_directory(path)
+            }
+
+            fn open(
+                &self,
+                path: &str,
+                options: RemoteFsOpenOptions,
+            ) -> io::Result<Box<dyn RemoteFsFile>> {
+                let file = self.inner.open(path, options)?;
+                let gate = if path == self.target_path {
+                    self.gate.lock().unwrap().take()
+                } else {
+                    None
+                };
+                Ok(Box::new(GatedFile { inner: file, gate }))
+            }
+
+            fn create_directory(&self, path: &str) -> io::Result<()> {
+                self.inner.create_directory(path)
+            }
+
+            fn delete(&self, path: &str, is_dir: bool) -> io::Result<()> {
+                self.inner.delete(path, is_dir)
+            }
+
+            fn rename(&self, from: &str, to: &str, replace_existing: bool) -> io::Result<()> {
+                self.inner.rename(from, to, replace_existing)
+            }
+
+            fn disk_space(&self) -> io::Result<RemoteFsDiskSpace> {
+                self.inner.disk_space()
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("slow.txt"), b"slow-data").unwrap();
+        fs::write(root.path().join("fast.txt"), b"fast-data").unwrap();
+
+        // 场景 A：读写期间执行 rename + delete_pending + cleanup，不阻塞独立句柄且按最新路径删除。
+        let gate_a = Gate::new();
+        let backend = Arc::new(GatedBackend {
+            inner: LocalMountBackend::new(root.path()),
+            target_path: "/sdcard/slow.txt".into(),
+            gate: Mutex::new(Some(Arc::clone(&gate_a))),
+        });
+        let context = DokanContext::new(backend.clone(), 1);
+        let open_rw = RemoteFsOpenOptions {
+            read: true,
+            write: true,
+            create: false,
+            create_new: false,
+            truncate: false,
+            delete_on_close: false,
+        };
+        let slow = callbacks_io::create_or_open_file(&context, "\\slow.txt", open_rw, false, false, 1).unwrap();
+        let fast = callbacks_io::create_or_open_file(&context, "\\fast.txt", open_rw, false, false, 1).unwrap();
+
+        let ctx_reader = Arc::clone(&context);
+        let reader = std::thread::spawn(move || {
+            let mut buf = [0u8; 9];
+            let n = callbacks_io::read_file(&ctx_reader, slow.handle, 0, &mut buf).unwrap();
+            buf[..n].to_vec()
+        });
+        gate_a.wait_entered();
+
+        // 慢句柄暂停期间：快句柄读写与刷新、慢句柄 rename 与 delete_pending 均立即成功。
+        let mut fast_buf = [0u8; 9];
+        assert_eq!(
+            callbacks_io::read_file(&context, fast.handle, 0, &mut fast_buf).unwrap(),
+            9
+        );
+        assert_eq!(&fast_buf, b"fast-data");
+        callbacks_io::flush_file(&context, fast.handle).unwrap();
+
+        callbacks_lifecycle::rename(&context, slow.handle, "\\slow.txt", "\\renamed.txt", false)
+            .unwrap();
+        callbacks_lifecycle::check_delete_file(&context, slow.handle, "\\renamed.txt", true)
+            .unwrap();
+        assert_eq!(
+            context.handles.snapshot_path_and_delete(slow.handle),
+            Some(("/sdcard/renamed.txt".into(), true))
+        );
+
+        let ctx_cleanup = Arc::clone(&context);
+        let cleanup_thread = std::thread::spawn(move || {
+            callbacks_lifecycle::cleanup(&ctx_cleanup, slow.handle, true, false).unwrap();
+            callbacks_lifecycle::close_file(&ctx_cleanup, slow.handle).unwrap();
+        });
+
+        gate_a.release();
+        assert_eq!(reader.join().unwrap(), b"slow-data");
+        cleanup_thread.join().unwrap();
+        assert!(!root.path().join("slow.txt").exists());
+        assert!(!root.path().join("renamed.txt").exists());
+        assert!(root.path().join("fast.txt").exists());
+
+        // 场景 B：读写期间触发 unmounted（clear）不死锁，且后续 cleanup/close_file 幂等安全。
+        fs::write(root.path().join("slow.txt"), b"unmount-1").unwrap();
+        let gate_b = Gate::new();
+        *backend.gate.lock().unwrap() = Some(Arc::clone(&gate_b));
+        let slow2 = callbacks_io::create_or_open_file(&context, "\\slow.txt", open_rw, false, false, 1).unwrap();
+
+        let ctx_reader2 = Arc::clone(&context);
+        let reader2 = std::thread::spawn(move || {
+            let mut buf = [0u8; 9];
+            let n = callbacks_io::read_file(&ctx_reader2, slow2.handle, 0, &mut buf).unwrap();
+            buf[..n].to_vec()
+        });
+        gate_b.wait_entered();
+
+        let ctx_unmount = Arc::clone(&context);
+        let unmounter = std::thread::spawn(move || {
+            callbacks_lifecycle::unmounted(&ctx_unmount).unwrap();
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while context.handles.snapshot_path_and_delete(slow2.handle).is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+
+        gate_b.release();
+        assert_eq!(reader2.join().unwrap(), b"unmount-1");
+        unmounter.join().unwrap();
+
+        // unmounted 之后重复 cleanup / close_file 幂等安全，读写返回 NotFound。
+        callbacks_lifecycle::cleanup(&context, slow2.handle, true, false).unwrap();
+        callbacks_lifecycle::close_file(&context, slow2.handle).unwrap();
+        callbacks_lifecycle::close_file(&context, fast.handle).unwrap();
+        assert_eq!(
+            callbacks_io::flush_file(&context, slow2.handle)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn directory_listing_reuses_cached_attrs_for_file_info_and_readonly_open() {
+        let mut harness = CallbackHarness::new();
+        fs::create_dir(harness.root_path().join("Photos")).unwrap();
+        fs::write(harness.root_path().join("alpha.txt"), b"hello").unwrap();
+        fs::write(harness.root_path().join("beta.bin"), b"0123456789").unwrap();
+
+        let ops = dokan_operations();
+        let find_files = ops.find_files.unwrap();
+        let get_info = ops.get_file_information.unwrap();
+        let create_file = ops.zw_create_file.unwrap();
+        let close_file = ops.close_file.unwrap();
+
+        // 1. 枚举根目录，填充全部直属子项的属性缓存。
+        let root_wide = to_wide_null("\\");
+        FOUND_NAMES.with(|list| list.borrow_mut().clear());
+        let mut info = harness.file_info();
+        // SAFETY: 测试中传入有效 UTF-16 路径、回调与 `DokanFileInfo` 指针。
+        assert_eq!(
+            unsafe { find_files(root_wide.as_ptr(), collect_find_data, &mut info) },
+            STATUS_SUCCESS
+        );
+
+        // 2. 对全部子项执行 GetFileInformation 与只读 ZwCreateFile，stat 增量必须为 0。
+        harness.backend.reset_stat_calls();
+        for (rel_path, expected_size, is_dir) in [
+            ("\\Photos", 0u64, true),
+            ("\\alpha.txt", 5u64, false),
+            ("\\beta.bin", 10u64, false),
+        ] {
+            let wide = to_wide_null(rel_path);
+            let mut file_info = harness.file_info();
+            // SAFETY: `ByHandleFileInformation` 为纯标量 C 布局结构体，全零初始化安全。
+            let mut by_handle: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+            // SAFETY: 测试中传入有效 UTF-16 路径与输出结构体指针。
+            assert_eq!(
+                unsafe { get_info(wide.as_ptr(), &mut by_handle, &mut file_info) },
+                STATUS_SUCCESS
+            );
+            let size = ((by_handle.file_size_high as u64) << 32) | (by_handle.file_size_low as u64);
+            if !is_dir {
+                assert_eq!(size, expected_size);
+            }
+
+            let mut open_info = harness.file_info();
+            let create_opts = if is_dir { 0x0000_0001 } else { 0x0000_0040 };
+            // SAFETY: 测试中以只读 FILE_OPEN 打开已缓存项。
+            assert_eq!(
+                unsafe {
+                    create_file(
+                        wide.as_ptr(),
+                        ptr::null_mut(),
+                        0x8000_0000, // GENERIC_READ
+                        0,
+                        0,
+                        1, // FILE_OPEN
+                        create_opts,
+                        &mut open_info,
+                    )
+                },
+                STATUS_SUCCESS
+            );
+            assert_eq!(open_info.is_directory, u8::from(is_dir));
+            // SAFETY: 测试中关闭已打开句柄。
+            unsafe { close_file(wide.as_ptr(), &mut open_info) };
+        }
+        assert_eq!(harness.backend.stat_calls(), 0);
+
+        // 3. 若底层文件已被外部删除，按缓存打开失败时必须立即失效该路径缓存。
+        fs::remove_file(harness.root_path().join("beta.bin")).unwrap();
+        let beta_wide = to_wide_null("\\beta.bin");
+        let mut open_info = harness.file_info();
+        // SAFETY: 测试中尝试打开已被外部删除的缓存文件。
+        assert_eq!(
+            unsafe {
+                create_file(
+                    beta_wide.as_ptr(),
+                    ptr::null_mut(),
+                    0x8000_0000,
+                    0,
+                    0,
+                    1,
+                    0x0000_0040,
+                    &mut open_info,
+                )
+            },
+            STATUS_OBJECT_NAME_NOT_FOUND
+        );
+        assert!(harness.context.attr_cache.get("/sdcard/beta.bin").is_none());
+    }
+
+    #[test]
+    fn write_set_eof_and_set_allocation_invalidate_cached_file_size() {
+        let mut harness = CallbackHarness::new();
+        fs::write(harness.root_path().join("note.txt"), b"init").unwrap();
+
+        let ops = dokan_operations();
+        let find_files = ops.find_files.unwrap();
+        let create_file = ops.zw_create_file.unwrap();
+        let write_file = ops.write_file.unwrap();
+        let set_eof = ops.set_end_of_file.unwrap();
+        let set_alloc = ops.set_allocation_size.unwrap();
+        let get_info = ops.get_file_information.unwrap();
+        let close_file = ops.close_file.unwrap();
+
+        let root_wide = to_wide_null("\\");
+        let note_wide = to_wide_null("\\note.txt");
+
+        let query_size = |harness: &mut CallbackHarness| -> u64 {
+            let mut file_info = harness.file_info();
+            // SAFETY: `ByHandleFileInformation` 为纯标量结构体。
+            let mut by_handle: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+            // SAFETY: 测试中查询文件属性。
+            assert_eq!(
+                unsafe { get_info(note_wide.as_ptr(), &mut by_handle, &mut file_info) },
+                STATUS_SUCCESS
+            );
+            ((by_handle.file_size_high as u64) << 32) | (by_handle.file_size_low as u64)
+        };
+
+        // 打开可写句柄
+        let mut rw_info = harness.file_info();
+        // SAFETY: 测试中以读写模式打开文件。
+        assert_eq!(
+            unsafe {
+                create_file(
+                    note_wide.as_ptr(),
+                    ptr::null_mut(),
+                    0xC000_0000,
+                    0,
+                    0,
+                    1,
+                    0,
+                    &mut rw_info,
+                )
+            },
+            STATUS_SUCCESS
+        );
+
+        // 1. 枚举填充缓存（size=4），写入后缓存失效并返回最新大小（size=11）。
+        let mut enum_info = harness.file_info();
+        // SAFETY: 测试中枚举目录填充属性缓存。
+        assert_eq!(
+            unsafe { find_files(root_wide.as_ptr(), collect_find_data, &mut enum_info) },
+            STATUS_SUCCESS
+        );
+        let mut written = 0u32;
+        let payload = b"hello-world";
+        // SAFETY: 测试中写入 11 字节。
+        assert_eq!(
+            unsafe {
+                write_file(
+                    note_wide.as_ptr(),
+                    payload.as_ptr().cast(),
+                    payload.len() as u32,
+                    &mut written,
+                    0,
+                    &mut rw_info,
+                )
+            },
+            STATUS_SUCCESS
+        );
+        assert_eq!(query_size(&mut harness), 11);
+
+        // 2. 重新枚举缓存（size=11），set_end_of_file 截断到 7 后缓存失效并返回 7。
+        let mut enum_info = harness.file_info();
+        // SAFETY: 测试中重新枚举目录填充属性缓存。
+        assert_eq!(
+            unsafe { find_files(root_wide.as_ptr(), collect_find_data, &mut enum_info) },
+            STATUS_SUCCESS
+        );
+        // SAFETY: 测试中通过 SetEndOfFile 截断到 7 字节。
+        assert_eq!(unsafe { set_eof(note_wide.as_ptr(), 7, &mut rw_info) }, STATUS_SUCCESS);
+        assert_eq!(query_size(&mut harness), 7);
+
+        // 3. 重新枚举缓存（size=7），set_allocation_size 截断到 3 后缓存失效并返回 3。
+        let mut enum_info = harness.file_info();
+        // SAFETY: 测试中重新枚举目录填充属性缓存。
+        assert_eq!(
+            unsafe { find_files(root_wide.as_ptr(), collect_find_data, &mut enum_info) },
+            STATUS_SUCCESS
+        );
+        // SAFETY: 测试中通过 SetAllocationSize 截断到 3 字节。
+        assert_eq!(unsafe { set_alloc(note_wide.as_ptr(), 3, &mut rw_info) }, STATUS_SUCCESS);
+        assert_eq!(query_size(&mut harness), 3);
+
+        // SAFETY: 测试中关闭读写句柄。
+        unsafe { close_file(note_wide.as_ptr(), &mut rw_info) };
+    }
+
+    #[test]
+    fn move_file_invalidates_old_new_and_descendant_cached_paths() {
+        let mut harness = CallbackHarness::new();
+        fs::write(harness.root_path().join("src.txt"), b"v1").unwrap();
+        fs::create_dir(harness.root_path().join("FolderA")).unwrap();
+        fs::write(harness.root_path().join("FolderA/child.txt"), b"child-v1").unwrap();
+
+        let ops = dokan_operations();
+        let find_files = ops.find_files.unwrap();
+        let create_file = ops.zw_create_file.unwrap();
+        let move_file = ops.move_file.unwrap();
+        let get_info = ops.get_file_information.unwrap();
+        let close_file = ops.close_file.unwrap();
+
+        // 枚举根目录与 FolderA，填满文件、目录及子文件缓存。
+        for dir in ["\\", "\\FolderA"] {
+            let wide = to_wide_null(dir);
+            let mut info = harness.file_info();
+            // SAFETY: 测试中枚举目录填充属性缓存。
+            assert_eq!(
+                unsafe { find_files(wide.as_ptr(), collect_find_data, &mut info) },
+                STATUS_SUCCESS
+            );
+        }
+        assert!(harness.context.attr_cache.get("/sdcard/src.txt").is_some());
+        assert!(harness.context.attr_cache.get("/sdcard/FolderA").is_some());
+        assert!(harness.context.attr_cache.get("/sdcard/FolderA/child.txt").is_some());
+
+        // 1. 单文件改名：旧路径与新路径缓存均失效。
+        let src_wide = to_wide_null("\\src.txt");
+        let dst_wide = to_wide_null("\\dst.txt");
+        let mut info = harness.file_info();
+        // SAFETY: 测试中打开待改名文件。
+        assert_eq!(
+            unsafe { create_file(src_wide.as_ptr(), ptr::null_mut(), 0x8001_0000, 0, 0, 1, 0, &mut info) },
+            STATUS_SUCCESS
+        );
+        // SAFETY: 测试中重命名文件。
+        assert_eq!(
+            unsafe { move_file(src_wide.as_ptr(), dst_wide.as_ptr(), 0, &mut info) },
+            STATUS_SUCCESS
+        );
+        // SAFETY: 测试中关闭句柄。
+        unsafe { close_file(dst_wide.as_ptr(), &mut info) };
+
+        assert!(harness.context.attr_cache.get("/sdcard/src.txt").is_none());
+        assert!(harness.context.attr_cache.get("/sdcard/dst.txt").is_none());
+        // SAFETY: `ByHandleFileInformation` 为纯标量结构体。
+        let mut by_handle: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+        let mut query_info = harness.file_info();
+        // SAFETY: 测试中确认旧路径查询回源并返回 NotFound。
+        assert_eq!(
+            unsafe { get_info(src_wide.as_ptr(), &mut by_handle, &mut query_info) },
+            STATUS_OBJECT_NAME_NOT_FOUND
+        );
+
+        // 2. 含子文件的目录改名：旧目录、新目录及后代子文件路径全部失效。
+        let folder_a_wide = to_wide_null("\\FolderA");
+        let folder_b_wide = to_wide_null("\\FolderB");
+        let mut dir_info = harness.file_info();
+        // SAFETY: 测试中打开待改名目录。
+        assert_eq!(
+            unsafe {
+                create_file(
+                    folder_a_wide.as_ptr(),
+                    ptr::null_mut(),
+                    0x8001_0000,
+                    0,
+                    0,
+                    1,
+                    0x0000_0001,
+                    &mut dir_info,
+                )
+            },
+            STATUS_SUCCESS
+        );
+        // SAFETY: 测试中重命名目录。
+        assert_eq!(
+            unsafe { move_file(folder_a_wide.as_ptr(), folder_b_wide.as_ptr(), 0, &mut dir_info) },
+            STATUS_SUCCESS
+        );
+        // SAFETY: 测试中关闭目录句柄。
+        unsafe { close_file(folder_b_wide.as_ptr(), &mut dir_info) };
+
+        assert!(harness.context.attr_cache.get("/sdcard/FolderA").is_none());
+        assert!(harness.context.attr_cache.get("/sdcard/FolderA/child.txt").is_none());
+        assert!(harness.context.attr_cache.get("/sdcard/FolderB").is_none());
+        let old_child_wide = to_wide_null("\\FolderA\\child.txt");
+        let mut query_info = harness.file_info();
+        // SAFETY: 测试中确认旧后代路径返回 NotFound。
+        assert_eq!(
+            unsafe { get_info(old_child_wide.as_ptr(), &mut by_handle, &mut query_info) },
+            STATUS_OBJECT_NAME_NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn delete_file_and_directory_cleanup_invalidate_attr_cache() {
+        let mut harness = CallbackHarness::new();
+        fs::write(harness.root_path().join("obsolete.txt"), b"bye").unwrap();
+        fs::create_dir(harness.root_path().join("EmptyFolder")).unwrap();
+
+        let ops = dokan_operations();
+        let find_files = ops.find_files.unwrap();
+        let create_file = ops.zw_create_file.unwrap();
+        let delete_file = ops.delete_file.unwrap();
+        let delete_dir = ops.delete_directory.unwrap();
+        let cleanup = ops.cleanup.unwrap();
+        let close_file = ops.close_file.unwrap();
+        let get_info = ops.get_file_information.unwrap();
+
+        let root_wide = to_wide_null("\\");
+        let mut enum_info = harness.file_info();
+        // SAFETY: 测试中枚举目录填充属性缓存。
+        assert_eq!(
+            unsafe { find_files(root_wide.as_ptr(), collect_find_data, &mut enum_info) },
+            STATUS_SUCCESS
+        );
+
+        // 1. 删除文件后缓存失效，GetFileInformation 返回 NotFound。
+        let file_wide = to_wide_null("\\obsolete.txt");
+        let mut info = harness.file_info();
+        // SAFETY: 测试中打开待删文件。
+        assert_eq!(
+            unsafe { create_file(file_wide.as_ptr(), ptr::null_mut(), 0x8001_0000, 0, 0, 1, 0, &mut info) },
+            STATUS_SUCCESS
+        );
+        info.delete_pending = 1;
+        // SAFETY: 测试中置位删除并执行 Cleanup/CloseFile。
+        assert_eq!(unsafe { delete_file(file_wide.as_ptr(), &mut info) }, STATUS_SUCCESS);
+        // SAFETY: 测试中执行 Cleanup 与 CloseFile。
+        unsafe {
+            cleanup(file_wide.as_ptr(), &mut info);
+            close_file(file_wide.as_ptr(), &mut info);
+        }
+        // SAFETY: `ByHandleFileInformation` 为纯标量结构体。
+        let mut by_handle: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+        let mut query_info = harness.file_info();
+        // SAFETY: 测试中查询已删除文件属性。
+        assert_eq!(
+            unsafe { get_info(file_wide.as_ptr(), &mut by_handle, &mut query_info) },
+            STATUS_OBJECT_NAME_NOT_FOUND
+        );
+
+        // 2. 删除空目录后缓存失效，GetFileInformation 返回 NotFound。
+        let dir_wide = to_wide_null("\\EmptyFolder");
+        let mut dir_info = harness.file_info();
+        // SAFETY: 测试中打开待删空目录。
+        assert_eq!(
+            unsafe {
+                create_file(
+                    dir_wide.as_ptr(),
+                    ptr::null_mut(),
+                    0x8001_0000,
+                    0,
+                    0,
+                    1,
+                    0x0000_0001,
+                    &mut dir_info,
+                )
+            },
+            STATUS_SUCCESS
+        );
+        dir_info.delete_pending = 1;
+        // SAFETY: 测试中置位目录删除并执行 Cleanup/CloseFile。
+        assert_eq!(unsafe { delete_dir(dir_wide.as_ptr(), &mut dir_info) }, STATUS_SUCCESS);
+        // SAFETY: 测试中执行 Cleanup 与 CloseFile。
+        unsafe {
+            cleanup(dir_wide.as_ptr(), &mut dir_info);
+            close_file(dir_wide.as_ptr(), &mut dir_info);
+        }
+        let mut query_info = harness.file_info();
+        // SAFETY: 测试中查询已删除目录属性。
+        assert_eq!(
+            unsafe { get_info(dir_wide.as_ptr(), &mut by_handle, &mut query_info) },
+            STATUS_OBJECT_NAME_NOT_FOUND
+        );
+    }
+
+    #[test]
+    fn unmounted_clears_attr_cache_and_ttl_expiry_falls_back_to_stat() {
+        use std::time::Duration;
+
+        // 1. unmounted 清空属性缓存，下次 GetFileInformation 回源 stat。
+        let mut harness = CallbackHarness::new();
+        fs::write(harness.root_path().join("doc.txt"), b"abc").unwrap();
+
+        let ops = dokan_operations();
+        let find_files = ops.find_files.unwrap();
+        let get_info = ops.get_file_information.unwrap();
+        let unmounted = ops.unmounted.unwrap();
+
+        let root_wide = to_wide_null("\\");
+        let doc_wide = to_wide_null("\\doc.txt");
+        let mut info = harness.file_info();
+        // SAFETY: 测试中枚举目录填充属性缓存。
+        assert_eq!(
+            unsafe { find_files(root_wide.as_ptr(), collect_find_data, &mut info) },
+            STATUS_SUCCESS
+        );
+
+        harness.backend.reset_stat_calls();
+        let mut query_info = harness.file_info();
+        // SAFETY: `ByHandleFileInformation` 为纯标量结构体。
+        let mut by_handle: ByHandleFileInformation = unsafe { std::mem::zeroed() };
+        // SAFETY: 测试中验证卸载前命中缓存（0 次 stat）。
+        assert_eq!(
+            unsafe { get_info(doc_wide.as_ptr(), &mut by_handle, &mut query_info) },
+            STATUS_SUCCESS
+        );
+        assert_eq!(harness.backend.stat_calls(), 0);
+
+        let mut unmount_info = harness.file_info();
+        // SAFETY: 测试中触发 Unmounted 回调清空缓存。
+        assert_eq!(unsafe { unmounted(&mut unmount_info) }, STATUS_SUCCESS);
+
+        let mut query_info = harness.file_info();
+        // SAFETY: 测试中验证卸载后回源 stat（1 次 stat）。
+        assert_eq!(
+            unsafe { get_info(doc_wide.as_ptr(), &mut by_handle, &mut query_info) },
+            STATUS_SUCCESS
+        );
+        assert_eq!(harness.backend.stat_calls(), 1);
+
+        // 2. 短 TTL 过期后自动摘除并回源 stat。
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("ttl.txt"), b"1234").unwrap();
+        let backend = Arc::new(CountingBackend::new(root.path()));
+        let context = DokanContext::with_attr_cache_ttl(backend.clone(), 1, Duration::from_millis(20));
+
+        callbacks_directory::list_directory(&context, "\\", None).unwrap();
+        backend.reset_stat_calls();
+        assert_eq!(
+            callbacks_metadata::file_information(&context, "\\ttl.txt")
+                .unwrap()
+                .size,
+            4
+        );
+        assert_eq!(backend.stat_calls(), 0);
+
+        std::thread::sleep(Duration::from_millis(35));
+        fs::write(root.path().join("ttl.txt"), b"12345678").unwrap();
+        assert_eq!(
+            callbacks_metadata::file_information(&context, "\\ttl.txt")
+                .unwrap()
+                .size,
+            8
+        );
+        assert_eq!(backend.stat_calls(), 1);
+    }
+
+    #[test]
+    fn attr_cache_invalidation_handles_windows_case_variants() {
+        // 在大小写敏感与不敏感文件系统上统一模拟 Windows 大小写不敏感路径访问。
+        struct CaseInsensitiveBackend {
+            root: std::path::PathBuf,
+            inner: CountingBackend,
+        }
+
+        impl CaseInsensitiveBackend {
+            fn new(root: &std::path::Path) -> Self {
+                Self {
+                    root: root.to_path_buf(),
+                    inner: CountingBackend::new(root),
+                }
+            }
+
+            fn resolve(&self, remote_path: &str) -> String {
+                let Some(rel) = remote_path.strip_prefix("/sdcard") else {
+                    return remote_path.to_string();
+                };
+                let mut current = self.root.clone();
+                let mut resolved = String::from("/sdcard");
+                for segment in rel.split('/').filter(|part| !part.is_empty()) {
+                    let actual = if current.join(segment).exists() {
+                        segment.to_string()
+                    } else if let Ok(entries) = fs::read_dir(&current) {
+                        entries
+                            .flatten()
+                            .find_map(|entry| {
+                                let name = entry.file_name().to_string_lossy().into_owned();
+                                name.eq_ignore_ascii_case(segment).then_some(name)
+                            })
+                            .unwrap_or_else(|| segment.to_string())
+                    } else {
+                        segment.to_string()
+                    };
+                    current.push(&actual);
+                    resolved.push('/');
+                    resolved.push_str(&actual);
+                }
+                resolved
+            }
+        }
+
+        impl RemoteFsBackend for CaseInsensitiveBackend {
+            fn stat(&self, path: &str) -> io::Result<RemoteFsMetadata> {
+                self.inner.stat(&self.resolve(path))
+            }
+
+            fn list_directory(&self, path: &str) -> io::Result<Vec<RemoteFsMetadata>> {
+                self.inner.list_directory(&self.resolve(path))
+            }
+
+            fn open(
+                &self,
+                path: &str,
+                options: RemoteFsOpenOptions,
+            ) -> io::Result<Box<dyn RemoteFsFile>> {
+                self.inner.open(&self.resolve(path), options)
+            }
+
+            fn create_directory(&self, path: &str) -> io::Result<()> {
+                self.inner.create_directory(&self.resolve(path))
+            }
+
+            fn delete(&self, path: &str, is_dir: bool) -> io::Result<()> {
+                self.inner.delete(&self.resolve(path), is_dir)
+            }
+
+            fn rename(&self, from: &str, to: &str, replace_existing: bool) -> io::Result<()> {
+                self.inner
+                    .rename(&self.resolve(from), &self.resolve(to), replace_existing)
+            }
+
+            fn disk_space(&self) -> io::Result<RemoteFsDiskSpace> {
+                self.inner.disk_space()
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("Photos")).unwrap();
+        fs::write(root.path().join("Photos/IMG_001.JPG"), b"jpeg-v1").unwrap();
+
+        let backend = Arc::new(CaseInsensitiveBackend::new(root.path()));
+        let context = DokanContext::new(backend.clone(), 1);
+        let open_rw = RemoteFsOpenOptions {
+            read: true,
+            write: true,
+            create: false,
+            create_new: false,
+            truncate: false,
+            delete_on_close: false,
+        };
+
+        // 1. 枚举目录填充 /sdcard/Photos/IMG_001.JPG 后，小写路径查询必须命中属性缓存。
+        callbacks_directory::list_directory(&context, "\\Photos", None).unwrap();
+        assert!(context
+            .attr_cache
+            .get("/sdcard/Photos/IMG_001.JPG")
+            .is_some());
+
+        backend.inner.reset_stat_calls();
+        let info = callbacks_metadata::file_information(&context, "\\photos\\img_001.jpg").unwrap();
+        assert_eq!(info.size, 7);
+        assert_eq!(backend.inner.stat_calls(), 0);
+
+        // 2. 通过不同大小写路径写入后，原大写路径缓存必须失效。
+        let opened = callbacks_io::create_or_open_file(
+            &context,
+            "\\photos\\img_001.jpg",
+            open_rw,
+            false,
+            false,
+            1,
+        )
+        .unwrap();
+        callbacks_io::write_file(&context, opened.handle, 0, false, b"jpeg-v2-longer").unwrap();
+        callbacks_lifecycle::close_file(&context, opened.handle).unwrap();
+        assert!(context
+            .attr_cache
+            .get("/sdcard/Photos/IMG_001.JPG")
+            .is_none());
+        assert_eq!(
+            callbacks_metadata::file_information(&context, "\\Photos\\IMG_001.JPG")
+                .unwrap()
+                .size,
+            14
+        );
+
+        // 3. 重新填充缓存后，通过不同大小写路径重命名必须失效原大写路径缓存。
+        callbacks_directory::list_directory(&context, "\\Photos", None).unwrap();
+        assert!(context
+            .attr_cache
+            .get("/sdcard/Photos/IMG_001.JPG")
+            .is_some());
+        let opened = callbacks_io::create_or_open_file(
+            &context,
+            "\\photos\\img_001.jpg",
+            open_rw,
+            false,
+            false,
+            1,
+        )
+        .unwrap();
+        callbacks_lifecycle::rename(
+            &context,
+            opened.handle,
+            "\\photos\\img_001.jpg",
+            "\\Photos\\IMG_002.JPG",
+            false,
+        )
+        .unwrap();
+        callbacks_lifecycle::close_file(&context, opened.handle).unwrap();
+        assert!(context
+            .attr_cache
+            .get("/sdcard/Photos/IMG_001.JPG")
+            .is_none());
+        assert!(context
+            .attr_cache
+            .get("/sdcard/Photos/IMG_002.JPG")
+            .is_none());
+
+        // 4. 重新填充缓存后，通过不同大小写路径删除必须失效新文件缓存。
+        callbacks_directory::list_directory(&context, "\\Photos", None).unwrap();
+        assert!(context
+            .attr_cache
+            .get("/sdcard/Photos/IMG_002.JPG")
+            .is_some());
+        let opened = callbacks_io::create_or_open_file(
+            &context,
+            "\\PHOTOS\\img_002.jpg",
+            open_rw,
+            false,
+            false,
+            1,
+        )
+        .unwrap();
+        callbacks_lifecycle::check_delete_file(
+            &context,
+            opened.handle,
+            "\\PHOTOS\\img_002.jpg",
+            true,
+        )
+        .unwrap();
+        callbacks_lifecycle::cleanup(&context, opened.handle, true, false).unwrap();
+        callbacks_lifecycle::close_file(&context, opened.handle).unwrap();
+        assert!(context
+            .attr_cache
+            .get("/sdcard/Photos/IMG_002.JPG")
+            .is_none());
+        assert_eq!(
+            callbacks_metadata::file_information(&context, "\\Photos\\IMG_002.JPG")
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn mutating_write_invalidates_attr_cache_on_error_and_concurrent_close() {
+        use std::sync::{Condvar, Mutex};
+        use std::time::Duration;
+
+        struct Gate {
+            state: Mutex<(bool, bool)>,
+            cv: Condvar,
+        }
+
+        impl Gate {
+            fn new() -> Arc<Self> {
+                Arc::new(Self {
+                    state: Mutex::new((false, false)),
+                    cv: Condvar::new(),
+                })
+            }
+
+            fn enter_and_wait(&self) {
+                let mut guard = self.state.lock().unwrap();
+                guard.0 = true;
+                self.cv.notify_all();
+                while !guard.1 {
+                    guard = self.cv.wait(guard).unwrap();
+                }
+            }
+
+            fn wait_entered(&self) {
+                let mut guard = self.state.lock().unwrap();
+                let timeout = Duration::from_secs(5);
+                while !guard.0 {
+                    let (next, res) = self.cv.wait_timeout(guard, timeout).unwrap();
+                    guard = next;
+                    assert!(!res.timed_out(), "等待写入进入临界区超时");
+                }
+            }
+
+            fn release(&self) {
+                let mut guard = self.state.lock().unwrap();
+                guard.1 = true;
+                self.cv.notify_all();
+            }
+        }
+
+        struct ControlledWriteFile {
+            inner: Box<dyn RemoteFsFile>,
+            fail_write: bool,
+            write_gate: Option<Arc<Gate>>,
+        }
+
+        impl RemoteFsFile for ControlledWriteFile {
+            fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+                self.inner.read_at(offset, buf)
+            }
+
+            fn write_at(&mut self, offset: u64, data: &[u8]) -> io::Result<usize> {
+                if let Some(gate) = self.write_gate.take() {
+                    gate.enter_and_wait();
+                }
+                if self.fail_write {
+                    return Err(io::Error::other("模拟远端写入失败"));
+                }
+                self.inner.write_at(offset, data)
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                self.inner.flush()
+            }
+
+            fn len(&self) -> io::Result<u64> {
+                self.inner.len()
+            }
+
+            fn set_len(&mut self, size: u64) -> io::Result<()> {
+                self.inner.set_len(size)
+            }
+
+            fn mark_delete_on_close(&mut self) -> io::Result<()> {
+                self.inner.mark_delete_on_close()
+            }
+        }
+
+        struct ControlledWriteBackend {
+            inner: LocalMountBackend,
+            fail_path: String,
+            gate_path: String,
+            write_gate: Mutex<Option<Arc<Gate>>>,
+        }
+
+        impl RemoteFsBackend for ControlledWriteBackend {
+            fn stat(&self, path: &str) -> io::Result<RemoteFsMetadata> {
+                self.inner.stat(path)
+            }
+
+            fn list_directory(&self, path: &str) -> io::Result<Vec<RemoteFsMetadata>> {
+                self.inner.list_directory(path)
+            }
+
+            fn open(
+                &self,
+                path: &str,
+                options: RemoteFsOpenOptions,
+            ) -> io::Result<Box<dyn RemoteFsFile>> {
+                let file = self.inner.open(path, options)?;
+                let write_gate = if path == self.gate_path {
+                    self.write_gate.lock().unwrap().take()
+                } else {
+                    None
+                };
+                Ok(Box::new(ControlledWriteFile {
+                    inner: file,
+                    fail_write: path == self.fail_path,
+                    write_gate,
+                }))
+            }
+
+            fn create_directory(&self, path: &str) -> io::Result<()> {
+                self.inner.create_directory(path)
+            }
+
+            fn delete(&self, path: &str, is_dir: bool) -> io::Result<()> {
+                self.inner.delete(path, is_dir)
+            }
+
+            fn rename(&self, from: &str, to: &str, replace_existing: bool) -> io::Result<()> {
+                self.inner.rename(from, to, replace_existing)
+            }
+
+            fn disk_space(&self) -> io::Result<RemoteFsDiskSpace> {
+                self.inner.disk_space()
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("err.txt"), b"old").unwrap();
+        fs::write(root.path().join("race.txt"), b"old").unwrap();
+
+        let gate = Gate::new();
+        let backend = Arc::new(ControlledWriteBackend {
+            inner: LocalMountBackend::new(root.path()),
+            fail_path: "/sdcard/err.txt".into(),
+            gate_path: "/sdcard/race.txt".into(),
+            write_gate: Mutex::new(Some(Arc::clone(&gate))),
+        });
+        let context = DokanContext::new(backend, 1);
+        let open_rw = RemoteFsOpenOptions {
+            read: true,
+            write: true,
+            create: false,
+            create_new: false,
+            truncate: false,
+            delete_on_close: false,
+        };
+
+        // 1. 远端 write_at 返回错误时，仍必须失效对应路径的属性缓存。
+        callbacks_directory::list_directory(&context, "\\", None).unwrap();
+        assert!(context.attr_cache.get("/sdcard/err.txt").is_some());
+        let err_handle =
+            callbacks_io::create_or_open_file(&context, "\\err.txt", open_rw, false, false, 1)
+                .unwrap();
+        assert!(callbacks_io::write_file(&context, err_handle.handle, 0, false, b"new").is_err());
+        assert!(context.attr_cache.get("/sdcard/err.txt").is_none());
+        callbacks_lifecycle::close_file(&context, err_handle.handle).unwrap();
+
+        // 2. write_file 执行期间并发 close_file 摘除句柄，write_file 完成后仍须失效对应路径缓存。
+        callbacks_directory::list_directory(&context, "\\", None).unwrap();
+        assert!(context.attr_cache.get("/sdcard/race.txt").is_some());
+        let race_handle =
+            callbacks_io::create_or_open_file(&context, "\\race.txt", open_rw, false, false, 1)
+                .unwrap();
+
+        let ctx_writer = Arc::clone(&context);
+        let writer = std::thread::spawn(move || {
+            callbacks_io::write_file(&ctx_writer, race_handle.handle, 0, false, b"updated")
+        });
+        gate.wait_entered();
+
+        let ctx_closer = Arc::clone(&context);
+        let closer = std::thread::spawn(move || {
+            callbacks_lifecycle::close_file(&ctx_closer, race_handle.handle).unwrap();
+        });
+
+        // 等待 close_file 从句柄表摘除记录（此时 close_file 正在等待单句柄文件锁）。
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while context.handles.path_of(race_handle.handle).is_some() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+
+        gate.release();
+        assert_eq!(writer.join().unwrap().unwrap(), 7);
+        closer.join().unwrap();
+        assert!(context.attr_cache.get("/sdcard/race.txt").is_none());
     }
 }
