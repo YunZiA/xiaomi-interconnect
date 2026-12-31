@@ -21,7 +21,7 @@ pub(super) fn action_capabilities(snapshot: &AppSnapshot, device: &DeviceInfo) -
 }
 
 /// 统一判定指定设备当前是否允许展示跨端解锁入口：
-/// 要求设备在线、对端支持手机解锁、投屏业务可用，且投屏归属身份支持跨端解锁（仅小米电脑与 MacBook）。
+/// 要求设备在线、对端支持手机解锁、投屏业务可用，且投屏归属身份支持跨端解锁（MacBook、小米平板与小米电脑，排除其他电脑）。
 pub(super) fn can_unlock_phone(
     snapshot: &AppSnapshot,
     device: &DeviceInfo,

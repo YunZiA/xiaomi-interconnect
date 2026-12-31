@@ -388,7 +388,9 @@ pub fn run_mirror_window_process(endpoint: &str, data_dir: &Path) {
             initial_aspect,
             audio_enabled,
             corner_radii_cfg,
-            is_subscreen,
+            phone_locked,
+            unlock_in_progress,
+            focus_generation,
         }))) => {
             init_telemetry::log_stage_ok(MirrorInitStage::InitRecv, t_init.elapsed());
             (
@@ -398,7 +400,9 @@ pub fn run_mirror_window_process(endpoint: &str, data_dir: &Path) {
                 initial_aspect,
                 audio_enabled,
                 corner_radii_cfg,
-                is_subscreen,
+                phone_locked,
+                unlock_in_progress,
+                focus_generation,
             )
         }
         Ok(other) => {
@@ -422,8 +426,17 @@ pub fn run_mirror_window_process(endpoint: &str, data_dir: &Path) {
     };
     let _ = ipc_reader.set_read_timeout(None);
 
-    let (title, source_ip, codec, initial_aspect, audio_enabled, corner_radii_cfg, is_subscreen) =
-        init;
+    let (
+        title,
+        source_ip,
+        codec,
+        initial_aspect,
+        audio_enabled,
+        corner_radii_cfg,
+        phone_locked,
+        unlock_in_progress,
+        focus_generation,
+    ) = init;
     let t_dec = Instant::now();
     let Some(mut decoder) = MirrorVideoDecoder::new(codec) else {
         let reason = format!("初始化视频解码器失败: {codec:?}");
@@ -447,7 +460,9 @@ pub fn run_mirror_window_process(endpoint: &str, data_dir: &Path) {
             aspect: initial_aspect,
             audio_enabled,
             corner_radii_cfg,
-            is_subscreen,
+            phone_locked,
+            unlock_in_progress,
+            focus_generation,
         },
         event_tx.clone(),
     );
@@ -497,13 +512,17 @@ pub fn run_mirror_window_process(endpoint: &str, data_dir: &Path) {
                         aspect,
                         audio_enabled,
                         corner_radii_cfg,
-                        is_subscreen,
+                        phone_locked,
+                        unlock_in_progress,
+                        focus_generation,
                     }))) => {
                         reader_bridge.update_display_state(
                             aspect,
                             audio_enabled,
                             corner_radii_cfg,
-                            is_subscreen,
+                            phone_locked,
+                            unlock_in_progress,
+                            focus_generation,
                         );
                         reader_mailbox.notify_waiters();
                     }

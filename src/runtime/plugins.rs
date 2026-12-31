@@ -228,6 +228,7 @@ impl PluginHost {
             local_device_id.clone(),
             local_caps.device_name.clone(),
         ));
+        mirror_cast.set_local_device_mode(mode);
         {
             let cast_for_ready = Arc::clone(&cast);
             let mirror_cast_for_ip = Arc::clone(&mirror_cast);

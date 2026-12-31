@@ -90,8 +90,16 @@ impl MirrorInputHandler {
         if chrome_visible {
             let slide = (1.0 - self.chrome_anim) * bar * 0.58;
             let shell_y = if y < top { y - slide } else { y + slide };
-            let chrome_hit = Self::hit_test_chrome_with_rect(x, shell_y, win_w, win_h, rect, 0.0);
-            if matches!(chrome_hit, 10..=12 | 20..=22) {
+            let chrome_hit = Self::hit_test_chrome_with_rect(
+                x,
+                shell_y,
+                win_w,
+                win_h,
+                rect,
+                0.0,
+                self.control.phone_locked(),
+            );
+            if matches!(chrome_hit, 10..=12 | 20..=23) {
                 return Win32ResizeHit::Client;
             }
         }
@@ -176,7 +184,15 @@ impl MirrorInputHandler {
         if !inside_round_rect(x - x0, shell_y - y0, w, h, radius) {
             return 30;
         }
-        Self::hit_test_chrome_with_rect(x, shell_y, win_w, win_h, rect, 0.0)
+        Self::hit_test_chrome_with_rect(
+            x,
+            shell_y,
+            win_w,
+            win_h,
+            rect,
+            0.0,
+            self.control.phone_locked(),
+        )
     }
 }
 
@@ -234,7 +250,7 @@ mod tests {
             let [w, h] = size;
             let rect = video_rect_for_window(size, 9.0 / 20.0, 0.0);
             let bar = chrome_bar_height_for_window(h);
-            let scale = toolbar_scale(w, bar, rect);
+            let scale = toolbar_scale(w, bar, rect, false);
             let left = rect[0] - 2.0;
             let right = w - left;
             let y = (rect[1] - bar + bar * 0.52).round();

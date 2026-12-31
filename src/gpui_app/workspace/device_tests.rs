@@ -579,7 +579,7 @@ fn device_types_gate_hub_toolbar_and_detail_actions(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn xiaomi_pad_keeps_mirror_but_hides_phone_unlock_actions(cx: &mut TestAppContext) {
+fn xiaomi_pad_keeps_mirror_and_shows_phone_unlock_actions(cx: &mut TestAppContext) {
     use crate::application_api::DeviceMode;
 
     let backend = TestBackend::new();
@@ -597,14 +597,14 @@ fn xiaomi_pad_keeps_mirror_but_hides_phone_unlock_actions(cx: &mut TestAppContex
     cx.simulate_resize(crate::gpui_app::workspace_window_sizes(true).1);
     cx.run_until_parked();
     assert!(cx.debug_bounds("device-mirror-0").is_some());
-    assert!(cx.debug_bounds("device-unlock-0").is_none());
+    assert!(cx.debug_bounds("device-unlock-0").is_some());
 
     workspace.update(cx, |root, cx| {
         root.on_page_event(PageEvent::OpenDeviceDetail("example-phone".into()), cx);
     });
     cx.run_until_parked();
     assert!(cx.debug_bounds("dev-detail-mirror-btn").is_some());
-    assert!(cx.debug_bounds("dev-detail-unlock-btn").is_none());
+    assert!(cx.debug_bounds("dev-detail-unlock-btn").is_some());
 }
 
 #[gpui::test]

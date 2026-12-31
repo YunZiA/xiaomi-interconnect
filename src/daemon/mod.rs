@@ -181,6 +181,12 @@ fn run_daemon(
             return;
         }
     };
+    {
+        let server = Arc::clone(&ipc_server);
+        runtime.set_mirror_unlock_guard_sink(Arc::new(move |active| {
+            server.broadcast_mirror_unlock_guard(active);
+        }));
+    }
 
     #[cfg(unix)]
     let compat_state = single_instance::bind_compat_ui_socket(&data_dir).map(|(listener, guard)| {

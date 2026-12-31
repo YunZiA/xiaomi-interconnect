@@ -111,6 +111,9 @@ impl Runtime {
         let relay = |b| enabled(config, b) && plan.owner(primary, b).is_some();
         host.notify_trans.set_relay_enabled(relay(Business::Notification));
         host.set_mirror_ownership(relay(Business::Mirror), owns(Business::Mirror));
+        host.mirror_cast.set_local_device_mode(
+            plan.owner(primary, Business::Mirror).unwrap_or(primary),
+        );
         let additional = self.identities.active_engines();
         for &(business, name) in SERVICES {
             let active = enabled(config, business);

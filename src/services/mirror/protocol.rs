@@ -1,7 +1,8 @@
 //! 小米妙享投屏控制协议及会话服务入口；线路模型、编解码和方向性分发分别组织。
+use crate::host::device_profile::DeviceMode;
 use crate::host::lock_policy::{CacheMutex, CriticalMutex, CriticalRwLock, LatchMutex};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
@@ -70,6 +71,13 @@ pub(crate) enum UnlockWaitOutcome {
     TimedOut,
 }
 
+/// 单次投屏触发跨端解锁的独占槽位，按规范化对端键集合去重并记录本机认证是否已触发回焦。
+#[derive(Clone, Debug)]
+struct MirrorUnlockSlot {
+    keys: std::collections::HashSet<String>,
+    local_auth_focus_requested: bool,
+}
+
 pub(crate) const UNLOCK_CODE_UNSUPPORTED: i32 = -1001;
 pub(crate) const UNLOCK_CODE_NOT_READY: i32 = -1002;
 pub(crate) const UNLOCK_CODE_ROUTE_FAILED: i32 = -1003;
@@ -77,7 +85,7 @@ pub(crate) const UNLOCK_CODE_ROUTE_FAILED: i32 = -1003;
 /// `com.xiaomi.mirror:cast` 业务通道服务处理器（对应 `p194y3/AbstractC1055j.java` 与 `CommonMessageHandler.java`）。
 pub struct MirrorCastChannelService {
     local_device_id: LatchMutex<String>,
-    macbook_sink: AtomicBool,
+    local_device_mode: AtomicU32,
     local_device_name: LatchMutex<String>,
     default_sink_width: u32,
     default_sink_height: u32,
@@ -94,19 +102,26 @@ pub struct MirrorCastChannelService {
     /// 仅由桌面端显式解锁入口创建的跨端认证请求。普通投屏状态查询不创建该记录。
     unlock_requests: CriticalMutex<HashMap<String, UnlockRequest>>,
     unlock_revision: (Mutex<u64>, std::sync::Condvar),
+    /// 桌面端主动发起投屏后短时武装的一次性锁屏自动解锁窗口（`peer_key -> deadline`）。
+    auto_unlock_armed_until: LatchMutex<HashMap<String, std::time::Instant>>,
+    /// 当前正由投屏流程（自动锁屏解锁或投屏窗小锁按钮）发起解锁的对端槽位表，
+    /// 按单调令牌隔离各次解锁生命周期，供本机验证起止点通知主窗口保序守卫与投屏窗回焦。
+    next_mirror_unlock_token: AtomicU64,
+    mirror_unlock_peers: LatchMutex<HashMap<u64, MirrorUnlockSlot>>,
     outbound: LatchMutex<VecDeque<Vec<u8>>>,
     /// 按设备标识或对端 IP 隔离的反向控制与投屏信令出站队列，防止多设备并发投屏时控制包串流。
     outbound_by_peer: LatchMutex<HashMap<String, VecDeque<Vec<u8>>>>,
     on_screen_ready: LatchMutex<Option<MirrorScreenReadyCallback>>,
     on_screen_resize: LatchMutex<Option<MirrorScreenResizeCallback>>,
     on_screen_closed: LatchMutex<Option<MirrorScreenClosedCallback>>,
+    on_unlock_requested: LatchMutex<Option<MirrorUnlockRequestCallback>>,
 }
 
 impl MirrorCastChannelService {
     pub fn new(local_device_id: impl Into<String>, local_device_name: impl Into<String>) -> Self {
         Self {
             local_device_id: LatchMutex::new(local_device_id.into()),
-            macbook_sink: AtomicBool::new(false),
+            local_device_mode: AtomicU32::new(DeviceMode::XiaomiPc.device_type()),
             local_device_name: LatchMutex::new(local_device_name.into()),
             default_sink_width: 1920,
             default_sink_height: 1080,
@@ -121,25 +136,54 @@ impl MirrorCastChannelService {
             recent_apps_aliases: CacheMutex::new_default("最近应用设备别名缓存"),
             unlock_requests: CriticalMutex::new(HashMap::new(), "跨端解锁请求表"),
             unlock_revision: (Mutex::new(0), std::sync::Condvar::new()),
+            auto_unlock_armed_until: LatchMutex::new(HashMap::new()),
+            next_mirror_unlock_token: AtomicU64::new(1),
+            mirror_unlock_peers: LatchMutex::new(HashMap::new()),
             outbound: LatchMutex::new(VecDeque::new()),
             outbound_by_peer: LatchMutex::new(HashMap::new()),
             on_screen_ready: LatchMutex::new(None),
             on_screen_resize: LatchMutex::new(None),
             on_screen_closed: LatchMutex::new(None),
+            on_unlock_requested: LatchMutex::new(None),
         }
     }
 
+    /// 读取当前投屏通道绑定的本机设备身份（单一事实源）。
+    pub(crate) fn local_device_mode(&self) -> DeviceMode {
+        DeviceMode::from_device_type(self.local_device_mode.load(Ordering::Acquire))
+            .unwrap_or(DeviceMode::XiaomiPc)
+    }
+
+    /// 同步当前投屏通道绑定的本机设备身份。
+    pub(crate) fn set_local_device_mode(&self, mode: DeviceMode) {
+        self.local_device_mode
+            .store(mode.device_type(), Ordering::Release);
+    }
+
+    /// 当前投屏通道是否运行在 MacBook 身份下。
+    pub(crate) fn is_macbook_sink(&self) -> bool {
+        self.local_device_mode() == DeviceMode::MacBook
+    }
+
+    /// 仅在小米电脑身份（类型 4）下放行手机端返回的纯 `compatibility == 4`（`remote not tested`），
+    /// `MacBook` 与 `XiaomiPad` 保持严格 `compatibility == 0` 校验。
+    pub(crate) fn allows_remote_untested_unlock_compatibility(&self) -> bool {
+        self.local_device_mode() == DeviceMode::XiaomiPc
+    }
+
     /// 仅在旧代次结束后更换对外标识，投屏协议的接收端角色保持不变。
-    pub(crate) fn replace_local_identity(&self, id: &str, macbook: bool) {
+    pub(crate) fn replace_local_identity(&self, id: &str, mode: DeviceMode) {
         self.clear_sessions();
         self.peer_ips.lock().clear();
         self.recent_apps_peer_services.lock().clear();
         self.recent_apps_aliases.lock().clear();
         self.unlock_requests.teardown(|requests| requests.clear());
+        self.auto_unlock_armed_until.with(|armed| armed.clear());
+        self.mirror_unlock_peers.with(|peers| peers.clear());
         self.outbound.with(|q| q.clear());
         self.outbound_by_peer.with(|q| q.clear());
         self.local_device_id.with(|local| *local = id.to_owned());
-        self.macbook_sink.store(macbook, Ordering::Release);
+        self.set_local_device_mode(mode);
     }
 
     /// 热更新本地设备名称（供设置页改名后同步到投屏握手）。
@@ -151,10 +195,10 @@ impl MirrorCastChannelService {
     }
 
     fn current_local_device_name(&self) -> String {
-        let fallback = if self.macbook_sink.load(Ordering::Acquire) {
-            "MacBook"
-        } else {
-            "Xiaomi PC"
+        let fallback = match self.local_device_mode() {
+            DeviceMode::MacBook => "MacBook",
+            DeviceMode::XiaomiPad => "Xiaomi Pad",
+            DeviceMode::XiaomiPc | DeviceMode::OtherPc => "Xiaomi PC",
         };
         let name = self.local_device_name.with(|s| s.trim().to_owned());
         // 手机端会把缺失的可信设备名称直接格式化成 `null`。拒绝同样的占位值，
@@ -325,6 +369,262 @@ impl MirrorCastChannelService {
 
     pub fn set_screen_closed_callback(&self, cb: MirrorScreenClosedCallback) {
         self.on_screen_closed.with(|slot| *slot = Some(cb));
+    }
+
+    pub fn set_unlock_request_callback(&self, cb: MirrorUnlockRequestCallback) {
+        self.on_unlock_requested.with(|slot| *slot = Some(cb));
+    }
+
+    /// 通过已注册的非阻塞回调请求后台发起跨端解锁（自动锁屏投屏或投屏窗口快捷按钮共用）。
+    pub fn trigger_unlock(&self, peer_id: &str, source: &'static str) {
+        if let Some(cb) = self.on_unlock_requested.with(|slot| slot.clone()) {
+            cb(peer_id, source);
+        }
+    }
+
+    /// 桌面端主动发起投屏后短时武装一次自动解锁（15 秒 TTL）。
+    /// 若当前已存在存活信令租约且手机已处于锁屏态，则立即消费本次武装并异步触发解锁。
+    pub(crate) fn arm_auto_unlock(&self, peer_id: &str) {
+        if !self.local_device_mode().supports_phone_unlock() {
+            return;
+        }
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        if key.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let deadline = now + std::time::Duration::from_secs(15);
+        self.auto_unlock_armed_until.with(|armed| {
+            armed.retain(|_, until| *until > now);
+            armed.insert(key, deadline);
+        });
+        if self.is_phone_keyguard_locked_for(peer_id) && self.consume_auto_unlock(peer_id) {
+            self.trigger_unlock(peer_id, "auto_lockscreen_mirror");
+        }
+    }
+
+    /// 解除指定设备的锁屏自动解锁武装（例如手机起屏时已解锁、解锁完成或会话关闭）。
+    pub(crate) fn disarm_auto_unlock(&self, peer_id: &str) {
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        if key.is_empty() {
+            return;
+        }
+        self.auto_unlock_armed_until.with(|armed| {
+            armed.remove(&key);
+        });
+    }
+
+    /// 原子消费一次仍在有效期内的锁屏自动解锁武装；仅当返回 `true` 时才应自动发起解锁。
+    pub(crate) fn consume_auto_unlock(&self, peer_id: &str) -> bool {
+        if !self.local_device_mode().supports_phone_unlock() {
+            return false;
+        }
+        let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+        if key.is_empty() {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        self.auto_unlock_armed_until.with(|armed| {
+            armed.retain(|_, until| *until > now);
+            armed.remove(&key).is_some_and(|until| until > now)
+        })
+    }
+
+    /// 查询指定设备在当前存活投屏会话中是否处于锁屏态（`KEYGUARD_LOCK == true`）。
+    pub fn is_phone_keyguard_locked_for(&self, target: &str) -> bool {
+        let keys = self.candidate_keys_for(target);
+        let Ok(sessions) = self.sessions.read() else {
+            return false;
+        };
+        if keys.is_empty() {
+            if sessions.len() == 1 {
+                if let Some(sess) = sessions.values().next() {
+                    return sess.signaling_lease_is_live() && sess.keyguard_locked;
+                }
+            }
+            return false;
+        }
+        sessions.values().any(|sess| {
+            sess.signaling_lease_is_live()
+                && sess.keyguard_locked
+                && keys.iter().any(|k| {
+                    sess.peer_id.eq_ignore_ascii_case(k)
+                        || sess
+                            .peer_ip
+                            .as_deref()
+                            .is_some_and(|ip| ip.eq_ignore_ascii_case(k))
+                })
+        })
+    }
+
+    /// 当前投屏窗口是否应展示快捷解锁按钮（本机身份支持跨端解锁且手机处于锁屏态）。
+    pub fn can_quick_unlock_for(&self, target: &str) -> bool {
+        self.local_device_mode().supports_phone_unlock()
+            && self.is_phone_keyguard_locked_for(target)
+    }
+
+    /// 查询指定设备是否存在进行中的跨端解锁请求（支持设备 ID 或对端 IP 查询）。
+    pub fn is_unlock_in_progress_for(&self, target: &str) -> bool {
+        let keys = self.candidate_keys_for(target);
+        let Ok(requests) = self.unlock_requests.lock() else {
+            return false;
+        };
+        if keys.is_empty() {
+            return requests
+                .values()
+                .any(|request| !matches!(request.phase, UnlockPhase::Completed(_)));
+        }
+        keys.iter().any(|k| {
+            let canonical = crate::continuity::netbus::peer::canonical_peer_key(k);
+            requests
+                .get(&canonical)
+                .is_some_and(|request| !matches!(request.phase, UnlockPhase::Completed(_)))
+        })
+    }
+
+    /// 递增指定设备投屏窗口的焦点恢复代次，用于 macOS Touch ID 认证结束后收回投屏窗前台焦点。
+    pub(crate) fn request_window_focus_for(&self, target: &str) {
+        let keys = self.candidate_keys_for(target);
+        let mut updated = false;
+        if let Ok(mut sessions) = self.sessions.write() {
+            if keys.is_empty() {
+                if sessions.len() == 1 {
+                    if let Some(sess) = sessions.values_mut().next() {
+                        sess.focus_generation = sess.focus_generation.wrapping_add(1).max(1);
+                        updated = true;
+                    }
+                }
+            } else {
+                for sess in sessions.values_mut() {
+                    if keys.iter().any(|k| {
+                        sess.peer_id.eq_ignore_ascii_case(k)
+                            || sess
+                                .peer_ip
+                                .as_deref()
+                                .is_some_and(|ip| ip.eq_ignore_ascii_case(k))
+                    }) {
+                        sess.focus_generation = sess.focus_generation.wrapping_add(1).max(1);
+                        updated = true;
+                    }
+                }
+            }
+        }
+        if updated {
+            self.notify_display_change();
+        }
+    }
+
+    /// 收集指定目标关联的全部非空规范化对端键（在 `mirror_unlock_peers` 锁外解析）。
+    fn mirror_unlock_canonical_keys(&self, target: &str) -> std::collections::HashSet<String> {
+        let mut set = std::collections::HashSet::new();
+        let canonical = crate::continuity::netbus::peer::canonical_peer_key(target);
+        if !canonical.is_empty() {
+            set.insert(canonical);
+        }
+        for k in self.candidate_keys_for(target) {
+            let c = crate::continuity::netbus::peer::canonical_peer_key(&k);
+            if !c.is_empty() {
+                set.insert(c);
+            }
+        }
+        set
+    }
+
+    /// 原子预约一次投屏触发的跨端解锁槽位；若该设备已有进行中的解锁或槽位冲突则返回 `None`。
+    pub(crate) fn try_begin_mirror_unlock(&self, target: &str) -> Option<u64> {
+        if self.is_unlock_in_progress_for(target) {
+            return None;
+        }
+        let keys = self.mirror_unlock_canonical_keys(target);
+        if keys.is_empty() {
+            return None;
+        }
+        self.mirror_unlock_peers.with(|slots| {
+            if slots.values().any(|slot| !slot.keys.is_disjoint(&keys)) {
+                return None;
+            }
+            let token = self.next_mirror_unlock_token.fetch_add(1, Ordering::Relaxed);
+            slots.insert(
+                token,
+                MirrorUnlockSlot {
+                    keys,
+                    local_auth_focus_requested: false,
+                },
+            );
+            Some(token)
+        })
+    }
+
+    /// 释放指定令牌对应的投屏解锁槽位，不影响其他设备或后续新槽位。
+    pub(crate) fn end_mirror_unlock(&self, token: u64) {
+        self.mirror_unlock_peers.with(|slots| {
+            slots.remove(&token);
+        });
+    }
+
+    /// 判断指定设备当前是否正由投屏流程发起跨端解锁。
+    pub(crate) fn is_mirror_unlock_active(&self, target: &str) -> bool {
+        let keys = self.mirror_unlock_canonical_keys(target);
+        if keys.is_empty() {
+            return false;
+        }
+        self.mirror_unlock_peers
+            .with(|slots| slots.values().any(|slot| !slot.keys.is_disjoint(&keys)))
+    }
+
+    /// 标记匹配该设备的活跃投屏解锁槽位已在本机验证结束时触发过回焦，避免结果返回后二次递增代次。
+    pub(crate) fn mark_mirror_unlock_focus_requested(&self, target: &str) -> bool {
+        let keys = self.mirror_unlock_canonical_keys(target);
+        if keys.is_empty() {
+            return false;
+        }
+        self.mirror_unlock_peers.with(|slots| {
+            let mut matched = false;
+            for slot in slots.values_mut() {
+                if !slot.keys.is_disjoint(&keys) {
+                    slot.local_auth_focus_requested = true;
+                    matched = true;
+                }
+            }
+            matched
+        })
+    }
+
+    /// 查询指定投屏解锁槽位是否已由本机验证回调触发过投屏窗回焦。
+    pub(crate) fn was_mirror_unlock_focus_requested(&self, token: u64) -> bool {
+        self.mirror_unlock_peers
+            .with(|slots| slots.get(&token).is_some_and(|s| s.local_auth_focus_requested))
+    }
+
+    /// 查询指定设备当前投屏窗口的焦点恢复代次（`0` 表示尚未触发恢复请求）。
+    pub(crate) fn window_focus_generation_for(&self, target: &str) -> u64 {
+        let keys = self.candidate_keys_for(target);
+        let Ok(sessions) = self.sessions.read() else {
+            return 0;
+        };
+        if keys.is_empty() {
+            if sessions.len() == 1 {
+                return sessions
+                    .values()
+                    .next()
+                    .map_or(0, |sess| sess.focus_generation);
+            }
+            return 0;
+        }
+        sessions
+            .values()
+            .filter(|sess| {
+                keys.iter().any(|k| {
+                    sess.peer_id.eq_ignore_ascii_case(k)
+                        || sess
+                            .peer_ip
+                            .as_deref()
+                            .is_some_and(|ip| ip.eq_ignore_ascii_case(k))
+                })
+            })
+            .map(|sess| sess.focus_generation)
+            .max()
+            .unwrap_or(0)
     }
 
     /// 装配时注册一次，收到手机 `ProtoRecentApps` 响应并释放内部锁后回调（用于落盘图标与通知 UI）。
@@ -1003,7 +1303,7 @@ impl MirrorCastChannelService {
     /// 仅非 MacBook 接收端、绑定存活认证信令租约、非 `uses_window_auth`，
     /// 且为主屏（`screen_id == 0`）或已关联本租约已提交应用请求的子屏（`authorized_app_relay`）时允许。
     pub(crate) fn allows_pc_endpoint_rtsp_auth(&self, initial: &MirrorScreenDisplayConfig) -> bool {
-        !self.macbook_sink.load(Ordering::Acquire)
+        !self.is_macbook_sink()
             && (initial.screen_id == 0 || initial.authorized_app_relay)
             && !initial.uses_window_auth
             && initial.signaling_lease.is_some()
@@ -1055,6 +1355,8 @@ impl MirrorCastChannelService {
             }
             sessions.clear();
         });
+        self.auto_unlock_armed_until.with(|armed| armed.clear());
+        self.mirror_unlock_peers.with(|peers| peers.clear());
         if let Ok(mut requests) = self.unlock_requests.lock() {
             for request in requests.values_mut() {
                 if !matches!(request.phase, UnlockPhase::Completed(_)) {
@@ -1079,6 +1381,7 @@ impl MirrorCastChannelService {
             }
         }
         if closed {
+            self.disarm_auto_unlock(peer);
             self.complete_unlock_request(peer, UNLOCK_CODE_ROUTE_FAILED);
             self.notify_display_change();
         }
@@ -1156,6 +1459,8 @@ impl MirrorCastChannelService {
                 session.cancel_queued_auth_replies();
             }
             drop(sessions);
+            self.disarm_auto_unlock(&key);
+            self.disarm_auto_unlock(target);
             self.complete_unlock_request(&key, UNLOCK_CODE_ROUTE_FAILED);
             if !key.eq_ignore_ascii_case(target) {
                 self.complete_unlock_request(target, UNLOCK_CODE_ROUTE_FAILED);
@@ -1180,8 +1485,10 @@ impl MirrorCastChannelService {
         });
         drop(sessions);
         for key in &removed_keys {
+            self.disarm_auto_unlock(key);
             self.complete_unlock_request(key, UNLOCK_CODE_ROUTE_FAILED);
         }
+        self.disarm_auto_unlock(target);
         self.complete_unlock_request(target, UNLOCK_CODE_ROUTE_FAILED);
         self.notify_display_change();
     }
@@ -1266,6 +1573,44 @@ impl MirrorCastChannelService {
                     .or_else(|| s.screens.values().next())
                     .cloned()
             });
+        }
+        None
+    }
+
+    /// 查询指定设备主屏上报的非零物理圆角及参考尺寸，供同设备未单独上报圆角的子屏继承。
+    /// 指定 `peer_id` 时严格按该设备查询，避免多设备场景跨机误继承。
+    pub fn device_corner_radii(
+        &self,
+        peer_id: Option<&str>,
+        target: &str,
+    ) -> Option<(u32, u32, ScreenCornerRect)> {
+        if let Some(pid) = peer_id {
+            let sessions = self.sessions.read().ok()?;
+            return sessions
+                .get(pid)
+                .and_then(MirrorCastPeerSession::inherited_corner_radii);
+        }
+        // 在获取 `sessions` 读锁前先解析候选键，避免同线程重入读锁以及与 `set_peer_ip` 产生锁序反转。
+        let keys = self.candidate_keys_for(target);
+        let sessions = self.sessions.read().ok()?;
+        for sess in sessions.values() {
+            let matched = keys.iter().any(|k| {
+                sess.peer_id.eq_ignore_ascii_case(k)
+                    || sess
+                        .peer_ip
+                        .as_deref()
+                        .is_some_and(|ip| ip.eq_ignore_ascii_case(k))
+            });
+            if matched {
+                if let Some(radii) = sess.inherited_corner_radii() {
+                    return Some(radii);
+                }
+            }
+        }
+        if keys.is_empty() || sessions.len() == 1 {
+            return sessions
+                .values()
+                .find_map(MirrorCastPeerSession::inherited_corner_radii);
         }
         None
     }
@@ -1898,6 +2243,126 @@ mod tests {
             MirrorCastMessage::decode(&auth[0]).unwrap(),
             MirrorCastMessage::Trust(ProtoTrust { message_type: 4, auth_action: Some(_), .. })
         ));
+    }
+
+    #[test]
+    fn explicit_unlock_compatibility_4_allowed_only_for_xiaomi_pc() {
+        let make_status = |session_id, compatibility, bind_status| {
+            MirrorCastMessage::Trust(ProtoTrust {
+                message_type: 1,
+                session_id,
+                status_action: None,
+                status_event: Some(ProtoStatusEvent {
+                    code: 0,
+                    local_keyguard_status: 0,
+                    remote_keyguard_status: 0,
+                    auth: Some(ProtoAuthStatus {
+                        features: vec![1],
+                        support_version: 2,
+                        compatibility,
+                        enable_status: 1,
+                        bind_status,
+                        local_risk: 0,
+                        remote_risk: 0,
+                        methods: vec![ProtoAuthMethod { method: 4, strength: 2 }],
+                        support_unbind: 0,
+                        remote_finger_locked: false,
+                    }),
+                    password: None,
+                }),
+                bind_action: None,
+                bind_event: None,
+                auth_action: None,
+                auth_event: None,
+                verify_action: None,
+                verify_event: None,
+            })
+        };
+
+        // 1. XiaomiPc 下纯 compatibility=4（remote not tested）允许继续绑定与认证。
+        let pc_bind = MirrorCastChannelService::new("PC_DEV_01", "Fixture PC");
+        pc_bind.set_local_device_mode(DeviceMode::XiaomiPc);
+        assert!(pc_bind.begin_unlock_request("PEER_PC_BIND", 310));
+        assert!(pc_bind.mark_unlock_status_sent("PEER_PC_BIND"));
+        pc_bind
+            .handle_message("PEER_PC_BIND", make_status(311, 4, 1))
+            .unwrap();
+        let bind_out = pc_bind.drain_outbound_for("PEER_PC_BIND");
+        assert_eq!(bind_out.len(), 1);
+        assert!(matches!(
+            MirrorCastMessage::decode(&bind_out[0]).unwrap(),
+            MirrorCastMessage::Trust(ProtoTrust {
+                message_type: 2,
+                bind_action: Some(_),
+                ..
+            })
+        ));
+
+        let pc_auth = MirrorCastChannelService::new("PC_DEV_01", "Fixture PC");
+        pc_auth.set_local_device_mode(DeviceMode::XiaomiPc);
+        assert!(pc_auth.begin_unlock_request("PEER_PC_AUTH", 320));
+        assert!(pc_auth.mark_unlock_status_sent("PEER_PC_AUTH"));
+        pc_auth
+            .handle_message("PEER_PC_AUTH", make_status(321, 4, 0))
+            .unwrap();
+        let auth_out = pc_auth.drain_outbound_for("PEER_PC_AUTH");
+        assert_eq!(auth_out.len(), 1);
+        assert!(matches!(
+            MirrorCastMessage::decode(&auth_out[0]).unwrap(),
+            MirrorCastMessage::Trust(ProtoTrust {
+                message_type: 4,
+                auth_action: Some(_),
+                ..
+            })
+        ));
+
+        // 2. XiaomiPc 收到含其它错误位的 compatibility（5 = 1|4，8 = not support setting）仍严格拒绝。
+        for (peer, compat) in [("PEER_PC_ERR5", 5), ("PEER_PC_ERR8", 8)] {
+            let pc_err = MirrorCastChannelService::new("PC_DEV_01", "Fixture PC");
+            pc_err.set_local_device_mode(DeviceMode::XiaomiPc);
+            assert!(pc_err.begin_unlock_request(peer, 330));
+            assert!(pc_err.mark_unlock_status_sent(peer));
+            pc_err
+                .handle_message(peer, make_status(331, compat, 0))
+                .unwrap();
+            assert!(pc_err.drain_outbound_for(peer).is_empty());
+            assert_eq!(
+                pc_err.wait_unlock_request(peer, std::time::Duration::ZERO, || false),
+                UnlockWaitOutcome::Completed(UNLOCK_CODE_UNSUPPORTED)
+            );
+        }
+
+        // 3. MacBook 与 XiaomiPad 保持严格校验：compatibility=4 直接拒绝，compatibility=0 正常认证。
+        for mode in [DeviceMode::MacBook, DeviceMode::XiaomiPad] {
+            let strict = MirrorCastChannelService::new("STRICT_DEV", "Fixture Device");
+            strict.replace_local_identity("STRICT_DEV", mode);
+            assert!(strict.begin_unlock_request("PEER_STRICT_4", 340));
+            assert!(strict.mark_unlock_status_sent("PEER_STRICT_4"));
+            strict
+                .handle_message("PEER_STRICT_4", make_status(341, 4, 0))
+                .unwrap();
+            assert!(strict.drain_outbound_for("PEER_STRICT_4").is_empty());
+            assert_eq!(
+                strict.wait_unlock_request("PEER_STRICT_4", std::time::Duration::ZERO, || false),
+                UnlockWaitOutcome::Completed(UNLOCK_CODE_UNSUPPORTED)
+            );
+
+            assert!(strict.begin_unlock_request("PEER_STRICT_0", 350));
+            assert!(strict.mark_unlock_status_sent("PEER_STRICT_0"));
+            strict
+                .handle_message("PEER_STRICT_0", make_status(351, 0, 0))
+                .unwrap();
+            let ok_out = strict.drain_outbound_for("PEER_STRICT_0");
+            assert_eq!(ok_out.len(), 1);
+            assert!(matches!(
+                MirrorCastMessage::decode(&ok_out[0]).unwrap(),
+                MirrorCastMessage::Trust(ProtoTrust {
+                    message_type: 4,
+                    auth_action: Some(_),
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]
@@ -2594,5 +3059,242 @@ mod tests {
             .unwrap();
         assert!(ignored.is_empty());
         assert_eq!(ready_hits.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[test]
+    fn keyguard_lock_triggers_auto_unlock_once_when_armed_and_clears_on_unlock() {
+        let svc = MirrorCastChannelService::new("DEV_PC_LOCK", "Test Workstation");
+        let peer = "PEER_LOCK_01";
+        let events = Arc::new(Mutex::new(Vec::<(String, &'static str)>::new()));
+        let capture = Arc::clone(&events);
+        svc.set_unlock_request_callback(Arc::new(move |peer_id, source| {
+            capture.lock().unwrap().push((peer_id.to_owned(), source));
+        }));
+
+        let send_keyguard = |locked: bool| {
+            svc.handle_message(
+                peer,
+                MirrorCastMessage::ValueChanged(ProtoValueChanged {
+                    value_type: ProtoValueChanged::VALUE_TYPE_KEYGUARD_LOCK,
+                    screen_id: 0,
+                    value: Some(proto_simple_event::Value::VBool(locked)),
+                    ack: false,
+                    is_sub_screen: false,
+                }),
+            )
+            .unwrap();
+        };
+
+        // 1. 未武装时（例如手机主动发起投屏或会话中途锁屏），不自动触发解锁，但会记录锁屏态供窗口按钮显示。
+        send_keyguard(true);
+        assert!(svc.is_phone_keyguard_locked_for(peer));
+        assert!(svc.can_quick_unlock_for(peer));
+        assert!(events.lock().unwrap().is_empty());
+
+        // 2. 手机已处于锁屏态且桌面端再次主动武装时，立即消费一次自动解锁。
+        svc.arm_auto_unlock(peer);
+        assert_eq!(
+            events.lock().unwrap().as_slice(),
+            &[(peer.to_string(), "auto_lockscreen_mirror")]
+        );
+        // 武装已消费，重复收到锁屏态不会二次弹窗。
+        send_keyguard(true);
+        assert_eq!(events.lock().unwrap().len(), 1);
+
+        // 3. 手机解锁上报 KEYGUARD_LOCK = false 后，锁屏态清零。
+        send_keyguard(false);
+        assert!(!svc.is_phone_keyguard_locked_for(peer));
+        assert!(!svc.can_quick_unlock_for(peer));
+
+        // 4. 解锁状态下发起投屏武装，收到初始 KEYGUARD_LOCK = false 会解除武装，
+        // 后续中途重新锁屏不会自动弹窗。
+        svc.arm_auto_unlock(peer);
+        send_keyguard(false);
+        send_keyguard(true);
+        assert!(svc.is_phone_keyguard_locked_for(peer));
+        assert_eq!(events.lock().unwrap().len(), 1);
+
+        // 5. AuthEvent(code = 0) 成功后立即清除锁屏态，窗口按钮立即消失。
+        assert!(svc.begin_unlock_request_with_status_sent(peer, 10, true));
+        assert!(svc.mark_unlock_auth_sent(peer, 11, 2));
+        svc.handle_message(
+            peer,
+            MirrorCastMessage::Trust(ProtoTrust::auth_event_with_session(11, 1, 0)),
+        )
+        .unwrap();
+        assert!(!svc.is_phone_keyguard_locked_for(peer));
+        assert!(!svc.can_quick_unlock_for(peer));
+    }
+
+    #[test]
+    fn keyguard_lock_other_pc_identity_disables_auto_and_quick_unlock() {
+        let svc = MirrorCastChannelService::new("DEV_OTHER_PC", "Other PC");
+        svc.set_local_device_mode(DeviceMode::OtherPc);
+        let peer = "PEER_LOCK_02";
+        let events = Arc::new(Mutex::new(Vec::<(String, &'static str)>::new()));
+        let capture = Arc::clone(&events);
+        svc.set_unlock_request_callback(Arc::new(move |peer_id, source| {
+            capture.lock().unwrap().push((peer_id.to_owned(), source));
+        }));
+
+        svc.arm_auto_unlock(peer);
+        svc.handle_message(
+            peer,
+            MirrorCastMessage::ValueChanged(ProtoValueChanged {
+                value_type: ProtoValueChanged::VALUE_TYPE_KEYGUARD_LOCK,
+                screen_id: 0,
+                value: Some(proto_simple_event::Value::VBool(true)),
+                ack: false,
+                is_sub_screen: false,
+            }),
+        )
+        .unwrap();
+
+        assert!(svc.is_phone_keyguard_locked_for(peer));
+        assert!(!svc.can_quick_unlock_for(peer));
+        assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn focus_generation_increments_for_matching_peer_and_ip() {
+        let svc = MirrorCastChannelService::new("DEV_PC_FOCUS", "Test Workstation");
+        let peer = "PEER_FOCUS_01";
+        svc.set_peer_ip(peer, "192.0.2.88");
+        svc.handle_message(
+            peer,
+            MirrorCastMessage::ValueChanged(ProtoValueChanged {
+                value_type: ProtoValueChanged::VALUE_TYPE_KEYGUARD_LOCK,
+                screen_id: 0,
+                value: Some(proto_simple_event::Value::VBool(true)),
+                ack: false,
+                is_sub_screen: false,
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(svc.window_focus_generation_for(peer), 0);
+        svc.request_window_focus_for(peer);
+        assert_eq!(svc.window_focus_generation_for(peer), 1);
+        assert_eq!(svc.window_focus_generation_for("192.0.2.88"), 1);
+        svc.request_window_focus_for("192.0.2.88");
+        assert_eq!(svc.window_focus_generation_for(peer), 2);
+    }
+
+    #[test]
+    fn device_corner_radii_concurrent_reads_and_writes_do_not_deadlock() {
+        let svc = Arc::new(MirrorCastChannelService::new("DEV_PC_CORNER", "Fixture PC"));
+        let peer = "PEER_CORNER_01";
+        let ip = "192.0.2.50";
+        let expected_rect = ScreenCornerRect {
+            top_left: 100,
+            top_right: 100,
+            bottom_left: 100,
+            bottom_right: 100,
+        };
+        svc.set_peer_ip(peer, ip);
+        let on_create = MirrorCastMessage::ScreenConfigurationChanged(Box::new(
+            ProtoScreenConfigurationChanged {
+                session_id: 501,
+                screen_id: 0,
+                configuration: screen_config::ON_CREATE,
+                ack: false,
+                port: 7236,
+                width: 1080,
+                height: 2400,
+                support: true,
+                real_width: 1080,
+                real_height: 2400,
+                rounded_corner_radius: Some(expected_rect),
+                ..Default::default()
+            },
+        ));
+        svc.handle_message(peer, on_create).unwrap();
+        let expected = Some((1080, 2400, expected_rect));
+        assert_eq!(svc.device_corner_radii(Some(peer), ip), expected);
+        assert_eq!(svc.device_corner_radii(None, ip), expected);
+
+        let writer_svc = Arc::clone(&svc);
+        let writer = std::thread::spawn(move || {
+            for idx in 0..400u32 {
+                writer_svc.set_peer_ip(peer, ip);
+                writer_svc.set_peer_ip(
+                    "PEER_CORNER_02",
+                    if idx % 2 == 0 { "192.0.2.51" } else { "192.0.2.52" },
+                );
+                let _guard = writer_svc.sessions.write().unwrap();
+            }
+        });
+
+        let reader_svc = Arc::clone(&svc);
+        let reader = std::thread::spawn(move || {
+            for _ in 0..400u32 {
+                assert_eq!(reader_svc.device_corner_radii(None, ip), expected);
+                assert_eq!(reader_svc.device_corner_radii(Some(peer), ip), expected);
+            }
+        });
+
+        writer.join().unwrap();
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn mirror_unlock_slot_reserves_atomically_across_peer_id_and_ip() {
+        let svc = MirrorCastChannelService::new("DEV_PC_SLOT", "Fixture PC");
+        let peer = "PEER_SLOT_01";
+        let ip = "192.0.2.61";
+        svc.set_peer_ip(peer, ip);
+
+        let token1 = svc
+            .try_begin_mirror_unlock(peer)
+            .expect("首次预约应成功返回令牌");
+        assert!(svc.is_mirror_unlock_active(peer));
+        assert!(svc.is_mirror_unlock_active(ip));
+        assert_eq!(svc.try_begin_mirror_unlock(peer), None);
+        assert_eq!(svc.try_begin_mirror_unlock(ip), None);
+
+        let token2 = svc
+            .try_begin_mirror_unlock("PEER_SLOT_02")
+            .expect("不同设备可并发预约独立槽位");
+        assert_ne!(token1, token2);
+
+        // 释放其他令牌或未知令牌不得影响有效槽位。
+        svc.end_mirror_unlock(token2);
+        svc.end_mirror_unlock(token1.wrapping_add(999));
+        assert!(svc.is_mirror_unlock_active(peer));
+        assert!(svc.is_mirror_unlock_active(ip));
+        assert!(!svc.is_mirror_unlock_active("PEER_SLOT_02"));
+
+        // 释放原令牌后可再次预约。
+        svc.end_mirror_unlock(token1);
+        assert!(!svc.is_mirror_unlock_active(peer));
+        assert!(!svc.is_mirror_unlock_active(ip));
+        let token3 = svc
+            .try_begin_mirror_unlock(ip)
+            .expect("释放后按 IP 应可重新预约");
+        assert!(svc.is_mirror_unlock_active(peer));
+        svc.end_mirror_unlock(token3);
+    }
+
+    #[test]
+    fn mirror_unlock_focus_requested_tracks_peer_id_and_ip() {
+        let svc = MirrorCastChannelService::new("DEV_PC_FOCUS_SLOT", "Fixture PC");
+        let peer = "PEER_FOCUS_SLOT_01";
+        let ip = "192.0.2.62";
+        svc.set_peer_ip(peer, ip);
+
+        let token = svc.try_begin_mirror_unlock(peer).unwrap();
+        assert!(!svc.was_mirror_unlock_focus_requested(token));
+        assert!(!svc.mark_mirror_unlock_focus_requested("PEER_UNRELATED"));
+        assert!(!svc.was_mirror_unlock_focus_requested(token));
+        assert!(svc.mark_mirror_unlock_focus_requested(ip));
+        assert!(svc.was_mirror_unlock_focus_requested(token));
+        svc.end_mirror_unlock(token);
+        assert!(!svc.was_mirror_unlock_focus_requested(token));
+
+        let token_by_ip = svc.try_begin_mirror_unlock(ip).unwrap();
+        assert!(!svc.was_mirror_unlock_focus_requested(token_by_ip));
+        assert!(svc.mark_mirror_unlock_focus_requested(peer));
+        assert!(svc.was_mirror_unlock_focus_requested(token_by_ip));
+        svc.end_mirror_unlock(token_by_ip);
     }
 }

@@ -95,7 +95,8 @@ impl Runtime {
         let id = &local.device_id;
         let host = &self.plugin_host;
         host.handoff.replace_local_id(id);
-        host.mirror_cast.replace_local_identity(id, local.device_type == DeviceMode::MacBook.device_type());
+        let mode = DeviceMode::from_device_type(local.device_type).unwrap_or(DeviceMode::XiaomiPc);
+        host.mirror_cast.replace_local_identity(id, mode);
         host.mirror_cast.set_local_device_name(&local.device_name);
         host.miplay_signaling.replace_local_id(crc16_miplay_id(id));
     }

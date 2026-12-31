@@ -381,13 +381,13 @@ fn advertised_business_services_match_registry_profiles_and_no_p2p_invariants() 
     }
 
     // 身份在 XiaomiPc (4) <-> MacBook (14) <-> XiaomiPad (2) <-> XiaomiPc (4) 之间切换后，
-    // 类型 4 证书文件、mitrustservice 跨端解锁服务（仅电脑/MacBook 启用且仍忽略 MRM）与 cast 同网 52020 回落不变量保持不变。
+    // 类型 4 证书文件、mitrustservice 跨端解锁服务（MacBook/平板/小米电脑均启用且仍忽略 MRM）与 cast 同网 52020 回落不变量保持不变。
     assert!(registry.is_enabled(crate::services::trust_service::SERVICE));
     runtime.set_device_mode(DeviceMode::MacBook).unwrap();
     assert!(registry.is_enabled(crate::services::trust_service::SERVICE));
     assert!(registry.is_enabled(crate::services::upgrade_continuity::SERVICE));
     runtime.set_device_mode(DeviceMode::XiaomiPad).unwrap();
-    assert!(!registry.is_enabled(crate::services::trust_service::SERVICE));
+    assert!(registry.is_enabled(crate::services::trust_service::SERVICE));
     runtime.set_device_mode(DeviceMode::XiaomiPc).unwrap();
     assert!(registry.is_enabled(crate::services::trust_service::SERVICE));
     assert_eq!(std::fs::read(&pc_identity_path).unwrap(), pc_identity_bytes);
@@ -398,5 +398,102 @@ fn advertised_business_services_match_registry_profiles_and_no_p2p_invariants() 
     let cast_profile = registry.wlan_profile(CAST).unwrap();
     assert_eq!(cast_profile.lan_fallback_wire_service.as_deref(), Some(CAST));
     assert!(!runtime.sdk_host.allow_p2p_upgrade(CAST, true));
+    runtime.shutdown_daemon_runtime();
+}
+
+#[test]
+fn mirror_cast_local_device_mode_and_unlock_compatibility_track_pc_pad_switches() {
+    use crate::services::mirror::protocol::{
+        MirrorCastMessage, ProtoAuthMethod, ProtoAuthStatus, ProtoStatusEvent, ProtoTrust,
+        UnlockWaitOutcome, UNLOCK_CODE_UNSUPPORTED,
+    };
+
+    let fixture = Fixture::new();
+    fixture.prepare(DeviceMode::XiaomiPc, ACCOUNT, 4);
+    let runtime = fixture.open();
+    let mirror = &runtime.plugin_host.mirror_cast;
+
+    let make_compat_4_status = |session_id| {
+        MirrorCastMessage::Trust(ProtoTrust {
+            message_type: 1,
+            session_id,
+            status_action: None,
+            status_event: Some(ProtoStatusEvent {
+                code: 0,
+                local_keyguard_status: 0,
+                remote_keyguard_status: 0,
+                auth: Some(ProtoAuthStatus {
+                    features: vec![1],
+                    support_version: 2,
+                    compatibility: 4,
+                    enable_status: 1,
+                    bind_status: 0,
+                    local_risk: 0,
+                    remote_risk: 0,
+                    methods: vec![ProtoAuthMethod {
+                        method: 4,
+                        strength: 2,
+                    }],
+                    support_unbind: 0,
+                    remote_finger_locked: false,
+                }),
+                password: None,
+            }),
+            bind_action: None,
+            bind_event: None,
+            auth_action: None,
+            auth_event: None,
+            verify_action: None,
+            verify_event: None,
+        })
+    };
+
+    // 初始为 XiaomiPc：同步为电脑模式并放行纯 compatibility == 4。
+    assert_eq!(mirror.local_device_mode(), DeviceMode::XiaomiPc);
+    assert!(mirror.allows_remote_untested_unlock_compatibility());
+
+    // 通过 set_device_mode 切换至 XiaomiPad：同步为平板模式，compatibility == 4 被拒绝。
+    runtime.set_device_mode(DeviceMode::XiaomiPad).unwrap();
+    assert_eq!(mirror.local_device_mode(), DeviceMode::XiaomiPad);
+    assert!(!mirror.allows_remote_untested_unlock_compatibility());
+    assert!(mirror.begin_unlock_request_with_status_sent("PEER_FIXTURE_PAD", 100, true));
+    mirror
+        .handle_message("PEER_FIXTURE_PAD", make_compat_4_status(101))
+        .unwrap();
+    assert!(mirror.drain_outbound_for("PEER_FIXTURE_PAD").is_empty());
+    assert_eq!(
+        mirror.wait_unlock_request("PEER_FIXTURE_PAD", std::time::Duration::ZERO, || false),
+        UnlockWaitOutcome::Completed(UNLOCK_CODE_UNSUPPORTED)
+    );
+    mirror.clear_unlock_request("PEER_FIXTURE_PAD");
+
+    // 切回 XiaomiPc：同步为电脑模式，compatibility == 4 正常下发 AuthAction。
+    runtime.set_device_mode(DeviceMode::XiaomiPc).unwrap();
+    assert_eq!(mirror.local_device_mode(), DeviceMode::XiaomiPc);
+    assert!(mirror.allows_remote_untested_unlock_compatibility());
+    assert!(mirror.begin_unlock_request_with_status_sent("PEER_FIXTURE_PC", 200, true));
+    mirror
+        .handle_message("PEER_FIXTURE_PC", make_compat_4_status(201))
+        .unwrap();
+    let pc_out = mirror.drain_outbound_for("PEER_FIXTURE_PC");
+    assert_eq!(pc_out.len(), 1);
+    assert!(matches!(
+        MirrorCastMessage::decode(&pc_out[0]).unwrap(),
+        MirrorCastMessage::Trust(ProtoTrust {
+            message_type: 4,
+            auth_action: Some(_),
+            ..
+        })
+    ));
+    mirror.clear_unlock_request("PEER_FIXTURE_PC");
+
+    // 通过 set_spoof_as_pad 往返切换同样同步投屏通道身份与兼容性策略。
+    runtime.set_spoof_as_pad(true).unwrap();
+    assert_eq!(mirror.local_device_mode(), DeviceMode::XiaomiPad);
+    assert!(!mirror.allows_remote_untested_unlock_compatibility());
+    runtime.set_spoof_as_pad(false).unwrap();
+    assert_eq!(mirror.local_device_mode(), DeviceMode::XiaomiPc);
+    assert!(mirror.allows_remote_untested_unlock_compatibility());
+
     runtime.shutdown_daemon_runtime();
 }

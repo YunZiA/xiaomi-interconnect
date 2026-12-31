@@ -268,6 +268,9 @@ impl Runtime {
             .ok_or_else(|| anyhow::anyhow!("SDK 投屏代次已停止"))?;
         stop.check()?;
         let service = MIRROR_CAST_FULL_SERVICE_NAME;
+        self.plugin_host
+            .mirror_cast
+            .arm_auto_unlock(&peer.short_id.to_string());
         let payload = MirrorCastMessage::ScreenAction(ProtoScreenAction::open_mirror_screen(
             crate::host::clock::unix_ms().max(1),
             0,

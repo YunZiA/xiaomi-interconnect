@@ -112,6 +112,12 @@ fn other_pc_uses_only_wlan_and_the_selected_services_even_after_configuration_ch
     assert!(registry.is_enabled("miShareBasic"));
     assert!(registry.is_enabled("DistributedFile"));
     assert!(registry.is_enabled("com.milink.service:DistributedFileServer"));
+    assert!(!DeviceMode::OtherPc.supports_phone_unlock());
+    assert!(!registry.is_enabled(crate::services::trust_service::SERVICE));
+    assert_eq!(
+        runtime.unlock_phone("nonexistent-device").unwrap_err().code,
+        "mirror_relay_disabled"
+    );
     assert_eq!(registry.specifications().len(), 4);
     let capabilities = |method| runtime.dispatch_daemon_value(method, serde_json::json!({})).result.unwrap();
     let services = capabilities("plugin.capabilities");

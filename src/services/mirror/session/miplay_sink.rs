@@ -268,6 +268,17 @@ impl MiPlayCastSink {
         context.active_window_ips()
     }
 
+    /// 等待目标设备对应的投屏窗口完成打开登记，超时或外部中止返回 `false`。
+    pub(crate) fn wait_for_window_open(
+        &self,
+        candidates: &[String],
+        timeout: Duration,
+        should_stop: impl Fn() -> bool,
+    ) -> bool {
+        let context = self.window_context.with(|slot| slot.clone());
+        context.wait_for_window_open(candidates, timeout, should_stop)
+    }
+
     pub fn new() -> Self {
         Self {
             window_context: LatchMutex::new(Arc::new(Default::default())),

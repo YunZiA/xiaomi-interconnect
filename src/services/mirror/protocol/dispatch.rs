@@ -130,7 +130,7 @@ impl MirrorCastChannelService {
         payload: &[u8],
     ) -> Result<Vec<Vec<u8>>> {
         use interconnect_core::sdk::{AuthenticatedTrust, MediumKind};
-        let mac_display = self.macbook_sink.load(Ordering::Acquire)
+        let mac_display = self.is_macbook_sink()
             && ctx.medium == MediumKind::Wlan
             && ctx.trust == AuthenticatedTrust::SameAccount;
         self.handle_payload_with_sender(
@@ -426,6 +426,7 @@ impl MirrorCastChannelService {
                             } else {
                                 entry.auth_for_new_display(cfg.session_id, relay)
                             };
+                            entry.record_main_screen_corner_radii(&display_cfg);
                             if let Some(previous) =
                                 entry.screens.insert(cfg.screen_id, display_cfg.clone())
                             {
@@ -507,20 +508,23 @@ impl MirrorCastChannelService {
                             if cfg.real_height > 0 {
                                 disp.real_height = cfg.real_height;
                             }
-                            if let Some(rc) = cfg.rounded_corner_radius {
-                                if rc.top_left > 0
-                                    || rc.top_right > 0
-                                    || rc.bottom_left > 0
-                                    || rc.bottom_right > 0
-                                {
-                                    disp.rounded_corner_radius = Some(rc);
-                                }
+                            let updated_corner_radii =
+                                cfg.rounded_corner_radius.is_some_and(|rc| rc.is_non_zero());
+                            if let Some(rc) = cfg
+                                .rounded_corner_radius
+                                .filter(ScreenCornerRect::is_non_zero)
+                            {
+                                disp.rounded_corner_radius = Some(rc);
                             }
                             disp.is_landscape = cfg.is_landscape
                                 || (disp.width > 0 && disp.height > 0 && disp.width > disp.height);
                             disp.is_flip_fold = cfg.is_flip_fold;
                             disp.full_screen = cfg.full_screen;
-                            disp.clone()
+                            let updated = disp.clone();
+                            if updated_corner_radii {
+                                entry.record_main_screen_corner_radii(&updated);
+                            }
+                            updated
                         };
                         info!(
                             peer = trace::anonymous(peer_id),
@@ -737,6 +741,14 @@ impl MirrorCastChannelService {
                             code = auth_event.code,
                             "收到显式跨端解锁认证结果"
                         );
+                        if auth_event.code == 0 {
+                            if let Ok(mut sessions) = self.sessions.write() {
+                                if let Some(entry) = sessions.get_mut(peer_id) {
+                                    entry.keyguard_locked = false;
+                                }
+                            }
+                            self.disarm_auto_unlock(peer_id);
+                        }
                         self.complete_unlock_request(peer_id, auth_event.code);
                     }
                     return Ok(replies);
@@ -916,7 +928,21 @@ impl MirrorCastChannelService {
                     }
                     return Ok(replies);
                 }
-                if auth.compatibility != 0 {
+                // 手机端 `LocalTrustManager.getAuthCompatibility` 位掩码：
+                // bit 0 (1) = service not ready，bit 1 (2) = local not tested，
+                // bit 2 (4) = remote not tested（设备类型不在白名单内），bit 3 (8) = not support setting。
+                // 仅在小米电脑身份（类型 4）下放行纯 `compatibility == 4`；MacBook 与小米平板保持严格 `0`。
+                const UNLOCK_COMPAT_REMOTE_UNTESTED: i32 = 4;
+                if auth.compatibility == UNLOCK_COMPAT_REMOTE_UNTESTED
+                    && self.allows_remote_untested_unlock_compatibility()
+                {
+                    info!(
+                        peer = trace::anonymous(peer_id),
+                        session_id = trust.session_id,
+                        status = auth.compatibility,
+                        "小米电脑身份收到手机端 remote_not_tested(compatibility=4)，按兼容路径继续解锁"
+                    );
+                } else if auth.compatibility != 0 {
                     warn!(
                         status = auth.compatibility,
                         "显式解锁状态 compatibility 非零"
@@ -1162,6 +1188,45 @@ impl MirrorCastChannelService {
                         peer_id,
                         event = ev.event,
                         "com.xiaomi.mirror:cast ProtoSimpleEvent received"
+                    );
+                }
+            }
+            MirrorCastMessage::ValueChanged(changed) => {
+                if let Some(locked) = changed.keyguard_locked() {
+                    {
+                        let mut sessions = self.sessions.write()?;
+                        let entry =
+                            sessions
+                                .entry(peer_id.to_string())
+                                .or_insert_with(|| MirrorCastPeerSession {
+                                    peer_id: peer_id.to_string(),
+                                    peer_ip: self.peer_ip(peer_id),
+                                    ..Default::default()
+                                });
+                        entry.keyguard_locked = locked;
+                    }
+                    debug!(
+                        peer = trace::anonymous(peer_id),
+                        locked,
+                        "com.xiaomi.mirror:cast 收到手机锁屏状态变更 (KEYGUARD_LOCK)"
+                    );
+                    // 锁已释放，严禁在持锁期间同步调用解锁，避免阻塞同通道的 Trust 事件回包。
+                    if locked {
+                        if self.consume_auto_unlock(peer_id) {
+                            info!(
+                                peer = trace::anonymous(peer_id),
+                                "锁屏投屏自动触发一次跨端解锁"
+                            );
+                            self.trigger_unlock(peer_id, "auto_lockscreen_mirror");
+                        }
+                    } else {
+                        self.disarm_auto_unlock(peer_id);
+                    }
+                } else {
+                    debug!(
+                        peer = trace::anonymous(peer_id),
+                        value_type = changed.value_type,
+                        "com.xiaomi.mirror:cast ProtoValueChanged observed"
                     );
                 }
             }

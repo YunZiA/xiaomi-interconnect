@@ -4,6 +4,8 @@
 pub mod assets;
 pub mod components;
 mod desktop_events;
+#[cfg(target_os = "macos")]
+mod macos_unlock_guard;
 mod store;
 pub mod theme;
 pub mod views;

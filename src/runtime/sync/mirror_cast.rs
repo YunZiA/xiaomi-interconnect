@@ -485,6 +485,7 @@ impl Runtime {
             result
         };
         let session_id = interconnect_core::sdk::util::clock::unix_ms().max(1);
+        self.plugin_host.mirror_cast.arm_auto_unlock(dev_id);
         let open_frame = MirrorCastMessage::ScreenAction(ProtoScreenAction::open_mirror_screen(
             session_id, 0, 0, 0,
         ))

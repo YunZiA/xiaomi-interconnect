@@ -76,7 +76,7 @@ pub(super) fn legacy_mdns_extensions() -> Vec<(u8, Vec<u8>)> {
 pub fn linux_pc_business_services_for(
     notification_relay_enabled: bool,
     mirror_relay_enabled: bool,
-    xiaomi_pc_identity: bool,
+    phone_unlock_enabled: bool,
 ) -> Vec<BusinessServiceInfo> {
     let mut services = vec![
         BusinessServiceInfo {
@@ -277,7 +277,7 @@ pub fn linux_pc_business_services_for(
             },
         ]);
     }
-    if xiaomi_pc_identity {
+    if phone_unlock_enabled {
         services.push(BusinessServiceInfo {
             service_name: "mitrustservice".to_owned(),
             package_name: "com.xiaomi.trustservice".to_owned(),

@@ -395,7 +395,10 @@ mod tests {
 
         // 1. MacBook 身份即使收到 port=0 的主屏 ON_CREATE 也绝不能走电脑端点鉴权回落。
         let mac_service = MirrorCastChannelService::new("FIXTURE_PC", "测试电脑");
-        mac_service.replace_local_identity("FIXTURE_MAC", true);
+        mac_service.replace_local_identity(
+            "FIXTURE_MAC",
+            crate::host::device_profile::DeviceMode::MacBook,
+        );
         let routes = PluginRoutes::default();
         let (_mac_route, mac_ctx) = make_ctx(&routes, &peer);
         let mac_create = MirrorCastMessage::ScreenConfigurationChanged(Box::new(
@@ -505,7 +508,10 @@ mod tests {
         assert!(app_ready.miplay_auth_params.is_none());
 
         let mac_app_service = MirrorCastChannelService::new("FIXTURE_PC", "测试电脑");
-        mac_app_service.replace_local_identity("FIXTURE_MAC", true);
+        mac_app_service.replace_local_identity(
+            "FIXTURE_MAC",
+            crate::host::device_profile::DeviceMode::MacBook,
+        );
         let routes = PluginRoutes::default();
         let (_mac_app_route, mac_app_ctx) = make_ctx(&routes, &peer);
         assert!(mac_app_service.bind_signaling_lease(&peer_id, &mac_app_ctx.sender));

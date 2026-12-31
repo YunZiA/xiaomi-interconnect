@@ -10,6 +10,11 @@ impl Runtime {
             .ok_or_else(|| CommandError::new("device_offline", "投屏身份尚未就绪"))
     }
 
+    fn supports_mirror_phone_unlock(&self) -> bool {
+        self.business_mode(Business::Mirror)
+            .is_some_and(crate::host::device_profile::DeviceMode::supports_phone_unlock)
+    }
+
     pub(crate) fn require_mirror_relay(&self) -> CommandResult<()> {
         self.require_cross_device_flow()?;
         if self.mirror_relay_enabled() {
@@ -404,7 +409,6 @@ impl Runtime {
     /// 通过投屏信令显式请求手机执行跨端解锁。普通投屏不会调用此命令，
     /// 认证结果由 `MirrorCastChannelService` 接收 `AuthEvent` 后回传给等待方。
     pub(crate) fn unlock_phone(self: &Arc<Self>, target_device: &str) -> CommandResult<()> {
-        use crate::host::device_profile::DeviceMode;
         use crate::services::mirror::protocol::{
             MirrorCastMessage, ProtoTrust, UnlockWaitOutcome, MIRROR_CAST_FULL_SERVICE_NAME,
             MIRROR_CAST_TRUST_LEVEL, UNLOCK_CODE_NOT_READY, UNLOCK_CODE_ROUTE_FAILED,
@@ -414,10 +418,7 @@ impl Runtime {
         use std::time::{Duration, Instant};
 
         self.require_mirror_relay()?;
-        if !self
-            .business_mode(Business::Mirror)
-            .is_some_and(DeviceMode::supports_phone_unlock)
-        {
+        if !self.supports_mirror_phone_unlock() {
             return Err(CommandError::new(
                 "unlock_unsupported",
                 "当前身份不支持跨端解锁手机",
@@ -432,7 +433,11 @@ impl Runtime {
         } else {
             match crate::runtime::sync::resolve_visible_device(&visible, target) {
                 Ok(Some(device)) => Some(device),
-                Ok(None) => None,
+                Ok(None) => self
+                    .plugin_host
+                    .mirror_cast
+                    .peer_ip(target)
+                    .and_then(|ip| crate::runtime::sync::resolve_visible_device(&visible, &ip).ok().flatten()),
                 Err(error) => {
                     return Err(CommandError::new("ambiguous_device", error.to_string()))
                 }
@@ -678,6 +683,95 @@ impl Runtime {
         }
     }
 
+    /// 在独立后台线程中异步发起跨端解锁，供锁屏投屏自动解锁与投屏窗口快捷解锁按钮共用。
+    /// 不阻塞投屏信令收包线程或 WGPU 窗口主循环；若目标设备已有解锁在进行则直接去重忽略。
+    pub(crate) fn spawn_mirror_unlock_async(
+        self: &Arc<Self>,
+        target: String,
+        source: &'static str,
+    ) {
+        if self.is_closed() || !self.supports_mirror_phone_unlock() || !self.mirror_relay_enabled() {
+            return;
+        }
+        let target = target.trim().to_owned();
+        if target.is_empty() {
+            return;
+        }
+        let Some(token) = self.plugin_host.mirror_cast.try_begin_mirror_unlock(&target) else {
+            return;
+        };
+
+        struct MirrorUnlockOriginGuard {
+            runtime: Arc<Runtime>,
+            token: u64,
+        }
+        impl Drop for MirrorUnlockOriginGuard {
+            fn drop(&mut self) {
+                self.runtime
+                    .plugin_host
+                    .mirror_cast
+                    .end_mirror_unlock(self.token);
+            }
+        }
+
+        let origin_guard = MirrorUnlockOriginGuard {
+            runtime: Arc::clone(self),
+            token,
+        };
+        let runtime = Arc::clone(self);
+        let _ = std::thread::Builder::new()
+            .name("mirror-quick-unlock".to_string())
+            .spawn(move || {
+                let _origin_guard = origin_guard;
+                // 锁屏发起投屏时先等待投屏窗口就绪（上限 1.5s），避免系统 Touch ID 弹窗抢跑在
+                // 投屏窗口创建之前导致 macOS 将主窗口记为前序前台应用。
+                if source == "auto_lockscreen_mirror" {
+                    if let Some(sink) = runtime.plugin_host.cast.miplay_sink() {
+                        let mut candidates = vec![target.clone()];
+                        if let Some(ip) = runtime.plugin_host.mirror_cast.peer_ip(&target) {
+                            candidates.push(ip);
+                        }
+                        let _ = sink.wait_for_window_open(
+                            &candidates,
+                            std::time::Duration::from_millis(1500),
+                            || runtime.is_closed(),
+                        );
+                    }
+                    if runtime.is_closed()
+                        || !runtime
+                            .plugin_host
+                            .mirror_cast
+                            .is_phone_keyguard_locked_for(&target)
+                    {
+                        return;
+                    }
+                }
+
+                let outcome = runtime.unlock_phone(&target);
+                let should_restore_focus = match &outcome {
+                    Ok(()) => {
+                        tracing::info!(source, "投屏快捷跨端解锁完成");
+                        true
+                    }
+                    Err(err) => {
+                        tracing::debug!(source, code = err.code, message = %err.message, "投屏快捷跨端解锁未完成");
+                        matches!(err.code, "unlock_cancelled" | "unlock_failed")
+                    }
+                };
+                if should_restore_focus
+                    && !runtime
+                        .plugin_host
+                        .mirror_cast
+                        .was_mirror_unlock_focus_requested(token)
+                {
+                    runtime
+                        .plugin_host
+                        .mirror_cast
+                        .request_window_focus_for(&target);
+                }
+            });
+    }
+
     /// 通过 `com.xiaomi.mirror:cast` 发送 `ProtoRequestAppScreen`（`msg_type = 62`）在独立窗口打开手机最近应用。
     pub(crate) fn open_recent_app(
         self: &Arc<Self>,
@@ -768,6 +862,9 @@ impl Runtime {
                 targets.push(ip);
             }
             let (operation, created_new) = self.plugin_host.cast.ensure_operation(&targets, &stop);
+            if created_new {
+                self.plugin_host.mirror_cast.arm_auto_unlock(&peer_key);
+            }
             let frame = self
                 .plugin_host
                 .mirror_cast

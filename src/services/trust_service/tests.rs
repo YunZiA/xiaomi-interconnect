@@ -613,3 +613,181 @@ fn shared_file_status_requires_same_account_and_reports_actual_binding() {
     assert_eq!(result["shared_auth_status_A"], false);
     assert!(result.get("pubkey_hash_A").is_none());
 }
+
+#[test]
+fn overlapping_562_auth_requests_refcount_local_auth_lifecycle_events() {
+    use std::sync::{Condvar, Mutex};
+
+    struct OverlapState {
+        calls: usize,
+        first_entered: bool,
+        second_entered: bool,
+        release_second: bool,
+    }
+
+    struct OverlappingAuthVerifier {
+        sync: Arc<(Mutex<OverlapState>, Condvar)>,
+    }
+
+    impl LocalAuthVerifier for OverlappingAuthVerifier {
+        fn capabilities(&self) -> LocalAuthCapabilities {
+            LocalAuthCapabilities {
+                has_password: true,
+                has_biometry: true,
+            }
+        }
+
+        fn authenticate(
+            &self,
+            _peer_id: &str,
+            _reason: &str,
+            cancel: &AuthCancelToken,
+        ) -> Result<(), LocalAuthError> {
+            let (lock, cvar) = &*self.sync;
+            let call_idx = {
+                let mut st = lock.lock().unwrap();
+                st.calls += 1;
+                let idx = st.calls;
+                if idx == 1 {
+                    st.first_entered = true;
+                } else if idx == 2 {
+                    st.second_entered = true;
+                }
+                cvar.notify_all();
+                idx
+            };
+
+            if call_idx == 1 {
+                // 等待第二次 562 已进入本机认证且旧令牌已取消后再退场。
+                let mut st = lock.lock().unwrap();
+                while !st.second_entered {
+                    let (guard, timeout) =
+                        cvar.wait_timeout(st, Duration::from_secs(5)).unwrap();
+                    assert!(!timeout.timed_out(), "等待第二次认证进入超时");
+                    st = guard;
+                }
+                assert!(cancel.is_cancelled(), "第一次认证应已被第二次 562 取消");
+                Err(LocalAuthError::Cancelled)
+            } else {
+                // 保持第二次认证阻塞，直到主测试线程确认尚未广播 Finished 后再放行。
+                let mut st = lock.lock().unwrap();
+                while !st.release_second {
+                    let (guard, timeout) =
+                        cvar.wait_timeout(st, Duration::from_secs(5)).unwrap();
+                    assert!(!timeout.timed_out(), "等待放行第二次认证超时");
+                    st = guard;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (ctx, route) = fixture_ctx();
+    let sync = Arc::new((
+        Mutex::new(OverlapState {
+            calls: 0,
+            first_entered: false,
+            second_entered: false,
+            release_second: false,
+        }),
+        Condvar::new(),
+    ));
+    let verifier = Arc::new(OverlappingAuthVerifier { sync: sync.clone() });
+    let svc = TrustService::with_verifier(
+        "FIXTURE_MAC_OVERLAP",
+        tmp.path().to_path_buf(),
+        verifier,
+        open_unlock_gate(),
+    );
+    let said_b = "99".repeat(32);
+    svc.update_identity(
+        Some("1000009".to_owned()),
+        "FIXTURE_MAC_OVERLAP",
+        tmp.path().to_path_buf(),
+    );
+    svc.store
+        .generate_and_store(tmp.path(), "1000009", "FIXTURE_MAC_OVERLAP", &said_b)
+        .unwrap();
+
+    let events: Arc<Mutex<Vec<LocalAuthLifecycle>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_cb = events.clone();
+    svc.set_local_auth_observer(Arc::new(move |_peer, ev| {
+        events_cb.lock().unwrap().push(ev);
+    }));
+
+    let channel = TrustServiceChannel {
+        service: svc.clone(),
+    };
+    let build_562 = |challenge: &[u8]| {
+        let token_b = build_fixture_auth_token_b(challenge);
+        serde_json::to_vec(&json!({
+            "event_name": 562,
+            "shared_auth_id_B": said_b,
+            "auth_token_B": hex::encode(&token_b),
+            "auth_type": 5,
+            "auth_level": 2,
+        }))
+        .unwrap()
+    };
+
+    // 1. 发起第一次 562，等待认证线程进入 authenticate。
+    let _ = channel
+        .on_message(&ctx, &build_562(b"overlap-challenge-1"))
+        .unwrap();
+    {
+        let (lock, cvar) = &*sync;
+        let mut st = lock.lock().unwrap();
+        while !st.first_entered {
+            let (guard, timeout) = cvar.wait_timeout(st, Duration::from_secs(5)).unwrap();
+            assert!(!timeout.timed_out(), "等待第一次认证进入超时");
+            st = guard;
+        }
+    }
+    assert_eq!(*events.lock().unwrap(), vec![LocalAuthLifecycle::Started]);
+
+    // 2. 发起第二次 562 覆盖旧请求：等待第二次进入且第一次线程完全退场。
+    let _ = channel
+        .on_message(&ctx, &build_562(b"overlap-challenge-2"))
+        .unwrap();
+    {
+        let (lock, cvar) = &*sync;
+        let mut st = lock.lock().unwrap();
+        while !st.second_entered {
+            let (guard, timeout) = cvar.wait_timeout(st, Duration::from_secs(5)).unwrap();
+            assert!(!timeout.timed_out(), "等待第二次认证进入超时");
+            st = guard;
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while svc.active_auth_threads.load(Ordering::Acquire) != 1 {
+        assert!(Instant::now() < deadline, "等待第一次认证线程退出超时");
+        std::thread::yield_now();
+    }
+
+    // 第一次线程已退出并释放其守卫，但第二次仍在认证中，因此绝不能提前发出 Finished。
+    assert_eq!(*events.lock().unwrap(), vec![LocalAuthLifecycle::Started]);
+
+    // 3. 放行第二次认证，等待签发完成并确认事件序列严格为 [Started, Finished]。
+    {
+        let (lock, cvar) = &*sync;
+        let mut st = lock.lock().unwrap();
+        st.release_second = true;
+        cvar.notify_all();
+    }
+    let async_packet = recv_pending_timeout(&route, Duration::from_secs(3))
+        .expect("第二次认证完成后应异步发送 auth_token_A");
+    let v_token: Value = serde_json::from_slice(&async_packet).unwrap();
+    assert_eq!(v_token["event_name"], 563);
+    assert!(v_token.get("auth_token_A").and_then(Value::as_str).is_some());
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while svc.active_auth_threads.load(Ordering::Acquire) != 0 {
+        assert!(Instant::now() < deadline, "等待第二次认证线程退出超时");
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![LocalAuthLifecycle::Started, LocalAuthLifecycle::Finished]
+    );
+}

@@ -117,13 +117,54 @@ struct PeerTrustSession {
     active_auth_cancel: Option<Arc<AuthCancelToken>>,
 }
 
+/// 本机身份验证生命周期事件（用于 macOS 投屏触发解锁时零延迟协调主窗口保序与投屏窗回焦）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalAuthLifecycle {
+    Started,
+    Finished,
+}
+
+/// 本机身份验证生命周期观察回调（非阻塞，由业务层按需监听）。
+pub(crate) type LocalAuthObserver = Arc<dyn Fn(&str, LocalAuthLifecycle) + Send + Sync>;
+
+/// 按对端引用计数管理 `LocalAuthLifecycle::Started / Finished` 的 RAII 守卫，
+/// 避免重叠 `562` 请求中旧线程退场提前广播 `Finished` 导致守卫过早撤防。
+struct LocalAuthLifecycleGuard {
+    service: Arc<TrustService>,
+    peer_key: String,
+    peer_short: String,
+}
+
+impl Drop for LocalAuthLifecycleGuard {
+    fn drop(&mut self) {
+        let became_idle = self.service.active_local_auth_counts.with(|counts| {
+            let Some(count) = counts.get_mut(&self.peer_key) else {
+                return false;
+            };
+            if *count <= 1 {
+                counts.remove(&self.peer_key);
+                true
+            } else {
+                *count -= 1;
+                false
+            }
+        });
+        if became_idle {
+            self.service
+                .notify_local_auth(&self.peer_short, LocalAuthLifecycle::Finished);
+        }
+    }
+}
+
 /// 跨端解锁信任服务状态容器，由 `PluginHost` 持有并随身份/账号切换同步更新。
 pub struct TrustService {
     identity: LatchMutex<TrustIdentity>,
     store: Arc<TrustKeyStore>,
     verifier: Arc<dyn LocalAuthVerifier>,
     unlock_gate: Arc<LatchMutex<Option<UnlockGate>>>,
+    local_auth_observer: LatchMutex<Option<LocalAuthObserver>>,
     sessions: LatchMutex<HashMap<String, PeerTrustSession>>,
+    active_local_auth_counts: LatchMutex<HashMap<String, usize>>,
     active_auth_threads: Arc<AtomicUsize>,
 }
 
@@ -151,9 +192,43 @@ impl TrustService {
             store: Arc::new(TrustKeyStore::default()),
             verifier,
             unlock_gate,
+            local_auth_observer: LatchMutex::new(None),
             sessions: LatchMutex::new(HashMap::new()),
+            active_local_auth_counts: LatchMutex::new(HashMap::new()),
             active_auth_threads: Arc::new(AtomicUsize::new(0)),
         })
+    }
+
+    /// 注册本机身份验证起止观察回调，在调用 `LAContext` 前与返回瞬间立即通知（不等待远端回包）。
+    pub(crate) fn set_local_auth_observer(&self, observer: LocalAuthObserver) {
+        self.local_auth_observer.with(|slot| *slot = Some(observer));
+    }
+
+    fn notify_local_auth(&self, peer_id: &str, event: LocalAuthLifecycle) {
+        if let Some(observer) = self.local_auth_observer.with(|slot| slot.clone()) {
+            observer(peer_id, event);
+        }
+    }
+
+    /// 递增指定对端的本机认证活跃计数，仅在 `0 -> 1` 时广播 `Started` 并返回配对的 RAII 守卫。
+    fn begin_local_auth_lifecycle(
+        self: &Arc<Self>,
+        peer_key: String,
+        peer_short: String,
+    ) -> LocalAuthLifecycleGuard {
+        let became_active = self.active_local_auth_counts.with(|counts| {
+            let entry = counts.entry(peer_key.clone()).or_insert(0);
+            *entry += 1;
+            *entry == 1
+        });
+        if became_active {
+            self.notify_local_auth(&peer_short, LocalAuthLifecycle::Started);
+        }
+        LocalAuthLifecycleGuard {
+            service: Arc::clone(self),
+            peer_key,
+            peer_short,
+        }
     }
 
     /// 同步当前生效账号、设备标识及持久化目录。
@@ -488,11 +563,15 @@ impl TrustService {
             .name("trust-local-auth".into())
             .spawn(move || {
                 let _permit = permit;
-                let auth_result = service.verifier.authenticate(
-                    &peer_short,
-                    LOCAL_AUTH_REASON,
-                    &cancel_for_thread,
-                );
+                let auth_result = {
+                    let _lifecycle_guard =
+                        service.begin_local_auth_lifecycle(peer_owned.clone(), peer_short.clone());
+                    service.verifier.authenticate(
+                        &peer_short,
+                        LOCAL_AUTH_REASON,
+                        &cancel_for_thread,
+                    )
+                };
                 // 按指针匹配清理令牌，避免误删后续新发起的验证。
                 service.sessions.with(|sessions| {
                     if let Some(sess) = sessions.get_mut(&peer_owned) {

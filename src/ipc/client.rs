@@ -80,6 +80,8 @@ struct IpcClientInner {
     disconnected_tx: watch::Sender<bool>,
     shutdown_tx: watch::Sender<bool>,
     activate_notify: Notify,
+    mirror_unlock_guard_queue: LatchMutex<VecDeque<bool>>,
+    mirror_unlock_guard_notify: Notify,
     open_mishare_queue: LatchMutex<VecDeque<ExternalMiShareSend>>,
     open_mishare_notify: Notify,
 }
@@ -140,6 +142,11 @@ impl IpcClientInner {
             }
             ServerEvent::ActivateWindow => {
                 self.activate_notify.notify_one();
+            }
+            ServerEvent::MirrorUnlockGuard { active } => {
+                self.mirror_unlock_guard_queue
+                    .with(|queue| queue.push_back(active));
+                self.mirror_unlock_guard_notify.notify_one();
             }
             ServerEvent::OpenMiShareSend { paths, append } => {
                 self.open_mishare_queue
@@ -403,6 +410,23 @@ impl IpcClient {
         self.inner.activate_notify.notified().await;
     }
 
+    /// 等待服务端推送下一次投屏解锁主窗口保序守卫状态变化（无丢失唤醒）。
+    pub(crate) async fn wait_mirror_unlock_guard(&self) -> bool {
+        loop {
+            let notified = self.inner.mirror_unlock_guard_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(active) = self
+                .inner
+                .mirror_unlock_guard_queue
+                .with(|queue| queue.pop_front())
+            {
+                return active;
+            }
+            notified.await;
+        }
+    }
+
     /// 等待服务端推送下一次外部互传待发送文件批次（无丢失唤醒）。
     pub(crate) async fn wait_open_mishare_send(&self) -> ExternalMiShareSend {
         loop {
@@ -574,6 +598,8 @@ async fn connect_on_shared_rt(data_dir: PathBuf, role: ClientRole) -> io::Result
         disconnected_tx,
         shutdown_tx,
         activate_notify: Notify::new(),
+        mirror_unlock_guard_queue: LatchMutex::new(VecDeque::new()),
+        mirror_unlock_guard_notify: Notify::new(),
         open_mishare_queue: LatchMutex::new(VecDeque::new()),
         open_mishare_notify: Notify::new(),
     });

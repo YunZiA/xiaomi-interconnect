@@ -148,7 +148,9 @@ mod tests {
                 aspect: None,
                 audio_enabled: false,
                 corner_radii_cfg: None,
-                is_subscreen: false,
+                phone_locked: false,
+                unlock_in_progress: false,
+                focus_generation: 0,
             },
             tx,
         );

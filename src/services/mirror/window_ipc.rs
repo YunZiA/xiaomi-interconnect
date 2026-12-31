@@ -126,17 +126,29 @@ pub(crate) enum HostControl {
         initial_aspect: Option<f32>,
         audio_enabled: bool,
         corner_radii_cfg: Option<CornerRadiiSpec>,
-        /// 是否为独立应用子屏（`screen_id > 0`），用于避免套用手机主屏默认大圆角遮罩。
+        /// 手机当前是否处于锁屏态且本机身份允许快捷解锁。
         #[serde(default)]
-        is_subscreen: bool,
+        phone_locked: bool,
+        /// 当前是否已有跨端解锁请求正在进行中。
+        #[serde(default)]
+        unlock_in_progress: bool,
+        /// 宿主请求恢复投屏窗口前台焦点的单调代次（`0` 表示无请求）。
+        #[serde(default)]
+        focus_generation: u64,
     },
     DisplayState {
         aspect: Option<f32>,
         audio_enabled: bool,
         corner_radii_cfg: Option<CornerRadiiSpec>,
-        /// 是否为独立应用子屏（`screen_id > 0`）。
+        /// 手机当前是否处于锁屏态且本机身份允许快捷解锁。
         #[serde(default)]
-        is_subscreen: bool,
+        phone_locked: bool,
+        /// 当前是否已有跨端解锁请求正在进行中。
+        #[serde(default)]
+        unlock_in_progress: bool,
+        /// 宿主请求恢复投屏窗口前台焦点的单调代次（`0` 表示无请求）。
+        #[serde(default)]
+        focus_generation: u64,
     },
     Stop,
 }
@@ -200,6 +212,7 @@ pub(crate) enum WindowEvent {
     },
     RequestIdr,
     ToggleAudio,
+    UnlockPhone,
     Closed,
 }
 
@@ -1099,7 +1112,9 @@ mod tests {
                 HostMessage::Control(HostControl::Init {
                     codec: MirrorCodecWire::H264,
                     audio_enabled: true,
-                    is_subscreen: true,
+                    phone_locked: true,
+                    unlock_in_progress: false,
+                    focus_generation: 0,
                     ..
                 })
             ));
@@ -1135,9 +1150,15 @@ mod tests {
                         bottom_left: 60,
                         bottom_right: 60,
                     }),
-                    is_subscreen: true,
+                    phone_locked: true,
+                    unlock_in_progress: true,
+                    focus_generation: 2,
                 })
             );
+
+            writer
+                .write_window_event(&WindowEvent::UnlockPhone)
+                .expect("发送快捷解锁事件");
 
             writer
                 .write_window_event(&WindowEvent::Finger {
@@ -1164,7 +1185,9 @@ mod tests {
                 initial_aspect: Some(9.0 / 20.0),
                 audio_enabled: true,
                 corner_radii_cfg: None,
-                is_subscreen: true,
+                phone_locked: true,
+                unlock_in_progress: false,
+                focus_generation: 0,
             })
             .expect("写入 Init");
 
@@ -1188,10 +1211,16 @@ mod tests {
                     bottom_left: 60,
                     bottom_right: 60,
                 }),
-                is_subscreen: true,
+                phone_locked: true,
+                unlock_in_progress: true,
+                focus_generation: 2,
             })
             .expect("写入显示状态");
 
+        assert_eq!(
+            host_reader.read_window_event().expect("读取快捷解锁事件"),
+            Some(WindowEvent::UnlockPhone)
+        );
         assert_eq!(
             host_reader.read_window_event().expect("读取触控事件"),
             Some(WindowEvent::Finger {
@@ -1205,6 +1234,34 @@ mod tests {
         drop(host_writer);
         drop(host_reader);
         client_thread.join().expect("客户端线程正常结束");
+
+        // 兼容旧版宿主携带的 `is_subscreen` 字段，反序列化时应静默忽略，新增锁屏字段默认 false。
+        let legacy_init: HostControl = serde_json::from_str(
+            r#"{"Init":{"title":"测试设备","source_ip":"192.0.2.10","codec":"H264","initial_aspect":0.5,"audio_enabled":true,"corner_radii_cfg":null,"is_subscreen":true}}"#,
+        )
+        .expect("旧版含 is_subscreen 字段的 Init JSON 应兼容反序列化");
+        assert!(matches!(
+            legacy_init,
+            HostControl::Init {
+                phone_locked: false,
+                unlock_in_progress: false,
+                focus_generation: 0,
+                ..
+            }
+        ));
+        let legacy_state: HostControl = serde_json::from_str(
+            r#"{"DisplayState":{"aspect":0.5,"audio_enabled":false,"corner_radii_cfg":null,"is_subscreen":true}}"#,
+        )
+        .expect("旧版含 is_subscreen 字段的 DisplayState JSON 应兼容反序列化");
+        assert!(matches!(
+            legacy_state,
+            HostControl::DisplayState {
+                phone_locked: false,
+                unlock_in_progress: false,
+                focus_generation: 0,
+                ..
+            }
+        ));
     }
 
     #[test]

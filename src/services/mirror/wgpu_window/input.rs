@@ -60,6 +60,7 @@ impl MirrorInputHandler {
     /// - 11：右上最小化
     /// - 12：右上缩放
     /// - 20、21、22：刷新 IDR、置顶、声音，原生标题栏靠右，其余靠左
+    /// - 23：锁屏态快捷解锁按钮（仅 `show_unlock == true` 时可见且可命中）
     /// - 30：可拖动区域
     /// - 0..=2：底部导航栏（最近任务、主页、返回）
     /// - -1：视频区域
@@ -70,6 +71,7 @@ impl MirrorInputHandler {
         win_h: f32,
         video_rect: [f32; 4],
         native_titlebar_height: f32,
+        show_unlock: bool,
     ) -> i32 {
         let bar_h = chrome_bar_height_for_window(win_h);
         let vx0 = video_rect[0];
@@ -94,9 +96,17 @@ impl MirrorInputHandler {
                 let scale = native_titlebar_height / 42.0;
                 (win_w - 92.0 * scale, native_titlebar_height * 0.5, scale)
             } else {
-                let scale = super::geometry::toolbar_scale(win_w, bar_h, video_rect);
+                let scale = super::geometry::toolbar_scale(win_w, bar_h, video_rect, show_unlock);
                 (sx0 + 24.0 * scale, sy0 + (vy0 - sy0) * 0.52, scale)
             };
+            if show_unlock {
+                let unlock_offset = if native { -34.0 } else { 102.0 };
+                if (x - (first + unlock_offset * scale)).abs() <= 15.0 * scale
+                    && (y - cy).abs() <= 13.0 * scale
+                {
+                    return 23;
+                }
+            }
             for (offset, id) in [(0.0, 21), (34.0, 20), (68.0, 22)] {
                 if (x - (first + offset * scale)).abs() <= 15.0 * scale
                     && (y - cy).abs() <= 13.0 * scale
@@ -132,7 +142,7 @@ impl MirrorInputHandler {
             (win_w - 4.0).max(1.0),
             (win_h - bar_h * 2.0).max(1.0),
         ];
-        Self::hit_test_chrome_with_rect(x, y, win_w, win_h, rect, 0.0)
+        Self::hit_test_chrome_with_rect(x, y, win_w, win_h, rect, 0.0, false)
     }
 
     fn pointer_target(&self, x: f32, y: f32, win_w: f32, win_h: f32, video_rect: [f32; 4]) -> i32 {
@@ -140,7 +150,15 @@ impl MirrorInputHandler {
         #[cfg(target_os = "windows")]
         return self.windows_target(x, y, [win_w, win_h], video_rect, [0.0; 4]);
         #[cfg(not(target_os = "windows"))]
-        Self::hit_test_chrome_with_rect(x, y, win_w, win_h, video_rect, self.native_titlebar_height)
+        Self::hit_test_chrome_with_rect(
+            x,
+            y,
+            win_w,
+            win_h,
+            video_rect,
+            self.native_titlebar_height,
+            self.control.phone_locked(),
+        )
     }
 
     pub(super) fn hit_test_nav_bar(x: f32, y: f32, win_w: f32, win_h: f32) -> i32 {
@@ -210,8 +228,11 @@ impl MirrorInputHandler {
 
     pub(super) fn tick_animation(&mut self) -> bool {
         let now = Instant::now();
-        let should_show =
-            self.hovering_chrome || self.pressed_id >= 0 || now < self.chrome_visible_until;
+        // 手机处于锁屏态时保持顶栏可见，方便用户直接点击快捷解锁按钮；解锁后自动恢复收起。
+        let should_show = self.hovering_chrome
+            || self.pressed_id >= 0
+            || now < self.chrome_visible_until
+            || self.control.phone_locked();
         let target = if should_show { 1.0f32 } else { 0.0f32 };
         if (self.chrome_anim - target).abs() < 0.0015 && self.chrome_vel.abs() < 0.015 {
             self.chrome_vel = 0.0;
@@ -307,6 +328,7 @@ impl MirrorInputHandler {
                     20 => self.control.request_idr_keyframe(),
                     21 => return ChromeAction::TogglePin,
                     22 => self.control.toggle_audio_routing(),
+                    23 => self.control.request_phone_unlock(),
                     _ => {}
                 }
             }
@@ -335,6 +357,7 @@ mod tests {
                     600.0 * scale,
                     [100.0, 64.0, 280.0, 460.0].map(|v| v * scale),
                     30.0 * scale,
+                    false,
                 )
             };
             assert_eq!(hit(414.0, 15.0), 21);
@@ -360,10 +383,110 @@ mod tests {
                 800.0,
                 [52.0, 60.0, 496.0, 680.0],
                 0.0,
+                false,
             )
         };
         assert_eq!([74.0, 108.0, 142.0].map(hit), [21, 20, 22]);
         assert_eq!([458.0, 492.0, 526.0].map(hit), [11, 12, 10]);
         assert_eq!(hit(300.0), 30);
+    }
+
+    #[test]
+    fn quick_unlock_button_hits_only_when_locked_and_never_overlaps_on_narrow_shell() {
+        // 原生标题栏（macOS）：锁定态按钮 23 位于置顶键 21 左侧 34 * scale，不影响 21/20/22 位置。
+        let native_unlocked = |x: f32| {
+            MirrorInputHandler::hit_test_chrome_with_rect(
+                x,
+                15.0,
+                480.0,
+                600.0,
+                [100.0, 64.0, 280.0, 460.0],
+                30.0,
+                false,
+            )
+        };
+        let native_locked = |x: f32| {
+            MirrorInputHandler::hit_test_chrome_with_rect(
+                x,
+                15.0,
+                480.0,
+                600.0,
+                [100.0, 64.0, 280.0, 460.0],
+                30.0,
+                true,
+            )
+        };
+        // 30 / 42 * 126 = 90 => 480 - 90 = 390
+        assert_eq!(native_unlocked(390.0), 30);
+        assert_eq!(native_locked(390.0), 23);
+        assert_eq!(native_locked(414.0), 21);
+
+        // 自绘标题栏（Windows/Linux）窄窗口（shell_width = 220px）：按钮 23 与 11 不重叠。
+        let narrow_rect = [2.0, 42.0, 216.0, 400.0];
+        let narrow_scale = super::super::geometry::toolbar_scale(220.0, 42.0, narrow_rect, true);
+        let unlock_x = 126.0 * narrow_scale;
+        let min_x = 220.0 - 92.0 * narrow_scale;
+        assert!(
+            min_x - unlock_x > 25.0 * narrow_scale,
+            "窄窗口下解锁键({unlock_x:.1})与最小化键({min_x:.1})不应重叠"
+        );
+        assert_eq!(
+            MirrorInputHandler::hit_test_chrome_with_rect(
+                unlock_x,
+                22.0,
+                220.0,
+                484.0,
+                narrow_rect,
+                0.0,
+                true,
+            ),
+            23
+        );
+        assert_eq!(
+            MirrorInputHandler::hit_test_chrome_with_rect(
+                min_x,
+                22.0,
+                220.0,
+                484.0,
+                narrow_rect,
+                0.0,
+                true,
+            ),
+            11
+        );
+    }
+
+    #[test]
+    fn chrome_stays_visible_while_phone_locked_and_unlock_click_emits_event() {
+        use super::super::session_control::{
+            MirrorWindowBackend, RemoteDisplayState, RemoteMirrorBridge,
+        };
+        use crate::services::mirror::window_ipc::WindowEvent;
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let bridge = RemoteMirrorBridge::new(
+            RemoteDisplayState {
+                aspect: Some(9.0 / 20.0),
+                audio_enabled: true,
+                corner_radii_cfg: None,
+                phone_locked: true,
+                unlock_in_progress: false,
+                focus_generation: 0,
+            },
+            tx,
+        );
+        let mut input = MirrorInputHandler::new("fixture", MirrorWindowBackend::Remote(bridge));
+        input.native_titlebar_height = 30.0;
+        input.chrome_anim = 0.0;
+        input.chrome_visible_until = std::time::Instant::now() - std::time::Duration::from_secs(5);
+        input.last_anim_tick = std::time::Instant::now() - std::time::Duration::from_millis(20);
+        // 即使不在悬停且超时，锁屏态仍驱动顶栏向 1.0 展开。
+        assert!(input.tick_animation());
+        assert!(input.chrome_anim > 0.0);
+
+        let rect = [100.0, 64.0, 280.0, 460.0];
+        let _ = input.on_target_down(23, 390.0, 15.0, rect);
+        let _ = input.on_left_up(390.0, 15.0, 480.0, 600.0, rect);
+        assert_eq!(rx.try_recv().ok(), Some(WindowEvent::UnlockPhone));
     }
 }

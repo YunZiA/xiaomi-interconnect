@@ -13,6 +13,10 @@ struct Uniforms {
     is_audio_on: u32,
     native_titlebar_height: f32,
     toolbar_scale: f32,
+    show_unlock: u32,
+    unlock_busy: u32,
+    _pad0: u32,
+    _pad1: u32,
 };
 
 @group(0) @binding(0) var tex_y: texture_2d<f32>;
@@ -104,6 +108,21 @@ fn speaker_distance(rel: vec2<f32>, audio_on: bool) -> f32 {
     return min(body, mark);
 }
 
+// 锁屏快捷解锁按钮的挂锁图标（约 12 逻辑像素外框）。
+fn lock_distance(p: vec2<f32>) -> f32 {
+    let body = abs(sd_rounded_box(p - vec2<f32>(0.0, 2.0), vec2<f32>(4.2, 3.4), 1.2));
+    let keyhole = sd_segment(p, vec2<f32>(0.0, 1.3), vec2<f32>(0.0, 2.9));
+    let arch_center = vec2<f32>(0.0, -2.5);
+    let q = vec2<f32>(abs(p.x), p.y);
+    let shackle_leg = sd_segment(q, vec2<f32>(2.5, -2.5), vec2<f32>(2.5, -1.4));
+    let shackle_arc = select(
+        length(q - vec2<f32>(2.5, -2.5)),
+        abs(length(p - arch_center) - 2.5),
+        p.y <= -2.5,
+    );
+    return min(min(body, keyhole), min(shackle_arc, shackle_leg));
+}
+
 // delta 是相对按钮中心的物理像素偏移，图标与底色共用缩放和状态样式。
 fn toolbar_button(bg: vec3<f32>, delta: vec2<f32>, s: f32, id: i32) -> vec3<f32> {
     let d = length(delta) - 11.5 * s;
@@ -115,7 +134,15 @@ fn toolbar_button(bg: vec3<f32>, delta: vec2<f32>, s: f32, id: i32) -> vec3<f32>
     let selected = (id == 21 && u.is_pinned != 0u) || (id == 22 && u.is_audio_on != 0u);
     var fill = vec3<f32>(select(0.882, 0.83, hovered));
     var ink = vec3<f32>(0.18, 0.18, 0.20);
-    if (selected) {
+    if (id == 23) {
+        let busy = u.unlock_busy != 0u;
+        fill = select(
+            vec3<f32>(0.83, 0.89, 0.98),
+            vec3<f32>(0.76, 0.84, 0.96),
+            hovered || pressed || busy,
+        );
+        ink = select(vec3<f32>(0.08, 0.38, 0.88), vec3<f32>(0.05, 0.28, 0.72), busy);
+    } else if (selected) {
         fill = select(vec3<f32>(0.83, 0.88, 0.96), vec3<f32>(0.78, 0.84, 0.94), hovered || pressed);
         ink = vec3<f32>(0.08, 0.38, 0.88);
     } else if (id == 10 && (hovered || pressed)) {
@@ -132,6 +159,7 @@ fn toolbar_button(bg: vec3<f32>, delta: vec2<f32>, s: f32, id: i32) -> vec3<f32>
         case 20: { stroke = refresh_distance(p); }
         // 主屏切换发声端，应用窗口仅切换本地静音。
         case 22: { stroke = speaker_distance(p, selected); }
+        case 23: { stroke = lock_distance(p); }
         case 11: { stroke = sd_segment(p, vec2<f32>(-4.2, 1.0), vec2<f32>(4.2, 1.0)); }
         case 12: { stroke = abs(sd_rounded_box(p, vec2<f32>(3.8), 0.8)); }
         case 10: { stroke = sd_segment(abs(p), vec2<f32>(0.0), vec2<f32>(3.6)); }
@@ -202,6 +230,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let scale = u.native_titlebar_height / 42.0;
         let cy = u.native_titlebar_height * 0.5;
         let top = vec2<f32>(px - u.win_width, py - cy);
+        if (u.show_unlock != 0u) {
+            col = toolbar_button(col, top + vec2<f32>(126.0 * scale, 0.0), scale, 23);
+        }
         col = toolbar_button(col, top + vec2<f32>(92.0 * scale, 0.0), scale, 21);
         col = toolbar_button(col, top + vec2<f32>(58.0 * scale, 0.0), scale, 20);
         col = toolbar_button(col, top + vec2<f32>(24.0 * scale, 0.0), scale, 22);
@@ -218,10 +249,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let scale = u.toolbar_scale;
         // 中心与按钮编号对应 input.rs 的 hit_test_chrome_with_rect。
         let top = vec2<f32>(px, top_py);
-        // 置顶、刷新 IDR、声音。
+        // 置顶、刷新 IDR、声音、以及锁屏态的快捷解锁。
         col = toolbar_button(col, top - vec2<f32>(sx0 + 24.0 * scale, cy), scale, 21);
         col = toolbar_button(col, top - vec2<f32>(sx0 + 58.0 * scale, cy), scale, 20);
         col = toolbar_button(col, top - vec2<f32>(sx0 + 92.0 * scale, cy), scale, 22);
+        if (u.show_unlock != 0u) {
+            col = toolbar_button(col, top - vec2<f32>(sx0 + 126.0 * scale, cy), scale, 23);
+        }
         // 最小化、缩放、关闭。
         col = toolbar_button(col, top - vec2<f32>(sx1 - 92.0 * scale, cy), scale, 11);
         col = toolbar_button(col, top - vec2<f32>(sx1 - 58.0 * scale, cy), scale, 12);

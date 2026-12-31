@@ -161,7 +161,7 @@ async fn unlock_phone_ipc_validates_target_and_routes_through_mirror_rpc() {
         Err(AppError::UnsupportedDevice)
     );
 
-    // 切换至平板身份后，跨端解锁入口应立即返回 UnsupportedDevice，不进入离线设备查找。
+    // 切换至平板身份后，跨端解锁仍受支持，应继续进入离线设备查找而非被身份门禁拒绝。
     harness
         .client
         .settings()
@@ -173,6 +173,15 @@ async fn unlock_phone_ipc_validates_target_and_routes_through_mirror_rpc() {
             .ipc
             .call_async(mirror_rpc::UnlockPhone {
                 device: "nonexistent-device".into(),
+            })
+            .await,
+        Err(AppError::DeviceOffline)
+    );
+    assert_eq!(
+        harness
+            .ipc
+            .call_async(mirror_rpc::UnlockPhone {
+                device: "default".into(),
             })
             .await,
         Err(AppError::UnsupportedDevice)

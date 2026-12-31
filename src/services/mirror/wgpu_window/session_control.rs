@@ -29,6 +29,8 @@ pub(crate) struct MirrorSessionContext {
     pub(crate) prefer_subprocess: bool,
     // 仅统计本次宿主装配实例中真正打开的原生投屏窗口。
     active_window_ips: Arc<LatchMutex<HashMap<WindowKey, Arc<AtomicBool>>>>,
+    /// 新投屏窗口完成就绪登记时唤醒等待方（如锁屏投屏自动解锁前等待窗口先出现）。
+    window_open_signal: Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
     ticket: Option<crate::services::mirror::session::MediaTicket>,
 }
 
@@ -38,7 +40,23 @@ pub(crate) struct RemoteDisplayState {
     pub(crate) aspect: Option<f32>,
     pub(crate) audio_enabled: bool,
     pub(crate) corner_radii_cfg: Option<CornerRadiiSpec>,
-    pub(crate) is_subscreen: bool,
+    /// 手机是否处于锁屏态且当前身份允许投屏窗口展示快捷解锁按钮。
+    pub(crate) phone_locked: bool,
+    /// 当前是否已有跨端解锁请求正在进行中。
+    pub(crate) unlock_in_progress: bool,
+    /// 宿主请求恢复投屏窗口前台焦点的单调代次。
+    pub(crate) focus_generation: u64,
+}
+
+/// 宿主侧投屏显示状态快照，供独立渲染子进程低频增量同步。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct MirrorDisplayStateSnapshot {
+    pub(crate) aspect: Option<f32>,
+    pub(crate) audio_enabled: bool,
+    pub(crate) corner_radii_cfg: Option<CornerRadiiSpec>,
+    pub(crate) phone_locked: bool,
+    pub(crate) unlock_in_progress: bool,
+    pub(crate) focus_generation: u64,
 }
 
 /// 投屏窗口子进程侧与宿主通信的轻量桥接状态。
@@ -63,13 +81,17 @@ impl RemoteMirrorBridge {
         aspect: Option<f32>,
         audio_enabled: bool,
         corner_radii_cfg: Option<CornerRadiiSpec>,
-        is_subscreen: bool,
+        phone_locked: bool,
+        unlock_in_progress: bool,
+        focus_generation: u64,
     ) {
         self.state.with(|guard| {
             guard.aspect = aspect;
             guard.audio_enabled = audio_enabled;
             guard.corner_radii_cfg = corner_radii_cfg;
-            guard.is_subscreen = is_subscreen;
+            guard.phone_locked = phone_locked;
+            guard.unlock_in_progress = unlock_in_progress;
+            guard.focus_generation = focus_generation;
         });
     }
 
@@ -183,6 +205,60 @@ impl MirrorSessionContext {
             self.active_window_ips.with(|windows| {
                 windows.insert((trimmed.to_string(), self.screen().cloned()), stop);
             });
+            if let Ok(mut rev) = self.window_open_signal.0.lock() {
+                *rev = rev.wrapping_add(1).max(1);
+                self.window_open_signal.1.notify_all();
+            }
+        }
+    }
+
+    /// 阻塞等待目标设备对应的投屏窗口完成打开登记，避免锁屏自动解锁抢跑在投屏窗建窗之前。
+    pub(crate) fn wait_for_window_open(
+        &self,
+        candidates: &[String],
+        timeout: std::time::Duration,
+        should_stop: impl Fn() -> bool,
+    ) -> bool {
+        let matches_open = || {
+            self.active_window_ips.with(|windows| {
+                if candidates.is_empty() {
+                    return !windows.is_empty();
+                }
+                windows.keys().any(|(ip, screen)| {
+                    candidates.iter().any(|c| {
+                        let c = c.trim();
+                        !c.is_empty()
+                            && (ip.eq_ignore_ascii_case(c)
+                                || screen
+                                    .as_ref()
+                                    .is_some_and(|key| key.peer_id.eq_ignore_ascii_case(c)))
+                    })
+                })
+            })
+        };
+        if matches_open() {
+            return true;
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        let Ok(mut rev) = self.window_open_signal.0.lock() else {
+            return matches_open();
+        };
+        loop {
+            if matches_open() {
+                return true;
+            }
+            if should_stop() {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return matches_open();
+            }
+            let step = remaining.min(std::time::Duration::from_millis(80));
+            let Ok((next_rev, _)) = self.window_open_signal.1.wait_timeout(rev, step) else {
+                return matches_open();
+            };
+            rev = next_rev;
         }
     }
 
@@ -317,47 +393,54 @@ impl MirrorSessionHandles<'_> {
     }
 }
 
-/// 判断当前投屏会话上下文是否指向独立应用子屏（`screen_id > 0`）。
-fn context_is_subscreen(context: &MirrorSessionContext, source_ip: &str) -> bool {
-    if context
-        .ticket
-        .as_ref()
-        .and_then(|ticket| ticket.screen())
-        .is_some_and(|key| key.screen_id > 0)
-    {
-        return true;
-    }
-    context
-        .handles()
-        .and_then(|host| context.config(&host.mirror_cast, source_ip))
-        .is_some_and(|cfg| cfg.screen_id > 0)
-}
-
-/// 读取宿主侧当前投屏显示状态快照（宽高比、音频开关、屏幕圆角规格、是否为应用子屏），供子进程同步使用。
-pub(crate) fn snapshot_display_state(
+/// 解析当前投屏窗口应使用的物理圆角规格：
+/// 1. 优先采用当前屏幕自身上报的非零 `rounded_corner_radius`；
+/// 2. 否则继承同设备主屏（`screen_id == 0`）上报的非零圆角；
+/// 3. 均无有效上报时返回 `None`，由渲染层统一回退至短边 `8.2%` 手机圆角。
+fn resolve_corner_radii_spec(
     context: &MirrorSessionContext,
     source_ip: &str,
-) -> (Option<f32>, bool, Option<CornerRadiiSpec>, bool) {
-    let backend = MirrorWindowBackend::InProcess(Arc::new(context.clone()));
-    let aspect = query_protocol_video_aspect(&backend, source_ip);
-    let audio_enabled = query_mirror_audio_enabled(&backend, source_ip);
-    let corner_radii_cfg = context
-        .handles()
-        .and_then(|host| context.config(&host.mirror_cast, source_ip))
-        .and_then(|cfg| {
-            let rc = cfg.rounded_corner_radius?;
+) -> Option<CornerRadiiSpec> {
+    let host = context.handles()?;
+    if let Some(cfg) = context.config(&host.mirror_cast, source_ip) {
+        if let Some(rc) = cfg.rounded_corner_radius.filter(|r| r.is_non_zero()) {
             let (ew, eh) = cfg.effective_dimensions();
-            Some(CornerRadiiSpec {
+            return Some(CornerRadiiSpec {
                 effective_width: ew,
                 effective_height: eh,
                 top_left: rc.top_left,
                 top_right: rc.top_right,
                 bottom_left: rc.bottom_left,
                 bottom_right: rc.bottom_right,
-            })
-        });
-    let is_subscreen = context_is_subscreen(context, source_ip);
-    (aspect, audio_enabled, corner_radii_cfg, is_subscreen)
+            });
+        }
+    }
+    let peer_id = context.screen().map(|key| key.peer_id.as_str());
+    let (ew, eh, rc) = host.mirror_cast.device_corner_radii(peer_id, source_ip)?;
+    Some(CornerRadiiSpec {
+        effective_width: ew,
+        effective_height: eh,
+        top_left: rc.top_left,
+        top_right: rc.top_right,
+        bottom_left: rc.bottom_left,
+        bottom_right: rc.bottom_right,
+    })
+}
+
+/// 读取宿主侧当前投屏显示状态快照（宽高比、音频开关、屏幕圆角规格、锁屏态、解锁中状态与焦点恢复代次），供子进程同步使用。
+pub(crate) fn snapshot_display_state(
+    context: &MirrorSessionContext,
+    source_ip: &str,
+) -> MirrorDisplayStateSnapshot {
+    let backend = MirrorWindowBackend::InProcess(Arc::new(context.clone()));
+    MirrorDisplayStateSnapshot {
+        aspect: query_protocol_video_aspect(&backend, source_ip),
+        audio_enabled: query_mirror_audio_enabled(&backend, source_ip),
+        corner_radii_cfg: resolve_corner_radii_spec(context, source_ip),
+        phone_locked: query_mirror_phone_locked(&backend, source_ip),
+        unlock_in_progress: query_mirror_unlock_in_progress(&backend, source_ip),
+        focus_generation: query_mirror_focus_generation(&backend, source_ip),
+    }
 }
 
 pub(super) fn query_protocol_video_aspect(
@@ -390,39 +473,20 @@ pub(super) fn query_protocol_video_aspect(
     None
 }
 
-/// 根据设备通过 `ProtoScreenConfigurationChanged` 上报的 `rounded_corner_radius` 计算当前视频区域的四角半径；
-/// 独立应用子屏（`screen_id > 0`）未显式上报圆角时返回 `[0.0; 4]` 避免裁切内容，
-/// 主屏（`screen_id == 0`）未上报或尚未建立 `mirror:cast` 会话时回退至按画面短边 `8.2%` 估算的手机屏幕圆角。
+/// 根据当前屏幕或同设备主屏上报的 `rounded_corner_radius` 计算视频区域的四角半径；
+/// 主屏与独立应用子屏遵循同一策略：均未上报有效圆角时统一回退至按画面短边 `8.2%` 估算的手机屏幕圆角。
 pub(super) fn compute_screen_corner_radii(
     backend: &MirrorWindowBackend,
     source_ip: &str,
     video_w: f32,
     video_h: f32,
 ) -> [f32; 4] {
-    match backend {
-        MirrorWindowBackend::InProcess(context) => {
-            if let Some(host) = context.handles() {
-                if let Some(cfg) = context.config(&host.mirror_cast, source_ip) {
-                    if let Some(radii) = cfg.scaled_corner_radii(video_w, video_h) {
-                        return radii;
-                    }
-                }
-            }
-            if context_is_subscreen(context, source_ip) {
-                return [0.0; 4];
-            }
-        }
-        MirrorWindowBackend::Remote(bridge) => {
-            let (spec, is_subscreen) = bridge
-                .state
-                .with(|guard| (guard.corner_radii_cfg, guard.is_subscreen));
-            if let Some(radii) = spec.and_then(|s| s.scaled_corner_radii(video_w, video_h)) {
-                return radii;
-            }
-            if is_subscreen {
-                return [0.0; 4];
-            }
-        }
+    let spec = match backend {
+        MirrorWindowBackend::InProcess(context) => resolve_corner_radii_spec(context, source_ip),
+        MirrorWindowBackend::Remote(bridge) => bridge.state.with(|guard| guard.corner_radii_cfg),
+    };
+    if let Some(radii) = spec.and_then(|s| s.scaled_corner_radii(video_w, video_h)) {
+        return radii;
     }
     let fallback_r = (video_w.min(video_h) * 0.082).clamp(20.0, 74.0);
     [fallback_r; 4]
@@ -446,6 +510,66 @@ pub(super) fn query_mirror_audio_enabled(backend: &MirrorWindowBackend, source_i
         return sink.is_audio_enabled_for(source_ip);
     }
     host.mirror_cast.is_audio_to_sink_for(source_ip)
+}
+
+/// 查询当前投屏窗口是否应显示快捷解锁按钮（手机处于锁屏态且本机身份支持跨端解锁）。
+pub(super) fn query_mirror_phone_locked(backend: &MirrorWindowBackend, source_ip: &str) -> bool {
+    let context = match backend {
+        MirrorWindowBackend::InProcess(ctx) => ctx,
+        MirrorWindowBackend::Remote(bridge) => {
+            return bridge.state.with(|guard| guard.phone_locked);
+        }
+    };
+    let Some(host) = context.handles() else {
+        return false;
+    };
+    let target = context
+        .screen()
+        .map(|key| key.peer_id.as_str())
+        .unwrap_or(source_ip);
+    host.mirror_cast.can_quick_unlock_for(target)
+}
+
+/// 查询当前投屏设备是否已有进行中的跨端解锁请求。
+pub(super) fn query_mirror_unlock_in_progress(
+    backend: &MirrorWindowBackend,
+    source_ip: &str,
+) -> bool {
+    let context = match backend {
+        MirrorWindowBackend::InProcess(ctx) => ctx,
+        MirrorWindowBackend::Remote(bridge) => {
+            return bridge.state.with(|guard| guard.unlock_in_progress);
+        }
+    };
+    let Some(host) = context.handles() else {
+        return false;
+    };
+    let target = context
+        .screen()
+        .map(|key| key.peer_id.as_str())
+        .unwrap_or(source_ip);
+    host.mirror_cast.is_unlock_in_progress_for(target)
+}
+
+/// 查询宿主下发给当前投屏窗口的焦点恢复代次（`0` 表示尚未请求恢复）。
+pub(super) fn query_mirror_focus_generation(
+    backend: &MirrorWindowBackend,
+    source_ip: &str,
+) -> u64 {
+    let context = match backend {
+        MirrorWindowBackend::InProcess(ctx) => ctx,
+        MirrorWindowBackend::Remote(bridge) => {
+            return bridge.state.with(|guard| guard.focus_generation);
+        }
+    };
+    let Some(host) = context.handles() else {
+        return 0;
+    };
+    let target = context
+        .screen()
+        .map(|key| key.peer_id.as_str())
+        .unwrap_or(source_ip);
+    host.mirror_cast.window_focus_generation_for(target)
 }
 
 /// 解析可读的投屏设备名称（如 `"Xiaomi 15"`），不在窗口标题栏暴露原始 IP 地址。
@@ -680,6 +804,30 @@ impl MirrorWindowControl {
         request_idr_keyframe_for(&self.backend, &self.source_ip);
     }
 
+    /// 当前投屏窗口是否应展示快捷解锁按钮（手机处于锁屏态且本机身份支持解锁）。
+    pub(crate) fn phone_locked(&self) -> bool {
+        query_mirror_phone_locked(&self.backend, &self.source_ip)
+    }
+
+    /// 从投屏窗口快捷解锁按钮发起跨端解锁请求（非阻塞，宿主派发至后台线程）。
+    pub(crate) fn request_phone_unlock(&self) {
+        match &self.backend {
+            MirrorWindowBackend::Remote(bridge) => {
+                bridge.send_event(WindowEvent::UnlockPhone);
+            }
+            MirrorWindowBackend::InProcess(context) => {
+                if let Some(host) = context.handles() {
+                    let target = context
+                        .screen()
+                        .map(|key| key.peer_id.as_str())
+                        .unwrap_or(&self.source_ip);
+                    host.mirror_cast
+                        .trigger_unlock(target, "mirror_window_button");
+                }
+            }
+        }
+    }
+
     pub(crate) fn toggle_audio_routing(&self) {
         match &self.backend {
             MirrorWindowBackend::Remote(bridge) => {
@@ -845,6 +993,7 @@ pub(crate) fn dispatch_remote_window_event(control: &MirrorWindowControl, event:
         WindowEvent::AndroidCommand { cmd_type } => control.send_android_command(cmd_type),
         WindowEvent::RequestIdr => control.request_idr_keyframe(),
         WindowEvent::ToggleAudio => control.toggle_audio_routing(),
+        WindowEvent::UnlockPhone => control.request_phone_unlock(),
         WindowEvent::Hello { .. }
         | WindowEvent::Ready
         | WindowEvent::Failed { .. }
@@ -856,39 +1005,53 @@ pub(crate) fn dispatch_remote_window_event(control: &MirrorWindowControl, event:
 mod corner_radii_tests {
     use super::*;
     use crate::services::mirror::protocol::{
-        ProtoScreenConfigurationChanged, screen_config,
+        ProtoScreenConfigurationChanged, ScreenCornerRect, screen_config,
     };
 
     #[test]
-    fn remote_subscreen_without_explicit_radius_uses_square_corners() {
+    fn remote_screen_uses_explicit_radii_or_falls_back_to_phone_corners() {
         let (tx, _rx) = std::sync::mpsc::channel();
-        let subscreen = MirrorWindowBackend::Remote(RemoteMirrorBridge::new(
+        let unspec = MirrorWindowBackend::Remote(RemoteMirrorBridge::new(
             RemoteDisplayState {
-                aspect: Some(1.5),
+                aspect: Some(9.0 / 20.0),
                 audio_enabled: false,
                 corner_radii_cfg: None,
-                is_subscreen: true,
+                phone_locked: false,
+                unlock_in_progress: false,
+                focus_generation: 0,
+            },
+            tx.clone(),
+        ));
+        let expected_fallback = (600.0_f32.min(1300.0) * 0.082).clamp(20.0, 74.0);
+        assert_eq!(
+            compute_screen_corner_radii(&unspec, "192.0.2.10", 600.0, 1300.0),
+            [expected_fallback; 4]
+        );
+
+        let all_zero = MirrorWindowBackend::Remote(RemoteMirrorBridge::new(
+            RemoteDisplayState {
+                aspect: Some(9.0 / 20.0),
+                audio_enabled: true,
+                corner_radii_cfg: Some(CornerRadiiSpec {
+                    effective_width: 1200,
+                    effective_height: 2400,
+                    top_left: 0,
+                    top_right: 0,
+                    bottom_left: 0,
+                    bottom_right: 0,
+                }),
+                phone_locked: false,
+                unlock_in_progress: false,
+                focus_generation: 0,
             },
             tx.clone(),
         ));
         assert_eq!(
-            compute_screen_corner_radii(&subscreen, "192.0.2.10", 1200.0, 800.0),
-            [0.0; 4]
+            compute_screen_corner_radii(&all_zero, "192.0.2.10", 600.0, 1300.0),
+            [expected_fallback; 4]
         );
 
-        let main_screen = MirrorWindowBackend::Remote(RemoteMirrorBridge::new(
-            RemoteDisplayState {
-                aspect: Some(9.0 / 20.0),
-                audio_enabled: true,
-                corner_radii_cfg: None,
-                is_subscreen: false,
-            },
-            tx.clone(),
-        ));
-        let main_radii = compute_screen_corner_radii(&main_screen, "192.0.2.10", 600.0, 1300.0);
-        assert!(main_radii.iter().all(|&r| r >= 20.0 && r <= 74.0));
-
-        let explicit_subscreen = MirrorWindowBackend::Remote(RemoteMirrorBridge::new(
+        let explicit = MirrorWindowBackend::Remote(RemoteMirrorBridge::new(
             RemoteDisplayState {
                 aspect: Some(9.0 / 20.0),
                 audio_enabled: false,
@@ -900,24 +1063,32 @@ mod corner_radii_tests {
                     bottom_left: 40,
                     bottom_right: 40,
                 }),
-                is_subscreen: true,
+                phone_locked: false,
+                unlock_in_progress: false,
+                focus_generation: 0,
             },
             tx,
         ));
         assert_eq!(
-            compute_screen_corner_radii(&explicit_subscreen, "192.0.2.10", 600.0, 1200.0),
+            compute_screen_corner_radii(&explicit, "192.0.2.10", 600.0, 1200.0),
             [20.0; 4]
         );
     }
 
     #[test]
-    fn in_process_subscreen_without_explicit_radius_uses_square_corners() {
+    fn subscreen_inherits_same_device_main_screen_corner_radii_even_after_main_closes() {
         let cast = Arc::new(CastSession::new());
         let mirror_cast = Arc::new(MirrorCastChannelService::new("FIXTURE_PC", "测试电脑"));
         let signaling = Arc::new(MiPlaySignalingService::new(0x1234, "AABBCCDDEEFF"));
-        let peer = "FIXTURE_PHONE";
+        let peer = "FIXTURE_PHONE_A";
         mirror_cast.set_peer_ip(peer, "192.0.2.20");
 
+        let main_rc = ScreenCornerRect {
+            top_left: 120,
+            top_right: 120,
+            bottom_left: 120,
+            bottom_right: 120,
+        };
         mirror_cast
             .handle_message(
                 peer,
@@ -926,9 +1097,10 @@ mod corner_radii_tests {
                         screen_id: 0,
                         session_id: 100,
                         port: 7236,
-                        width: 1220,
-                        height: 2656,
+                        width: 1200,
+                        height: 2400,
                         configuration: screen_config::ON_CREATE,
+                        rounded_corner_radius: Some(main_rc),
                         ..Default::default()
                     },
                 )),
@@ -942,9 +1114,54 @@ mod corner_radii_tests {
                         screen_id: 1,
                         session_id: 101,
                         port: 7237,
-                        width: 1220,
-                        height: 2656,
+                        width: 1200,
+                        height: 2400,
                         configuration: screen_config::ON_CREATE,
+                        rounded_corner_radius: None,
+                        ..Default::default()
+                    },
+                )),
+            )
+            .unwrap();
+        mirror_cast
+            .handle_message(
+                peer,
+                MirrorCastMessage::ScreenConfigurationChanged(Box::new(
+                    ProtoScreenConfigurationChanged {
+                        screen_id: 2,
+                        session_id: 102,
+                        port: 7238,
+                        width: 1200,
+                        height: 2400,
+                        configuration: screen_config::ON_CREATE,
+                        rounded_corner_radius: Some(ScreenCornerRect {
+                            top_left: 0,
+                            top_right: 0,
+                            bottom_left: 0,
+                            bottom_right: 0,
+                        }),
+                        ..Default::default()
+                    },
+                )),
+            )
+            .unwrap();
+        mirror_cast
+            .handle_message(
+                peer,
+                MirrorCastMessage::ScreenConfigurationChanged(Box::new(
+                    ProtoScreenConfigurationChanged {
+                        screen_id: 3,
+                        session_id: 103,
+                        port: 7239,
+                        width: 1200,
+                        height: 2400,
+                        configuration: screen_config::ON_CREATE,
+                        rounded_corner_radius: Some(ScreenCornerRect {
+                            top_left: 40,
+                            top_right: 40,
+                            bottom_left: 40,
+                            bottom_right: 40,
+                        }),
                         ..Default::default()
                     },
                 )),
@@ -958,28 +1175,233 @@ mod corner_radii_tests {
             ..Default::default()
         };
 
-        let main_key = MirrorScreenKey::new(peer, &mirror_cast.screen_config(peer, 0).unwrap());
-        let main_ticket = cast.fixture_screen(main_key, 7236);
-        let main_ctx = base_ctx.for_media(Some(main_ticket));
-        let main_radii = compute_screen_corner_radii(
-            &MirrorWindowBackend::InProcess(main_ctx),
-            "192.0.2.20",
-            600.0,
-            1300.0,
-        );
-        assert!(main_radii.iter().all(|&r| r >= 20.0 && r <= 74.0));
+        let make_ctx = |screen_id: u32, port: u16| {
+            let key = MirrorScreenKey::new(peer, &mirror_cast.screen_config(peer, screen_id).unwrap());
+            let ticket = cast.fixture_screen(key, port);
+            base_ctx.for_media(Some(ticket))
+        };
 
-        let sub_key = MirrorScreenKey::new(peer, &mirror_cast.screen_config(peer, 1).unwrap());
-        let sub_ticket = cast.fixture_screen(sub_key, 7237);
-        let sub_ctx = base_ctx.for_media(Some(sub_ticket));
+        let sub1_ctx = make_ctx(1, 7237);
+        let sub2_ctx = make_ctx(2, 7238);
+        let sub3_ctx = make_ctx(3, 7239);
+
+        // 未上报圆角与全 0 圆角的子屏均应继承主屏 120px 圆角，在 600x1200 显示区等比缩放为 60px。
+        for ctx in [&sub1_ctx, &sub2_ctx] {
+            assert_eq!(
+                compute_screen_corner_radii(
+                    &MirrorWindowBackend::InProcess(Arc::clone(ctx)),
+                    "192.0.2.20",
+                    600.0,
+                    1200.0,
+                ),
+                [60.0; 4]
+            );
+            let snap = snapshot_display_state(ctx, "192.0.2.20");
+            let (tx, _rx) = std::sync::mpsc::channel();
+            let remote = MirrorWindowBackend::Remote(RemoteMirrorBridge::new(
+                RemoteDisplayState {
+                    aspect: snap.aspect,
+                    audio_enabled: snap.audio_enabled,
+                    corner_radii_cfg: snap.corner_radii_cfg,
+                    phone_locked: snap.phone_locked,
+                    unlock_in_progress: snap.unlock_in_progress,
+                    focus_generation: snap.focus_generation,
+                },
+                tx,
+            ));
+            assert_eq!(
+                compute_screen_corner_radii(&remote, "192.0.2.20", 600.0, 1200.0),
+                [60.0; 4]
+            );
+        }
+
+        // 自身上报了非零圆角的子屏优先使用自身配置（40px -> 20px）。
         assert_eq!(
             compute_screen_corner_radii(
-                &MirrorWindowBackend::InProcess(sub_ctx),
+                &MirrorWindowBackend::InProcess(Arc::clone(&sub3_ctx)),
                 "192.0.2.20",
+                600.0,
+                1200.0,
+            ),
+            [20.0; 4]
+        );
+
+        // 关闭主屏（ON_HIDE）后，同设备子屏仍继续继承缓存的设备主屏圆角。
+        mirror_cast
+            .handle_message(
+                peer,
+                MirrorCastMessage::ScreenConfigurationChanged(Box::new(
+                    ProtoScreenConfigurationChanged {
+                        screen_id: 0,
+                        session_id: 100,
+                        configuration: screen_config::ON_HIDE,
+                        ..Default::default()
+                    },
+                )),
+            )
+            .unwrap();
+        assert!(mirror_cast.screen_config(peer, 0).is_none());
+        assert_eq!(
+            compute_screen_corner_radii(
+                &MirrorWindowBackend::InProcess(sub1_ctx),
+                "192.0.2.20",
+                600.0,
+                1200.0,
+            ),
+            [60.0; 4]
+        );
+    }
+
+    #[test]
+    fn subscreen_without_device_corner_radii_falls_back_to_main_screen_ratio_and_isolates_peers() {
+        let cast = Arc::new(CastSession::new());
+        let mirror_cast = Arc::new(MirrorCastChannelService::new("FIXTURE_PC", "测试电脑"));
+        let signaling = Arc::new(MiPlaySignalingService::new(0x1234, "AABBCCDDEEFF"));
+
+        let peer_a = "FIXTURE_PHONE_A";
+        let peer_b = "FIXTURE_PHONE_B";
+        mirror_cast.set_peer_ip(peer_a, "192.0.2.21");
+        mirror_cast.set_peer_ip(peer_b, "192.0.2.22");
+
+        mirror_cast
+            .handle_message(
+                peer_a,
+                MirrorCastMessage::ScreenConfigurationChanged(Box::new(
+                    ProtoScreenConfigurationChanged {
+                        screen_id: 0,
+                        session_id: 200,
+                        port: 7236,
+                        width: 1200,
+                        height: 2400,
+                        configuration: screen_config::ON_CREATE,
+                        rounded_corner_radius: Some(ScreenCornerRect {
+                            top_left: 120,
+                            top_right: 120,
+                            bottom_left: 120,
+                            bottom_right: 120,
+                        }),
+                        ..Default::default()
+                    },
+                )),
+            )
+            .unwrap();
+        mirror_cast
+            .handle_message(
+                peer_b,
+                MirrorCastMessage::ScreenConfigurationChanged(Box::new(
+                    ProtoScreenConfigurationChanged {
+                        screen_id: 1,
+                        session_id: 201,
+                        port: 7237,
+                        width: 1220,
+                        height: 2656,
+                        configuration: screen_config::ON_CREATE,
+                        rounded_corner_radius: None,
+                        ..Default::default()
+                    },
+                )),
+            )
+            .unwrap();
+
+        let base_ctx = MirrorSessionContext {
+            cast: Arc::downgrade(&cast),
+            mirror_cast: Arc::downgrade(&mirror_cast),
+            signaling: Arc::downgrade(&signaling),
+            ..Default::default()
+        };
+        let sub_b_key = MirrorScreenKey::new(peer_b, &mirror_cast.screen_config(peer_b, 1).unwrap());
+        let sub_b_ctx = base_ctx.for_media(Some(cast.fixture_screen(sub_b_key, 7237)));
+
+        let expected_fallback = (600.0_f32.min(1300.0) * 0.082).clamp(20.0, 74.0);
+        assert_eq!(
+            compute_screen_corner_radii(
+                &MirrorWindowBackend::InProcess(Arc::clone(&sub_b_ctx)),
+                "192.0.2.22",
                 600.0,
                 1300.0,
             ),
-            [0.0; 4]
+            [expected_fallback; 4]
+        );
+        let snap = snapshot_display_state(&sub_b_ctx, "192.0.2.22");
+        assert_eq!(snap.corner_radii_cfg, None);
+    }
+
+    #[test]
+    fn phone_locked_state_syncs_in_snapshot_and_unlock_event_dispatches_callback() {
+        use crate::services::mirror::protocol::{
+            MirrorCastMessage, ProtoValueChanged, proto_simple_event,
+        };
+        let cast = Arc::new(CastSession::new());
+        let mirror_cast = Arc::new(MirrorCastChannelService::new("FIXTURE_PC", "测试电脑"));
+        let signaling = Arc::new(MiPlaySignalingService::new(0x1234, "AABBCCDDEEFF"));
+        let peer = "FIXTURE_PHONE_LOCK";
+        mirror_cast.set_peer_ip(peer, "192.0.2.30");
+
+        let triggered = Arc::new(std::sync::Mutex::new(Vec::<(String, &'static str)>::new()));
+        let capture = Arc::clone(&triggered);
+        mirror_cast.set_unlock_request_callback(Arc::new(move |peer_id, source| {
+            capture.lock().unwrap().push((peer_id.to_owned(), source));
+        }));
+
+        mirror_cast
+            .handle_message(
+                peer,
+                MirrorCastMessage::ValueChanged(ProtoValueChanged {
+                    value_type: ProtoValueChanged::VALUE_TYPE_KEYGUARD_LOCK,
+                    screen_id: 0,
+                    value: Some(proto_simple_event::Value::VBool(true)),
+                    ack: false,
+                    is_sub_screen: false,
+                }),
+            )
+            .unwrap();
+
+        let ctx = Arc::new(MirrorSessionContext {
+            cast: Arc::downgrade(&cast),
+            mirror_cast: Arc::downgrade(&mirror_cast),
+            signaling: Arc::downgrade(&signaling),
+            ..Default::default()
+        });
+        let snap = snapshot_display_state(&ctx, "192.0.2.30");
+        assert!(snap.phone_locked);
+        assert!(!snap.unlock_in_progress);
+        assert_eq!(snap.focus_generation, 0);
+
+        mirror_cast.request_window_focus_for(peer);
+        let snap_after = snapshot_display_state(&ctx, "192.0.2.30");
+        assert_eq!(snap_after.focus_generation, 1);
+
+        let control = MirrorWindowControl::new("192.0.2.30", MirrorWindowBackend::from(ctx));
+        assert!(control.phone_locked());
+        dispatch_remote_window_event(&control, WindowEvent::UnlockPhone);
+        assert_eq!(
+            triggered.lock().unwrap().as_slice(),
+            &[("192.0.2.30".to_string(), "mirror_window_button")]
+        );
+    }
+
+    #[test]
+    fn wait_for_window_open_wakes_immediately_on_registration() {
+        let ctx = Arc::new(MirrorSessionContext::default());
+        let ctx_bg = Arc::clone(&ctx);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            ctx_bg.register_window_open("192.0.2.44", stop_bg);
+        });
+
+        let start = std::time::Instant::now();
+        let opened = ctx.wait_for_window_open(
+            &["192.0.2.44".to_string()],
+            std::time::Duration::from_millis(500),
+            || false,
+        );
+        handle.join().unwrap();
+        assert!(opened);
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(300),
+            "窗口登记后应立即唤醒等待方"
         );
     }
 }

@@ -346,6 +346,16 @@ pub struct ScreenCornerRect {
     pub bottom_right: u32,
 }
 
+impl ScreenCornerRect {
+    /// 是否包含任意非零圆角半径。
+    pub fn is_non_zero(&self) -> bool {
+        self.top_left > 0
+            || self.top_right > 0
+            || self.bottom_left > 0
+            || self.bottom_right > 0
+    }
+}
+
 /// 线路消息 `duo.screen.ProtoScreenConfigurationChanged`，来源：`Screen.java:32`。
 #[derive(Clone, PartialEq, Message)]
 pub struct ProtoScreenConfigurationChanged {
@@ -1556,14 +1566,32 @@ pub struct ProtoValueChanged {
 }
 
 impl ProtoValueChanged {
+    /// `DeviceStatusManager` 设备类型属性编号（`value_type = 1`）。
+    pub const VALUE_TYPE_DEVICE_TYPE: i32 = 1;
+    /// `DeviceStatusManager` 息屏/亮屏状态属性编号（`value_type = 2`）。
+    pub const VALUE_TYPE_SCREEN_LOCK: i32 = 2;
+    /// `DeviceStatusManager` 锁屏（Keyguard）状态属性编号（`value_type = 6`，`VBool(true)` 表示当前处于锁屏态）。
+    pub const VALUE_TYPE_KEYGUARD_LOCK: i32 = 6;
+
     /// 构造 `LiveScreenViewController.onCreate` 回发的桌面端设备类型通知（Mac/PC 为 `device_type = 2`）。
     pub fn device_type(device_type: u32) -> Self {
         Self {
-            value_type: 1,
+            value_type: Self::VALUE_TYPE_DEVICE_TYPE,
             screen_id: 0,
             value: Some(proto_simple_event::Value::VUint32(device_type)),
             ack: false,
             is_sub_screen: false,
+        }
+    }
+
+    /// 若该消息携带手机锁屏（Keyguard）状态（`value_type = 6`），返回当前是否锁屏。
+    pub fn keyguard_locked(&self) -> Option<bool> {
+        if self.value_type != Self::VALUE_TYPE_KEYGUARD_LOCK {
+            return None;
+        }
+        match self.value {
+            Some(proto_simple_event::Value::VBool(locked)) => Some(locked),
+            _ => None,
         }
     }
 }

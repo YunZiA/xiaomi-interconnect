@@ -114,6 +114,8 @@ pub(crate) struct Runtime {
     wifi_self_test: Arc<wifi_self_test::WifiSelfTestManager>,
     idle_memory: Arc<crate::host::memory::IdleMemoryCoordinator>,
     _idle_trim_hook: LatchMutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// 投屏触发本机身份认证起止时通知桌面 IPC 广播主窗口保序守卫的回调。
+    mirror_unlock_guard_sink: LatchMutex<Option<Arc<dyn Fn(bool) + Send + Sync>>>,
     closed: AtomicBool,
     pub(crate) changes: Arc<Changes>,
 }
@@ -405,6 +407,7 @@ impl Runtime {
             wifi_self_test: Arc::new(wifi_self_test::WifiSelfTestManager::default()),
             idle_memory: Arc::clone(&idle_memory),
             _idle_trim_hook: LatchMutex::new(None),
+            mirror_unlock_guard_sink: LatchMutex::new(None),
             config: RuntimeStaticConfig::from(&config),
             settings: settings.clone(),
             sdk_host,
@@ -466,7 +469,81 @@ impl Runtime {
         idle_memory.register_trim_hook(Arc::downgrade(&trim_hook));
         runtime._idle_trim_hook.with(|slot| *slot = Some(trim_hook));
         runtime.plugin_host.notify_trans.set_notification_sink(Arc::new(plugins::DesktopNotificationSink(Arc::downgrade(&runtime))));
+        let weak_unlock = Arc::downgrade(&runtime);
+        runtime
+            .plugin_host
+            .mirror_cast
+            .set_unlock_request_callback(Arc::new(move |peer_id, source| {
+                if let Some(owner) = weak_unlock.upgrade() {
+                    owner.spawn_mirror_unlock_async(peer_id.to_owned(), source);
+                }
+            }));
+        let weak_auth = Arc::downgrade(&runtime);
+        let armed_peers: LatchMutex<std::collections::HashSet<String>> =
+            LatchMutex::new(std::collections::HashSet::new());
+        runtime
+            .plugin_host
+            .trust_service
+            .set_local_auth_observer(Arc::new(move |peer_id, event| {
+                use crate::services::trust_service::LocalAuthLifecycle;
+                let Some(owner) = weak_auth.upgrade() else {
+                    return;
+                };
+                let key = crate::continuity::netbus::peer::canonical_peer_key(peer_id);
+                if key.is_empty() {
+                    return;
+                }
+                match event {
+                    LocalAuthLifecycle::Started => {
+                        if !owner.plugin_host.mirror_cast.is_mirror_unlock_active(peer_id) {
+                            return;
+                        }
+                        let should_enable = armed_peers.with(|armed| {
+                            let was_empty = armed.is_empty();
+                            armed.insert(key);
+                            was_empty && !armed.is_empty()
+                        });
+                        if should_enable {
+                            owner.notify_mirror_unlock_guard(true);
+                        }
+                    }
+                    LocalAuthLifecycle::Finished => {
+                        let (was_armed, should_disable) = armed_peers.with(|armed| {
+                            let removed = armed.remove(&key);
+                            (removed, removed && armed.is_empty())
+                        });
+                        if !was_armed {
+                            return;
+                        }
+                        // 本机 Touch ID 刚结束即刻触发投屏窗回焦，不等远端验签回包（零延迟），
+                        // 并标记当前槽位已回焦以避免解锁结果返回后再二次递增代次。
+                        owner
+                            .plugin_host
+                            .mirror_cast
+                            .mark_mirror_unlock_focus_requested(peer_id);
+                        owner
+                            .plugin_host
+                            .mirror_cast
+                            .request_window_focus_for(peer_id);
+                        if should_disable {
+                            owner.notify_mirror_unlock_guard(false);
+                        }
+                    }
+                }
+            }));
         Ok(runtime)
+    }
+
+    /// 注册投屏解锁主窗口保序守卫回调（由守护进程装配层绑定到 IPC 广播）。
+    pub(crate) fn set_mirror_unlock_guard_sink(&self, sink: Arc<dyn Fn(bool) + Send + Sync>) {
+        self.mirror_unlock_guard_sink
+            .with(|slot| *slot = Some(sink));
+    }
+
+    fn notify_mirror_unlock_guard(&self, active: bool) {
+        if let Some(sink) = self.mirror_unlock_guard_sink.with(|slot| slot.clone()) {
+            sink(active);
+        }
     }
 
     pub(crate) fn set_last_error(self: &Arc<Self>, error: impl Into<String>) {

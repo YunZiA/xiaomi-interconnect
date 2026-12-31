@@ -211,17 +211,18 @@ impl SubprocessMirrorWindowHandle {
             };
 
         let title = resolve_mirror_device_title(&context, source_ip);
-        let (initial_aspect, audio_enabled, corner_radii_cfg, is_subscreen) =
-            snapshot_display_state(&context, source_ip);
+        let initial_state = snapshot_display_state(&context, source_ip);
         let t_init = Instant::now();
         if let Err(err) = ipc_writer.write_host_control(&HostControl::Init {
             title,
             source_ip: source_ip.to_string(),
             codec: codec.into(),
-            initial_aspect,
-            audio_enabled,
-            corner_radii_cfg,
-            is_subscreen,
+            initial_aspect: initial_state.aspect,
+            audio_enabled: initial_state.audio_enabled,
+            corner_radii_cfg: initial_state.corner_radii_cfg,
+            phone_locked: initial_state.phone_locked,
+            unlock_in_progress: initial_state.unlock_in_progress,
+            focus_generation: initial_state.focus_generation,
         }) {
             let exit = init_telemetry::inspect_child_exit_before_kill(&mut child, true);
             init_telemetry::log_host_wait_error(
@@ -321,18 +322,24 @@ impl SubprocessMirrorWindowHandle {
         let writer_thread = std::thread::Builder::new()
             .name(format!("mirror-subproc-tx-{source_ip}"))
             .spawn(move || {
-                let mut last_state =
-                    (initial_aspect, audio_enabled, corner_radii_cfg, is_subscreen);
+                let mut last_state = initial_state;
                 let mut last_state_check = std::time::Instant::now();
                 let (lock, cvar) = &*q_writer;
                 loop {
+                    // 锁屏或跨端解锁进行期间将状态同步周期收窄至 16ms，确保焦点恢复与锁屏状态变化低延迟送达子进程。
+                    let state_poll_interval =
+                        if last_state.phone_locked || last_state.unlock_in_progress {
+                            Duration::from_millis(16)
+                        } else {
+                            Duration::from_millis(80)
+                        };
                     let (aus, stopped) = {
                         let Ok(mut guard) = lock.lock() else {
                             break;
                         };
                         if guard.0.is_empty() && !guard.1 {
                             let Ok((next_guard, _)) =
-                                cvar.wait_timeout(guard, Duration::from_millis(80))
+                                cvar.wait_timeout(guard, state_poll_interval)
                             else {
                                 break;
                             };
@@ -348,17 +355,19 @@ impl SubprocessMirrorWindowHandle {
                         break;
                     }
 
-                    if last_state_check.elapsed() >= Duration::from_millis(80) {
+                    if last_state_check.elapsed() >= state_poll_interval {
                         last_state_check = std::time::Instant::now();
                         let current = snapshot_display_state(&ctx_writer, &ip_writer);
                         if current != last_state {
                             last_state = current;
                             if ipc_writer
                                 .write_host_control(&HostControl::DisplayState {
-                                    aspect: current.0,
-                                    audio_enabled: current.1,
-                                    corner_radii_cfg: current.2,
-                                    is_subscreen: current.3,
+                                    aspect: current.aspect,
+                                    audio_enabled: current.audio_enabled,
+                                    corner_radii_cfg: current.corner_radii_cfg,
+                                    phone_locked: current.phone_locked,
+                                    unlock_in_progress: current.unlock_in_progress,
+                                    focus_generation: current.focus_generation,
                                 })
                                 .is_err()
                             {

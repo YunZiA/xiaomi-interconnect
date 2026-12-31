@@ -464,6 +464,21 @@ impl IpcServer {
         })
     }
 
+    /// 向全部已连接的主界面客户端广播投屏解锁主窗口保序守卫状态（`true` 开始 / `false` 结束）。
+    pub(crate) fn broadcast_mirror_unlock_guard(&self, active: bool) {
+        self.state.routing.with(|routing| {
+            for conn in routing.connections.values() {
+                if conn.role == ClientRole::Ui {
+                    let _ = conn
+                        .tx
+                        .send(WireMessage::Event(ServerEvent::MirrorUnlockGuard {
+                            active,
+                        }));
+                }
+            }
+        });
+    }
+
     /// 向已连接主界面投递外部互传文件列表（经短窗口聚合后推送，无界面连接时暂存至首个 `--ui` 连入后消费）并触发唤醒。
     pub(crate) fn dispatch_open_mishare_send(&self, paths: Vec<PathBuf>) {
         self.state.enqueue_open_mishare_send(paths);

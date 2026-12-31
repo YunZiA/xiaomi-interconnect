@@ -13,14 +13,16 @@ use super::geometry::{
 use super::init_telemetry::{self, MirrorInitFailure};
 use super::input::{ChromeAction, MirrorInputHandler};
 use super::renderer::{RenderOutcome, WgpuMirrorRenderer};
-use super::session_control::{query_protocol_video_aspect, MirrorWindowBackend};
+use super::session_control::{
+    query_mirror_focus_generation, query_protocol_video_aspect, MirrorWindowBackend,
+};
 use super::super::window_ipc::MirrorInitStage;
 use super::{notify_mirror_window_closed_backend, LatestFrameMailbox, WgpuReadyResult};
 use crate::services::mirror::protocol::command_type;
 use dispatch2::DispatchQueue;
 use objc2::encode::{Encoding, RefEncode};
 use objc2::rc::{autoreleasepool, Retained};
-use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
 use objc2::{
     define_class, msg_send, AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly,
 };
@@ -29,7 +31,7 @@ use objc2_app_kit::{
     NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSArray, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize,
+    NSArray, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
 };
 use objc2_quartz_core::{CALayer, CAMetalLayer};
 use raw_window_handle::{
@@ -40,7 +42,7 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracing::warn;
 use window::MirrorWindow;
 
@@ -48,6 +50,192 @@ use window::MirrorWindow;
 const ANIM_POLL_INTERVAL: Duration = Duration::from_millis(16);
 /// 无动画且无新帧时的低功耗空闲检查周期，避免空转消耗 CPU。
 const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+/// 解锁完成后等待系统 Touch ID 面板完全退场的最长观察窗口。
+const POST_UNLOCK_AWAIT_DISMISS: Duration = Duration::from_millis(600);
+/// 已置前投屏窗后，兜底拦截系统将焦点回退给同包主窗口的短暂收敛窗口。
+const POST_UNLOCK_SETTLE_WINDOW: Duration = Duration::from_millis(350);
+
+/// macOS 前台应用分类，用于区分系统 Touch ID 代理、同包 `--ui` 主工作台与用户切走的其他应用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrontmostAppKind {
+    /// 当前投屏窗口进程自身。
+    SelfMirror,
+    /// 同 `.app` 包的另一个进程（即 `--ui` 主工作台窗口）。
+    SiblingUiApp,
+    /// macOS 系统身份认证弹窗进程（CoreServicesUIAgent / LocalAuthentication / SecurityAgent）。
+    SystemAuthAgent,
+    /// 其他第三方或系统常规应用。
+    OtherApp,
+}
+
+fn classify_frontmost_app(
+    bundle_id: Option<&str>,
+    pid: i32,
+    self_bundle_id: Option<&str>,
+    self_pid: i32,
+) -> FrontmostAppKind {
+    if pid == self_pid {
+        return FrontmostAppKind::SelfMirror;
+    }
+    if let Some(bid) = bundle_id {
+        if matches!(
+            bid,
+            "com.apple.CoreServicesUIAgent"
+                | "com.apple.LocalAuthentication.UIAgent"
+                | "com.apple.SecurityAgent"
+                | "com.apple.UserNotificationCenter"
+        ) || bid.contains("LocalAuthentication")
+            || bid.contains("CoreServicesUIAgent")
+            || bid.contains("SecurityAgent")
+        {
+            return FrontmostAppKind::SystemAuthAgent;
+        }
+        if self_bundle_id.is_some_and(|self_bid| !self_bid.is_empty() && self_bid == bid) {
+            return FrontmostAppKind::SiblingUiApp;
+        }
+    }
+    FrontmostAppKind::OtherApp
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusReclaimPhase {
+    /// 等待系统认证弹窗淡出，淡出后立即将投屏窗口置前一次。
+    AwaitingDismiss { deadline: Instant },
+    /// 已置前一次；仅在认证弹窗尾帧仍把焦点回退给同包 `--ui` 主窗口时再兜底一次并立即收口。
+    Settling { deadline: Instant },
+}
+
+/// 解锁完成后的单次事件驱动焦点恢复守卫，防止 Touch ID 关闭后 macOS 将 `--ui` 主窗口抬升到投屏窗之上。
+struct PostUnlockFocusGuard {
+    last_focus_gen: u64,
+    phase: Option<FocusReclaimPhase>,
+}
+
+impl PostUnlockFocusGuard {
+    fn new(initial_gen: u64) -> Self {
+        Self {
+            last_focus_gen: initial_gen,
+            phase: None,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.phase.is_some()
+    }
+
+    fn observe_generation(&mut self, next_gen: u64, now: Instant) {
+        if next_gen != self.last_focus_gen {
+            self.last_focus_gen = next_gen;
+            if next_gen > 0 {
+                self.phase = Some(FocusReclaimPhase::AwaitingDismiss {
+                    deadline: now + POST_UNLOCK_AWAIT_DISMISS,
+                });
+            }
+        }
+    }
+
+    /// 按当前前台应用与窗口焦点态推进状态机；返回 `true` 时调用方应在释放状态锁后置前投屏窗口。
+    fn step(&mut self, now: Instant, frontmost: FrontmostAppKind, is_key: bool) -> bool {
+        let Some(phase) = self.phase else {
+            return false;
+        };
+        match phase {
+            FocusReclaimPhase::AwaitingDismiss { deadline } => {
+                if now >= deadline {
+                    self.phase = None;
+                    return false;
+                }
+                match frontmost {
+                    FrontmostAppKind::SystemAuthAgent => false,
+                    FrontmostAppKind::SelfMirror if is_key => {
+                        self.phase = Some(FocusReclaimPhase::Settling { deadline });
+                        false
+                    }
+                    FrontmostAppKind::SelfMirror
+                    | FrontmostAppKind::SiblingUiApp
+                    | FrontmostAppKind::OtherApp => {
+                        self.phase = Some(FocusReclaimPhase::Settling {
+                            deadline: now + POST_UNLOCK_SETTLE_WINDOW,
+                        });
+                        true
+                    }
+                }
+            }
+            FocusReclaimPhase::Settling { deadline } => {
+                if now >= deadline {
+                    self.phase = None;
+                    return false;
+                }
+                match frontmost {
+                    FrontmostAppKind::SystemAuthAgent | FrontmostAppKind::SelfMirror => false,
+                    FrontmostAppKind::SiblingUiApp => {
+                        // 仅执行最后一次兜底置前并立即收口，绝不与用户手动切回主窗口对抗。
+                        self.phase = None;
+                        true
+                    }
+                    FrontmostAppKind::OtherApp => {
+                        self.phase = None;
+                        false
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 在主线程查询当前 macOS 前台应用类型，不额外依赖 `objc2-app-kit` 的 `NSWorkspace` 特性。
+fn current_frontmost_app_kind() -> FrontmostAppKind {
+    autoreleasepool(|_| {
+        let self_pid = std::process::id() as i32;
+        let self_bundle_id = AnyClass::get(c"NSBundle").and_then(|cls| {
+            // SAFETY: `cls` 已由 `AnyClass::get(c"NSBundle")` 确认存在，调用标准类方法 `mainBundle`。
+            let main_bundle: Option<Retained<AnyObject>> = unsafe { msg_send![cls, mainBundle] };
+            let bundle = main_bundle?;
+            // SAFETY: `bundle` 为有效 `NSBundle` 实例，读取只读属性 `bundleIdentifier`。
+            let bid: Option<Retained<NSString>> = unsafe { msg_send![&*bundle, bundleIdentifier] };
+            bid.map(|s| s.to_string())
+        });
+        let Some(ws_cls) = AnyClass::get(c"NSWorkspace") else {
+            return FrontmostAppKind::OtherApp;
+        };
+        // SAFETY: `ws_cls` 已由 `AnyClass::get(c"NSWorkspace")` 确认存在，调用标准类方法 `sharedWorkspace`。
+        let ws: Option<Retained<AnyObject>> = unsafe { msg_send![ws_cls, sharedWorkspace] };
+        let Some(ws) = ws else {
+            return FrontmostAppKind::OtherApp;
+        };
+        // SAFETY: `ws` 为有效 `NSWorkspace` 实例，读取只读属性 `frontmostApplication`。
+        let front: Option<Retained<AnyObject>> = unsafe { msg_send![&*ws, frontmostApplication] };
+        let Some(front) = front else {
+            return FrontmostAppKind::OtherApp;
+        };
+        // SAFETY: `front` 为有效 `NSRunningApplication` 实例，读取只读 `processIdentifier` 与 `bundleIdentifier`。
+        let front_pid: i32 = unsafe { msg_send![&*front, processIdentifier] };
+        // SAFETY: `front` 为有效 `NSRunningApplication` 实例，读取可空只读属性 `bundleIdentifier`。
+        let front_bid: Option<Retained<NSString>> =
+            unsafe { msg_send![&*front, bundleIdentifier] };
+        let front_bid_str = front_bid.map(|s| s.to_string());
+        classify_frontmost_app(
+            front_bid_str.as_deref(),
+            front_pid,
+            self_bundle_id.as_deref(),
+            self_pid,
+        )
+    })
+}
+
+/// 在主线程将未最小化的投屏窗口置前并获焦（必须在释放 `controller` 借用后调用，避免触发代理重入）。
+fn bring_window_to_front_on_main(window: &MirrorWindow) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    if window.isMiniaturized() {
+        return;
+    }
+    let app = NSApplication::sharedApplication(mtm);
+    #[allow(deprecated)]
+    app.activateIgnoringOtherApps(true);
+    window.makeKeyAndOrderFront(None);
+}
 
 #[link(name = "AppKit", kind = "framework")]
 extern "C" {
@@ -301,6 +489,7 @@ struct MirrorControllerState {
     last_seq: u64,
     tick_gate: Arc<MainTickGate>,
     last_window_aspect: f32,
+    focus_guard: PostUnlockFocusGuard,
     closed: bool,
 }
 
@@ -641,6 +830,29 @@ define_class!(
             }
         }
 
+        #[unsafe(method(windowDidResignKey:))]
+        fn window_did_resign_key(&self, _notification: &NSNotification) {
+            let Some(controller) = self.controller() else {
+                return;
+            };
+            let window_to_focus = {
+                let mut state_guard = controller.borrow_mut();
+                let state = &mut *state_guard;
+                if state.closed || !state.focus_guard.is_active() {
+                    return;
+                }
+                let frontmost = current_frontmost_app_kind();
+                if state.focus_guard.step(Instant::now(), frontmost, false) {
+                    state.window.clone()
+                } else {
+                    None
+                }
+            };
+            if let Some(window) = window_to_focus {
+                bring_window_to_front_on_main(&window);
+            }
+        }
+
         #[unsafe(method(windowWillClose:))]
         fn window_will_close(&self, _notification: &NSNotification) {
             if let Some(controller) = self.controller() {
@@ -753,7 +965,7 @@ fn resize_window_for_aspect_on_main(controller: &SharedController, aspect: f32) 
 /// 主线程单帧刷新：推进控制栏弹簧动画、暂存最新 YUV 帧、检测横竖屏宽高比变化并渲染。
 /// 返回 `(last_seq, anim_active)` 供后台泵线程选择 16ms 动画节拍或 100ms 空闲节拍。
 fn tick_render_on_main(controller: &SharedController) -> (u64, bool) {
-    let (pending_resize, consumed_seq, anim_active) = {
+    let (pending_resize, window_to_focus, consumed_seq, anim_active) = {
         let mut state_guard = controller.borrow_mut();
         let state = &mut *state_guard;
         if state.closed {
@@ -765,6 +977,22 @@ fn tick_render_on_main(controller: &SharedController) -> (u64, bool) {
             close_controller_on_main(controller, true);
             return (seq, false);
         }
+
+        let now = Instant::now();
+        let focus_gen = query_mirror_focus_generation(&state.context, &state.source_ip);
+        state.focus_guard.observe_generation(focus_gen, now);
+        let window_to_focus = if state.focus_guard.is_active() {
+            let is_key = state.window.as_ref().is_some_and(|w| w.isKeyWindow());
+            let frontmost = current_frontmost_app_kind();
+            if state.focus_guard.step(now, frontmost, is_key) {
+                state.window.clone()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let focus_guard_active = state.focus_guard.is_active();
 
         let mut needs_redraw = false;
         let anim_active = state.input.tick_animation();
@@ -816,11 +1044,19 @@ fn tick_render_on_main(controller: &SharedController) -> (u64, bool) {
                 render_frame_preserving_srgb(renderer, state.view.as_deref());
             }
         }
-        (aspect_resize, last_seq, anim_active)
+        (
+            aspect_resize,
+            window_to_focus,
+            last_seq,
+            anim_active || focus_guard_active,
+        )
     };
 
     if let Some(aspect) = pending_resize {
         resize_window_for_aspect_on_main(controller, aspect);
+    }
+    if let Some(window) = window_to_focus {
+        bring_window_to_front_on_main(&window);
     }
     (consumed_seq, anim_active)
 }
@@ -1006,6 +1242,7 @@ fn create_window_on_main(
     renderer.video_aspect = initial_aspect;
     context.register_window_open(&source_ip, stop_flag.clone());
 
+    let initial_focus_gen = query_mirror_focus_generation(&context, &source_ip);
     let controller = Rc::new(RefCell::new(MirrorControllerState {
         renderer: Some(renderer),
         input: MirrorInputHandler::new(source_ip.clone(), context.clone()),
@@ -1020,6 +1257,7 @@ fn create_window_on_main(
         last_seq: 0,
         tick_gate,
         last_window_aspect: initial_aspect,
+        focus_guard: PostUnlockFocusGuard::new(initial_focus_gen),
         closed: false,
     }));
 
@@ -1346,5 +1584,68 @@ mod tests {
             exit_start.elapsed() < Duration::from_millis(100),
             "停止信号下发后泵线程应在 100ms 内退出"
         );
+    }
+
+    #[test]
+    fn post_unlock_focus_classifier_distinguishes_self_sibling_auth_and_other_apps() {
+        let self_bid = Some("com.xiaomi.interconnect");
+        assert_eq!(
+            classify_frontmost_app(self_bid, 100, self_bid, 100),
+            FrontmostAppKind::SelfMirror
+        );
+        assert_eq!(
+            classify_frontmost_app(self_bid, 200, self_bid, 100),
+            FrontmostAppKind::SiblingUiApp
+        );
+        assert_eq!(
+            classify_frontmost_app(Some("com.apple.CoreServicesUIAgent"), 300, self_bid, 100),
+            FrontmostAppKind::SystemAuthAgent
+        );
+        assert_eq!(
+            classify_frontmost_app(
+                Some("com.apple.LocalAuthentication.UIAgent"),
+                301,
+                self_bid,
+                100,
+            ),
+            FrontmostAppKind::SystemAuthAgent
+        );
+        assert_eq!(
+            classify_frontmost_app(Some("com.google.Chrome"), 400, self_bid, 100),
+            FrontmostAppKind::OtherApp
+        );
+    }
+
+    #[test]
+    fn post_unlock_focus_guard_reclaims_from_sibling_ui_without_looping_or_stealing_other_apps() {
+        let t0 = Instant::now();
+        let mut guard = PostUnlockFocusGuard::new(0);
+        assert!(!guard.is_active());
+
+        // 1. 收到焦点恢复代次：若系统认证弹窗仍在淡出，先等待；淡出后主窗口抢焦立即收回一次。
+        guard.observe_generation(1, t0);
+        assert!(guard.is_active());
+        assert!(!guard.step(t0 + Duration::from_millis(20), FrontmostAppKind::SystemAuthAgent, false));
+        assert!(guard.step(t0 + Duration::from_millis(60), FrontmostAppKind::SiblingUiApp, false));
+        // 进入 Settling 后，若尾帧再被同包主窗口抢焦一次，仅做最后一次兜底并立即收口，绝不死循环。
+        assert!(guard.is_active());
+        assert!(guard.step(t0 + Duration::from_millis(90), FrontmostAppKind::SiblingUiApp, false));
+        assert!(!guard.is_active());
+        assert!(!guard.step(t0 + Duration::from_millis(120), FrontmostAppKind::SiblingUiApp, false));
+
+        // 2. Settling 阶段若用户主动切换到其他第三方应用，立即停止守卫且绝不抢焦点。
+        guard.observe_generation(2, t0 + Duration::from_secs(1));
+        assert!(guard.step(
+            t0 + Duration::from_secs(1) + Duration::from_millis(10),
+            FrontmostAppKind::SiblingUiApp,
+            false,
+        ));
+        assert!(guard.is_active());
+        assert!(!guard.step(
+            t0 + Duration::from_secs(1) + Duration::from_millis(50),
+            FrontmostAppKind::OtherApp,
+            false,
+        ));
+        assert!(!guard.is_active());
     }
 }

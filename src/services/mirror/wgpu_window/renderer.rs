@@ -2,7 +2,10 @@
 
 use super::geometry::{chrome_bar_height_for_window, toolbar_scale, video_rect_for_window};
 use super::init_telemetry::{self, WgpuInitError};
-use super::session_control::{compute_screen_corner_radii, query_mirror_audio_enabled, MirrorWindowBackend};
+use super::session_control::{
+    compute_screen_corner_radii, query_mirror_audio_enabled, query_mirror_phone_locked,
+    query_mirror_unlock_in_progress, MirrorWindowBackend,
+};
 use super::super::window_ipc::MirrorInitStage;
 use super::DecodedYuvFrame;
 use bytemuck::{Pod, Zeroable};
@@ -17,7 +20,7 @@ struct MirrorUniforms {
     has_video: u32,
     video_rect: [f32; 4],   // [x0, y0, 宽, 高]，物理窗口像素
     corner_radii: [f32; 4], // [左上、右上、左下、右下]，物理窗口像素
-    hover_id: i32, // -1 = 无；0..2 = 底部导航键（菜单/主页/返回）；10..12 = 窗口控制；20 = 刷新；21 = 置顶；22 = 声音
+    hover_id: i32, // -1 = 无；0..2 = 底部导航键（菜单/主页/返回）；10..12 = 窗口控制；20 = 刷新；21 = 置顶；22 = 声音；23 = 快捷解锁
     pressed_id: i32,
     is_srgb_surface: u32,
     is_pinned: u32,
@@ -25,6 +28,10 @@ struct MirrorUniforms {
     is_audio_on: u32, // 1 表示电脑端播放，0 表示主屏切回手机或应用窗口本地静音。
     native_titlebar_height: f32, // 物理像素，0 表示由着色器绘制窗口控制键。
     toolbar_scale: f32,
+    show_unlock: u32, // 1 表示手机处于锁屏态且本机身份支持快捷解锁
+    unlock_busy: u32, // 1 表示当前正在进行跨端解锁认证
+    _pad0: u32,
+    _pad1: u32,
 }
 
 const MIRROR_WGSL_SHADER: &str = include_str!("mirror.wgsl");
@@ -68,6 +75,8 @@ pub(super) struct WgpuMirrorRenderer {
     pub(super) pressed_id: i32,
     pub(super) is_pinned: bool,
     last_audio_on: bool,
+    last_phone_locked: bool,
+    last_unlock_busy: bool,
     pub(super) chrome_anim: f32,
     /// AppKit 标题栏占用的物理像素高度，其他平台为 0。
     pub(super) native_titlebar_height: f32,
@@ -425,6 +434,8 @@ impl WgpuMirrorRenderer {
             pressed_id: -1,
             is_pinned: false,
             last_audio_on: true,
+            last_phone_locked: false,
+            last_unlock_busy: false,
             chrome_anim: 1.0,
             native_titlebar_height: 0.0,
         })
@@ -620,7 +631,13 @@ impl WgpuMirrorRenderer {
         let rect = self.compute_video_rect();
         let next = self.current_corner_radii(rect);
         let audio_changed = query_mirror_audio_enabled(&self.context, &self.source_ip) != self.last_audio_on;
+        let lock_changed =
+            query_mirror_phone_locked(&self.context, &self.source_ip) != self.last_phone_locked;
+        let busy_changed = query_mirror_unlock_in_progress(&self.context, &self.source_ip)
+            != self.last_unlock_busy;
         audio_changed
+            || lock_changed
+            || busy_changed
             || next
                 .iter()
                 .zip(self.last_corner_radii.iter())
@@ -650,8 +667,12 @@ impl WgpuMirrorRenderer {
         let video_rect = self.compute_video_rect();
         let corner_radii = self.current_corner_radii(video_rect);
         let audio_on = query_mirror_audio_enabled(&self.context, &self.source_ip);
+        let phone_locked = query_mirror_phone_locked(&self.context, &self.source_ip);
+        let unlock_busy = query_mirror_unlock_in_progress(&self.context, &self.source_ip);
         self.last_corner_radii = corner_radii;
         self.last_audio_on = audio_on;
+        self.last_phone_locked = phone_locked;
+        self.last_unlock_busy = unlock_busy;
         let win_width = self.surface_config.width as f32;
         let win_height = self.surface_config.height as f32;
         let bar_height = chrome_bar_height_for_window(win_height);
@@ -669,7 +690,11 @@ impl WgpuMirrorRenderer {
             chrome_anim: self.chrome_anim,
             is_audio_on: u32::from(audio_on),
             native_titlebar_height: self.native_titlebar_height,
-            toolbar_scale: toolbar_scale(win_width, bar_height, video_rect),
+            toolbar_scale: toolbar_scale(win_width, bar_height, video_rect, phone_locked),
+            show_unlock: u32::from(phone_locked),
+            unlock_busy: u32::from(unlock_busy),
+            _pad0: 0,
+            _pad1: 0,
         };
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));

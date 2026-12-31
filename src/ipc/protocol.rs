@@ -110,6 +110,8 @@ pub(crate) enum ServerEvent {
     },
     /// 通知主界面进程置前并激活主窗口。
     ActivateWindow,
+    /// 投屏触发的跨端本机认证（Touch ID）起止守卫，供 macOS 主窗口维持原层级不被系统误抬升。
+    MirrorUnlockGuard { active: bool },
     /// 通知主界面进程进入互传页并暂存待发送的外部文件路径。
     /// `append == true` 表示该批属于上一轮多选唤起的续传批次，UI 应去重追加而非覆盖。
     OpenMiShareSend {

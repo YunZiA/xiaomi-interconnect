@@ -22,7 +22,7 @@ fn fixture_event(port: u16) -> ProtoSimpleEvent {
 #[test]
 fn mac_display_ignores_call_events_and_expires_with_its_lease() {
     let service = MirrorCastChannelService::new("FIXTURE_MAC", "测试电脑");
-    service.replace_local_identity("FIXTURE_MAC", true);
+    service.replace_local_identity("FIXTURE_MAC", DeviceMode::MacBook);
     let peer = PeerIdentity::from_authenticated(Some("F1F2F3F4"), "fixture-display", None).unwrap();
     let id = peer.short_id.to_string();
     let routes = PluginRoutes::default();
@@ -50,7 +50,7 @@ fn mac_display_ignores_call_events_and_expires_with_its_lease() {
 #[test]
 fn mac_display_does_not_bind_other_events_or_numbered_sessions() {
     let service = MirrorCastChannelService::new("FIXTURE_MAC", "测试电脑");
-    service.replace_local_identity("FIXTURE_MAC", true);
+    service.replace_local_identity("FIXTURE_MAC", DeviceMode::MacBook);
     let peer = PeerIdentity::from_authenticated(Some("F1F2F3F4"), "fixture-display", None).unwrap();
     let routes = PluginRoutes::default();
     let (route, ctx) = fixture_context(&routes, &peer);
@@ -71,12 +71,15 @@ fn mac_display_requires_current_macbook_and_same_account_wlan() {
     let peer = PeerIdentity::from_authenticated(Some("F1F2F3F4"), "fixture-display", None).unwrap();
     let routes = PluginRoutes::default();
     let offer = MirrorCastMessage::SimpleEvent(fixture_event(0)).encode();
-    for (macbook, medium, trust) in [
-        (true, MediumKind::Ble, AuthenticatedTrust::SameAccount),
-        (true, MediumKind::Wlan, AuthenticatedTrust::D2d),
-        (false, MediumKind::Wlan, AuthenticatedTrust::SameAccount),
+    for (mode, medium, trust) in [
+        (DeviceMode::MacBook, MediumKind::Ble, AuthenticatedTrust::SameAccount),
+        (DeviceMode::MacBook, MediumKind::Wlan, AuthenticatedTrust::D2d),
+        (DeviceMode::XiaomiPc, MediumKind::Wlan, AuthenticatedTrust::SameAccount),
     ] {
-        service.replace_local_identity(if macbook { "FIXTURE_MAC" } else { "FIXTURE_PC" }, macbook);
+        service.replace_local_identity(
+            if mode == DeviceMode::MacBook { "FIXTURE_MAC" } else { "FIXTURE_PC" },
+            mode,
+        );
         let (route, mut ctx) = fixture_context(&routes, &peer);
         ctx.medium = medium;
         ctx.trust = trust;

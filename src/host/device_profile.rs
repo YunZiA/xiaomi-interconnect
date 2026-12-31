@@ -67,9 +67,12 @@ impl DeviceMode {
         matches!(self, Self::MacBook | Self::OtherPc)
     }
 
-    /// 当前本机身份是否支持跨设备解锁手机（仅小米电脑与 MacBook 身份启用 `mitrustservice` 与解锁入口）。
+    /// 当前本机身份是否支持跨设备解锁手机：
+    /// - `MacBook`（14）与 `XiaomiPad`（2）位于手机端妙享官方兼容白名单内，走严格 `compatibility == 0` 流程；
+    /// - `XiaomiPc`（4）复用同一 `mitrustservice` 通道，并在投屏状态机内仅针对该身份放行手机端返回的纯 `compatibility == 4`（`remote not tested`）；
+    /// - `OtherPc`（21）不启用 `mitrustservice` 与解锁入口。
     pub const fn supports_phone_unlock(self) -> bool {
-        matches!(self, Self::XiaomiPc | Self::MacBook)
+        matches!(self, Self::XiaomiPc | Self::MacBook | Self::XiaomiPad)
     }
 
     pub const fn device_type(self) -> u32 {

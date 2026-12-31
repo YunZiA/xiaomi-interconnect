@@ -71,10 +71,10 @@ impl MirrorScreenDisplayConfig {
     /// 将设备上报的四角物理圆角半径（`rounded_corner_radius`）按当前投屏显示区尺寸 `(video_w, video_h)`
     /// 等比缩放为窗口像素下的 `[top_left, top_right, bottom_left, bottom_right]`。
     ///
-    /// 若设备未上报圆角或四角均为 `0`，返回 `None`（由渲染层回退至默认比例估算值）。
+    /// 若设备未上报圆角或四角均为 `0`，返回 `None`（由渲染层按“继承同设备主屏圆角 → 回退短边 `8.2%`”处理）。
     pub fn scaled_corner_radii(&self, video_w: f32, video_h: f32) -> Option<[f32; 4]> {
         let rc = self.rounded_corner_radius?;
-        if rc.top_left == 0 && rc.top_right == 0 && rc.bottom_left == 0 && rc.bottom_right == 0 {
+        if !rc.is_non_zero() {
             return None;
         }
         let (ew, eh) = self.effective_dimensions();
@@ -146,6 +146,16 @@ pub struct MirrorCastPeerSession {
     /// 手机端最近一次通过 `VOLUME_VALUE (59)` 同步的媒体音量。
     #[serde(default)]
     pub volume_value: Option<i32>,
+    /// 手机端最近一次通过 `DEVICE_STATUS (15)` / `KEYGUARD_LOCK (6)` 上报的锁屏态。
+    #[serde(default)]
+    pub keyguard_locked: bool,
+    /// 投屏解锁等流程请求恢复投屏窗口前台焦点的单调代次（`0` 表示尚未请求）。
+    #[serde(skip)]
+    pub(super) focus_generation: u64,
+    /// 同设备主屏（`screen_id == 0`）最近一次上报的非零圆角及其参考尺寸，
+    /// 供独立应用子屏未单独上报圆角时继承；不随主屏关闭或信令重建清空。
+    #[serde(skip)]
+    pub(super) device_corner_radii: Option<(u32, u32, ScreenCornerRect)>,
 }
 
 impl Default for MirrorCastPeerSession {
@@ -170,6 +180,9 @@ impl Default for MirrorCastPeerSession {
             retired_sessions: VecDeque::new(),
             audio_to_sink: true,
             volume_value: None,
+            keyguard_locked: false,
+            focus_generation: 0,
+            device_corner_radii: None,
         }
     }
 }
@@ -206,6 +219,33 @@ impl std::fmt::Debug for SignalingLease {
 }
 
 impl MirrorCastPeerSession {
+    /// 记录主屏（`screen_id == 0`）显式上报的非零圆角及其参考尺寸，供同设备子屏继承。
+    pub(super) fn record_main_screen_corner_radii(&mut self, cfg: &MirrorScreenDisplayConfig) {
+        if cfg.screen_id != 0 {
+            return;
+        }
+        if let Some(rc) = cfg.rounded_corner_radius.filter(ScreenCornerRect::is_non_zero) {
+            let (ew, eh) = cfg.effective_dimensions();
+            self.device_corner_radii = Some((ew, eh, rc));
+        }
+    }
+
+    /// 返回该设备主屏上报的非零圆角及参考尺寸；优先读取活跃主屏（`screen_id == 0`），
+    /// 主屏已关闭时回退至会话缓存的最近一次主屏上报值。
+    pub(super) fn inherited_corner_radii(&self) -> Option<(u32, u32, ScreenCornerRect)> {
+        if let Some(main) = self.screens.get(&0) {
+            if let Some(rc) = main
+                .rounded_corner_radius
+                .filter(ScreenCornerRect::is_non_zero)
+            {
+                let (ew, eh) = main.effective_dimensions();
+                return Some((ew, eh, rc));
+            }
+        }
+        self.device_corner_radii
+            .filter(|(_, _, rc)| rc.is_non_zero())
+    }
+
     pub(super) fn signaling_sender(&self) -> Option<&interconnect_core::sdk::ChannelSender> {
         self.signaling_lease.as_ref().map(|lease| &lease.0)
     }
@@ -264,6 +304,8 @@ impl MirrorCastPeerSession {
         self.retired_sessions.clear();
         self.screens.clear();
         self.relays = Default::default();
+        self.keyguard_locked = false;
+        self.focus_generation = 0;
     }
 
     pub(super) fn cancel_queued_auth_replies(&self) {
@@ -522,3 +564,6 @@ pub type MirrorScreenResizeCallback = Arc<dyn Fn(&str, &MirrorScreenDisplayConfi
 
 /// 收到 ON_HIDE 或关闭事件时调用。
 pub type MirrorScreenClosedCallback = Arc<dyn Fn(&MirrorScreenKey) + Send + Sync>;
+
+/// 锁屏投屏自动触发或投屏窗口快捷按钮请求解锁手机时调用（非阻塞，由调用方派发到后台线程）。
+pub type MirrorUnlockRequestCallback = Arc<dyn Fn(&str, &'static str) + Send + Sync>;
