@@ -1247,6 +1247,39 @@ then
     FAILED=1
 fi
 
+if ! python3 - <<'PY'
+import pathlib, re, sys
+
+lock_text = pathlib.Path("Cargo.lock").read_text(encoding="utf-8")
+smb_crates = ("smb", "smb-dtyp", "smb-fscc", "smb-msg", "smb-rpc", "smb-transport")
+versions = {}
+for name in smb_crates:
+    matches = re.findall(
+        rf'\[\[package\]\]\s+name = "{re.escape(name)}"\s+version = "([^"]+)"',
+        lock_text,
+    )
+    if len(matches) != 1:
+        print(
+            f"[门禁失败] Cargo.lock 中 `{name}` 期望恰好 1 个版本条目，实际找到 {len(matches)} 个: {matches}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    versions[name] = matches[0]
+
+expected = versions["smb"]
+mismatched = {k: v for k, v in versions.items() if v != expected}
+if mismatched:
+    print(
+        f"[门禁失败] Cargo.lock 中 smb 子 crate 版本与 smb ({expected}) 不一致: {mismatched}；"
+        "上游 smb-rs 0.10.x 存在破坏性变更，必须通过 cargo update --precise 将全部 smb-* 子 crate 锁齐到同一版本",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
+then
+    FAILED=1
+fi
+
 # Windows 右键互传菜单与 SendTo 单一事实源防回退门禁
 if [[ ! -f "src/host/windows_context_menu.rs" ]]; then
     echo "[门禁失败] 缺少 Windows 右键互传菜单宿主模块 src/host/windows_context_menu.rs"

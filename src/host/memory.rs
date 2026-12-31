@@ -465,29 +465,36 @@ mod tests {
 
     #[test]
     fn cooldown_suppresses_repeated_background_relief() {
+        let min_cooldown = Duration::from_millis(200);
         let (tx, rx) = std::sync::mpsc::channel();
         let coordinator = IdleMemoryCoordinator::with_config(
             Duration::from_millis(15),
-            Duration::from_millis(80),
+            min_cooldown,
             Duration::from_millis(20),
             Arc::new(move |reason| {
-                let _ = tx.send(reason);
+                let _ = tx.send((reason, std::time::Instant::now()));
             }),
         );
 
         // 首次触发成功执行。
         drop(coordinator.enter_heavy_work("first"));
-        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        let (_, first_at) = rx.recv_timeout(Duration::from_secs(2)).expect("首次后台回收应触发");
 
-        // 冷却期（80ms）内再次完成重任务：冷却未满前不得触发第二次。
+        // 冷却期内再次完成重任务：冷却未满前不得触发第二次。
         drop(coordinator.enter_heavy_work("second"));
-        assert!(
-            rx.recv_timeout(Duration::from_millis(35)).is_err(),
-            "冷却期内不得重复触发第二次后台回收"
-        );
+        if first_at.elapsed() < Duration::from_millis(120) {
+            assert!(
+                rx.recv_timeout(Duration::from_millis(40)).is_err(),
+                "冷却期内不得重复触发第二次后台回收"
+            );
+        }
 
-        // 冷却期满后顺延的尾随任务执行。
-        assert!(rx.recv_timeout(Duration::from_secs(2)).is_ok());
+        // 冷却期满后顺延的尾随任务执行，且两次实际执行间隔必须满足冷却下限。
+        let (_, second_at) = rx.recv_timeout(Duration::from_secs(2)).expect("冷却期满后应触发第二次回收");
+        assert!(
+            second_at.saturating_duration_since(first_at) >= min_cooldown,
+            "第二次后台回收早于冷却期结束"
+        );
     }
 
     #[test]
