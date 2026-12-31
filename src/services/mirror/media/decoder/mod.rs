@@ -21,14 +21,72 @@ use media_foundation::{MfDecodeStatus, WindowsMfDecoder};
 #[cfg(target_os = "macos")]
 use videotoolbox::{VideoToolboxDecodeStatus, VideoToolboxDecoder};
 
-/// 紧密排列的 YUV420P（I420）视频帧，可直接上传为 GPU 纹理。
+/// 解码后的色度平面数据：三平面 YUV420P（I420）或双平面交织 NV12。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecodedPixelPlanes {
+    Yuv420p { u_plane: Vec<u8>, v_plane: Vec<u8> },
+    Nv12 { uv_plane: Vec<u8> },
+}
+
+/// 紧密排列的视频帧（YUV420P 或 NV12），可直接上传为 GPU 纹理。
 #[derive(Clone)]
 pub struct DecodedYuvFrame {
     pub width: u32,
     pub height: u32,
     pub y_plane: Vec<u8>,
-    pub u_plane: Vec<u8>,
-    pub v_plane: Vec<u8>,
+    pub chroma: DecodedPixelPlanes,
+}
+
+impl DecodedYuvFrame {
+    /// 构造三平面 YUV420P（I420）视频帧。
+    pub fn yuv420p(
+        width: u32,
+        height: u32,
+        y_plane: Vec<u8>,
+        u_plane: Vec<u8>,
+        v_plane: Vec<u8>,
+    ) -> Self {
+        Self {
+            width,
+            height,
+            y_plane,
+            chroma: DecodedPixelPlanes::Yuv420p { u_plane, v_plane },
+        }
+    }
+
+    /// 构造双平面 NV12（Y + 交织 UV）视频帧。
+    pub fn nv12(width: u32, height: u32, y_plane: Vec<u8>, uv_plane: Vec<u8>) -> Self {
+        Self {
+            width,
+            height,
+            y_plane,
+            chroma: DecodedPixelPlanes::Nv12 { uv_plane },
+        }
+    }
+
+    /// 当前帧是否为双平面 NV12 布局。
+    #[inline]
+    pub fn is_nv12(&self) -> bool {
+        matches!(self.chroma, DecodedPixelPlanes::Nv12 { .. })
+    }
+
+    /// 若当前帧为 NV12，返回紧凑交织 UV 平面切片。
+    #[inline]
+    pub fn nv12_uv_plane(&self) -> Option<&[u8]> {
+        match &self.chroma {
+            DecodedPixelPlanes::Nv12 { uv_plane } => Some(uv_plane),
+            DecodedPixelPlanes::Yuv420p { .. } => None,
+        }
+    }
+
+    /// 若当前帧为 YUV420P，返回 `(u_plane, v_plane)` 切片对。
+    #[inline]
+    pub fn yuv420p_planes(&self) -> Option<(&[u8], &[u8])> {
+        match &self.chroma {
+            DecodedPixelPlanes::Yuv420p { u_plane, v_plane } => Some((u_plane, v_plane)),
+            DecodedPixelPlanes::Nv12 { .. } => None,
+        }
+    }
 }
 
 pub enum MirrorVideoDecoder {
@@ -241,13 +299,13 @@ pub(super) unsafe fn copy_avframe_to_yuv420p(
         return None;
     }
 
-    Some(DecodedYuvFrame {
-        width: w as u32,
-        height: h as u32,
+    Some(DecodedYuvFrame::yuv420p(
+        w as u32,
+        h as u32,
         y_plane,
         u_plane,
         v_plane,
-    })
+    ))
 }
 
 #[cfg(all(test, target_os = "macos"))]

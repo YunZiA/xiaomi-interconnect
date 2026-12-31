@@ -136,13 +136,7 @@ mod tests {
     use super::*;
 
     fn frame(value: u8) -> DecodedYuvFrame {
-        DecodedYuvFrame {
-            width: 2,
-            height: 2,
-            y_plane: vec![value; 4],
-            u_plane: vec![128],
-            v_plane: vec![128],
-        }
+        DecodedYuvFrame::yuv420p(2, 2, vec![value; 4], vec![128], vec![128])
     }
 
     #[test]

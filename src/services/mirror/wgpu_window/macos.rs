@@ -1506,13 +1506,7 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         use std::time::Instant;
 
-        let dummy_frame = || DecodedYuvFrame {
-            width: 4,
-            height: 4,
-            y_plane: vec![16; 16],
-            u_plane: vec![128; 4],
-            v_plane: vec![128; 4],
-        };
+        let dummy_frame = || DecodedYuvFrame::yuv420p(4, 4, vec![16; 16], vec![128; 4], vec![128; 4]);
 
         let mailbox = Arc::new(LatestFrameMailbox::default());
         let alive = Arc::new(AtomicBool::new(true));

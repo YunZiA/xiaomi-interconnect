@@ -3,7 +3,7 @@
 //! 直接链接系统 `VideoToolbox`、`CoreMedia`、`CoreVideo` 与 `CoreFoundation` 框架：
 //! 解析 Annex-B 起始码（`00 00 01` / `00 00 00 01`）并提取 H.264 SPS/PPS 或 HEVC VPS/SPS/PPS，
 //! 将切片 NALU 转换为 4 字节大端长度前缀 AVCC/HVCC 载荷，同步解码为 NV12 `CVPixelBuffer`
-//! 并转换为紧凑 [`DecodedYuvFrame`]（YUV420P）。
+//! 并直接拷贝为紧凑双平面 NV12 [`DecodedYuvFrame`]，供 GPU 直接采样。
 
 use super::{DecodedYuvFrame, VideoCodec};
 use objc2::rc::autoreleasepool;
@@ -420,7 +420,7 @@ unsafe extern "C" fn vt_decompression_output_callback(
         let y_stride = CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 0);
         let uv_ptr = CVPixelBufferGetBaseAddressOfPlane(image_buffer, 1) as *const u8;
         let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(image_buffer, 1);
-        nv12_planes_to_yuv420p(width, height, y_ptr, y_stride, uv_ptr, uv_stride)
+        nv12_planes_to_frame(width, height, y_ptr, y_stride, uv_ptr, uv_stride)
     };
     if let Some(frame) = frame {
         ctx.out.push(frame);
@@ -432,6 +432,54 @@ unsafe extern "C" fn vt_decompression_output_callback(
     }
 }
 
+/// 直接拷贝 NV12 的 Y 平面与交织 UV 平面为紧凑双平面 [`DecodedYuvFrame`]，
+/// 消除逐像素 UV 解交织标量循环；当行步长与宽度一致时整块拷贝。
+unsafe fn nv12_planes_to_frame(
+    width: usize,
+    height: usize,
+    y_ptr: *const u8,
+    y_stride: usize,
+    uv_ptr: *const u8,
+    uv_stride: usize,
+) -> Option<DecodedYuvFrame> {
+    let w = width & !1;
+    let h = height & !1;
+    if w == 0 || h == 0 || y_ptr.is_null() || uv_ptr.is_null() || y_stride < w || uv_stride < w {
+        return None;
+    }
+    let ch = h / 2;
+
+    let mut y_plane = vec![0u8; w * h];
+    if y_stride == w {
+        // SAFETY: 调用方保证 `y_ptr` 指向已锁定的 NV12 Y 平面且步长等于宽 `w`，连续 `w * h` 字节有效。
+        let src = unsafe { std::slice::from_raw_parts(y_ptr, w * h) };
+        y_plane.copy_from_slice(src);
+    } else {
+        for row in 0..h {
+            // SAFETY: 调用方保证 `y_ptr` 指向已锁定的 NV12 Y 平面且至少含 `h` 行、行步长 `y_stride >= w`。
+            let src = unsafe { std::slice::from_raw_parts(y_ptr.add(row * y_stride), w) };
+            y_plane[row * w..(row + 1) * w].copy_from_slice(src);
+        }
+    }
+
+    let mut uv_plane = vec![128u8; w * ch];
+    if uv_stride == w {
+        // SAFETY: 调用方保证 `uv_ptr` 指向已锁定的 NV12 交织 UV 平面且步长等于 `w`，连续 `w * ch` 字节有效。
+        let src = unsafe { std::slice::from_raw_parts(uv_ptr, w * ch) };
+        uv_plane.copy_from_slice(src);
+    } else {
+        for row in 0..ch {
+            // SAFETY: 调用方保证 `uv_ptr` 指向已锁定的 NV12 交织 UV 平面且至少含 `ch` 行、行步长 `uv_stride >= w`。
+            let src = unsafe { std::slice::from_raw_parts(uv_ptr.add(row * uv_stride), w) };
+            uv_plane[row * w..(row + 1) * w].copy_from_slice(src);
+        }
+    }
+
+    Some(DecodedYuvFrame::nv12(w as u32, h as u32, y_plane, uv_plane))
+}
+
+/// 原 NV12 解交织为三平面 YUV420P 的参考实现，保留供像素等价回归测试验证。
+#[cfg(test)]
 unsafe fn nv12_planes_to_yuv420p(
     width: usize,
     height: usize,
@@ -468,13 +516,13 @@ unsafe fn nv12_planes_to_yuv420p(
         }
     }
 
-    Some(DecodedYuvFrame {
-        width: w as u32,
-        height: h as u32,
+    Some(DecodedYuvFrame::yuv420p(
+        w as u32,
+        h as u32,
         y_plane,
         u_plane,
         v_plane,
-    })
+    ))
 }
 
 /// VideoToolbox 单次解码状态，用于区分参数集尚未齐备与硬件会话创建失败。
@@ -854,6 +902,7 @@ impl Drop for VideoToolboxDecoder {
 
 #[cfg(test)]
 mod tests {
+    use super::super::DecodedPixelPlanes;
     use super::*;
 
     #[test]
@@ -921,12 +970,78 @@ mod tests {
                 assert_eq!(f.width, 64);
                 assert_eq!(f.height, 64);
                 assert_eq!(f.y_plane.len(), 64 * 64);
-                assert_eq!(f.u_plane.len(), 32 * 32);
-                assert_eq!(f.v_plane.len(), 32 * 32);
+                match &f.chroma {
+                    DecodedPixelPlanes::Nv12 { uv_plane } => {
+                        assert_eq!(uv_plane.len(), 64 * 32);
+                    }
+                    DecodedPixelPlanes::Yuv420p { .. } => {
+                        panic!("VideoToolbox 应直接输出 NV12 双平面帧");
+                    }
+                }
             }
         })
         .join()
         .expect("裸线程连续 VideoToolbox 解码应成功完成");
+    }
+
+    #[test]
+    fn nv12_planes_to_frame_matches_yuv420p_pixel_for_pixel() {
+        for (width, height, y_stride, uv_stride) in [
+            (8usize, 6usize, 8usize, 8usize),
+            (8usize, 6usize, 16usize, 12usize),
+            (9usize, 7usize, 12usize, 10usize),
+        ] {
+            let y_buf: Vec<u8> = (0..(y_stride * height))
+                .map(|i| ((i * 13 + 7) % 251) as u8)
+                .collect();
+            let uv_rows = height / 2;
+            let uv_buf: Vec<u8> = (0..(uv_stride * uv_rows))
+                .map(|i| ((i * 17 + 29) % 251) as u8)
+                .collect();
+
+            // SAFETY: 测试缓冲区长度严格满足 `y_stride * height` 与 `uv_stride * (height / 2)`。
+            let nv12_frame = unsafe {
+                nv12_planes_to_frame(
+                    width,
+                    height,
+                    y_buf.as_ptr(),
+                    y_stride,
+                    uv_buf.as_ptr(),
+                    uv_stride,
+                )
+            }
+            .expect("NV12 直接拷贝应成功");
+            // SAFETY: 同上，对照原 YUV420P 解交织实现。
+            let i420_frame = unsafe {
+                nv12_planes_to_yuv420p(
+                    width,
+                    height,
+                    y_buf.as_ptr(),
+                    y_stride,
+                    uv_buf.as_ptr(),
+                    uv_stride,
+                )
+            }
+            .expect("YUV420P 参考拷贝应成功");
+
+            assert_eq!(nv12_frame.width, i420_frame.width);
+            assert_eq!(nv12_frame.height, i420_frame.height);
+            assert_eq!(nv12_frame.y_plane, i420_frame.y_plane);
+
+            let uv_plane = nv12_frame
+                .nv12_uv_plane()
+                .expect("nv12_planes_to_frame 必须输出 DecodedPixelPlanes::Nv12");
+            let (u_plane, v_plane) = i420_frame
+                .yuv420p_planes()
+                .expect("nv12_planes_to_yuv420p 必须输出 DecodedPixelPlanes::Yuv420p");
+
+            assert_eq!(uv_plane.len(), u_plane.len() * 2);
+            assert_eq!(u_plane.len(), v_plane.len());
+            for (idx, (&u, &v)) in u_plane.iter().zip(v_plane.iter()).enumerate() {
+                assert_eq!(uv_plane[idx * 2], u, "U 分量不匹配 idx={idx}");
+                assert_eq!(uv_plane[idx * 2 + 1], v, "V 分量不匹配 idx={idx}");
+            }
+        }
     }
 
     #[test]

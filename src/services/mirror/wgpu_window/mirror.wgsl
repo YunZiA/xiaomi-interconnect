@@ -15,7 +15,7 @@ struct Uniforms {
     toolbar_scale: f32,
     show_unlock: u32,
     unlock_busy: u32,
-    _pad0: u32,
+    is_nv12: u32,
     _pad1: u32,
 };
 
@@ -335,10 +335,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     } else {
         let v_uv = clamp(vec2<f32>((px - vx0) / vw, (py - vy0) / vh), vec2<f32>(0.0), vec2<f32>(1.0));
         let y_raw = textureSampleLevel(tex_y, samp, v_uv, 0.0).r;
-        let u_raw = textureSampleLevel(tex_u, samp, v_uv, 0.0).r - 0.5;
-        let v_raw = textureSampleLevel(tex_v, samp, v_uv, 0.0).r - 0.5;
+        var u_raw: f32;
+        var v_raw: f32;
+        if (u.is_nv12 != 0u) {
+            let uv_sample = textureSampleLevel(tex_u, samp, v_uv, 0.0);
+            u_raw = uv_sample.r - 0.5;
+            v_raw = uv_sample.g - 0.5;
+        } else {
+            u_raw = textureSampleLevel(tex_u, samp, v_uv, 0.0).r - 0.5;
+            v_raw = textureSampleLevel(tex_v, samp, v_uv, 0.0).r - 0.5;
+        }
 
-        // BT.709 YUV420P 转 sRGB。
+        // BT.709 YUV（I420 / NV12）转 sRGB。
         let y_val = max(0.0, (y_raw - 0.062745) * 1.164384);
         let r = y_val + 1.792741 * v_raw;
         let g = y_val - 0.213249 * u_raw - 0.532909 * v_raw;

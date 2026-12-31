@@ -92,13 +92,13 @@ impl MfLayout {
             let (u, v) = chroma.split_at(chroma.len() / 2);
             (copy_plane(u, 2), copy_plane(v, 2))
         };
-        Some(DecodedYuvFrame {
-            width: w as u32,
-            height: h as u32,
-            y_plane: copy_plane(luma, 1),
+        Some(DecodedYuvFrame::yuv420p(
+            w as u32,
+            h as u32,
+            copy_plane(luma, 1),
             u_plane,
             v_plane,
-        })
+        ))
     }
 }
 
@@ -118,8 +118,9 @@ mod tests {
         let frame = layout.copy_frame(&bytes).unwrap();
         assert_eq!((frame.width, frame.height), (6, 4));
         assert_eq!(frame.y_plane, [32; 24]);
-        assert_eq!(frame.u_plane, [81, 82, 83, 84, 85, 86]);
-        assert_eq!(frame.v_plane, [91, 92, 93, 94, 95, 96]);
+        let (u_plane, v_plane) = frame.yuv420p_planes().unwrap();
+        assert_eq!(u_plane, [81, 82, 83, 84, 85, 86]);
+        assert_eq!(v_plane, [91, 92, 93, 94, 95, 96]);
     }
 
     #[test]
@@ -132,8 +133,9 @@ mod tests {
             frame.y_plane,
             [22, 23, 24, 25, 32, 33, 34, 35, 42, 43, 44, 45, 52, 53, 54, 55]
         );
-        assert_eq!(frame.u_plane, [86, 87, 91, 92]);
-        assert_eq!(frame.v_plane, [106, 107, 111, 112]);
+        let (u_plane, v_plane) = frame.yuv420p_planes().unwrap();
+        assert_eq!(u_plane, [86, 87, 91, 92]);
+        assert_eq!(v_plane, [106, 107, 111, 112]);
     }
 
     #[test]

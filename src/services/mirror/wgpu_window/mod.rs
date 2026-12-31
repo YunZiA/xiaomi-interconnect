@@ -81,6 +81,7 @@ pub struct MirrorWgpuWindowHandle {
     context: Arc<MirrorSessionContext>,
     source_ip: String,
     codec: VideoCodec,
+    ready_at: Instant,
     first_frame_sent: bool,
     awaiting_keyframe: bool,
     au_queue: Arc<(Mutex<(VecDeque<(Vec<u8>, bool)>, bool)>, Condvar)>,
@@ -92,23 +93,33 @@ pub struct MirrorWgpuWindowHandle {
 
 impl MirrorWgpuWindowHandle {
     pub fn spawn(source_ip: &str, codec: VideoCodec, stop_flag: Arc<AtomicBool>, context: Arc<MirrorSessionContext>) -> Option<Self> {
-        let t_dec = Instant::now();
-        let Some(decoder) = MirrorVideoDecoder::new(codec) else {
-            init_telemetry::log_stage_failed(
-                MirrorInitStage::Decoder,
-                t_dec.elapsed(),
-                "service_unavailable",
-                &format!("{codec:?}"),
-            );
-            return None;
-        };
-        init_telemetry::log_stage_ok(MirrorInitStage::Decoder, t_dec.elapsed());
         let au_queue = Arc::new((
             Mutex::new((VecDeque::<(Vec<u8>, bool)>::with_capacity(8), false)),
             Condvar::new(),
         ));
         let mailbox = Arc::new(LatestFrameMailbox::default());
         let alive = Arc::new(AtomicBool::new(true));
+
+        // 解码器初始化与原生窗口/WGPU 初始化并行执行，缩短冷启动关键路径。
+        let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<Option<MirrorVideoDecoder>>(1);
+        let dec_init_thread = std::thread::Builder::new()
+            .name(format!("mirror-dec-init-{}", source_ip))
+            .spawn(move || {
+                let t_dec = Instant::now();
+                let decoder = MirrorVideoDecoder::new(codec);
+                if decoder.is_some() {
+                    init_telemetry::log_stage_ok(MirrorInitStage::Decoder, t_dec.elapsed());
+                } else {
+                    init_telemetry::log_stage_failed(
+                        MirrorInitStage::Decoder,
+                        t_dec.elapsed(),
+                        "service_unavailable",
+                        &format!("{codec:?}"),
+                    );
+                }
+                let _ = dec_tx.send(decoder);
+            })
+            .ok()?;
 
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<WgpuReadyResult>(1);
         let title = resolve_mirror_device_title(&context, source_ip);
@@ -120,7 +131,7 @@ impl MirrorWgpuWindowHandle {
         let mailbox_win = mailbox.clone();
         let backend_win = MirrorWindowBackend::from(context.clone());
 
-        let win_thread = std::thread::Builder::new()
+        let win_thread = match std::thread::Builder::new()
             .name(format!("mirror-wgpu-{}", source_ip))
             .spawn(move || {
                 run_platform_wgpu_window(
@@ -132,8 +143,13 @@ impl MirrorWgpuWindowHandle {
                     ready_tx,
                     backend_win,
                 );
-            })
-            .ok()?;
+            }) {
+            Ok(handle) => handle,
+            Err(_) => {
+                let _ = dec_init_thread.join();
+                return None;
+            }
+        };
 
         // 等待原生窗口与 wgpu surface 初始化完成
         let t_ready = Instant::now();
@@ -179,8 +195,18 @@ impl MirrorWgpuWindowHandle {
             alive.store(false, Ordering::Release);
             mailbox.notify_waiters();
             let _ = win_thread.join();
+            let _ = dec_init_thread.join();
             return None;
         }
+
+        let decoder = dec_rx.recv().ok().flatten();
+        let _ = dec_init_thread.join();
+        let Some(decoder) = decoder else {
+            alive.store(false, Ordering::Release);
+            mailbox.notify_waiters();
+            let _ = win_thread.join();
+            return None;
+        };
 
         // 启动后台视频解码线程，将解码后的最新 YUV420P 帧推入 `LatestFrameMailbox` 并立即唤醒渲染线程
         let au_queue_dec = au_queue.clone();
@@ -243,6 +269,7 @@ impl MirrorWgpuWindowHandle {
             context,
             source_ip: source_ip_owned,
             codec,
+            ready_at: Instant::now(),
             first_frame_sent: false,
             awaiting_keyframe: true,
             au_queue,
@@ -266,6 +293,9 @@ impl MirrorWgpuWindowHandle {
             return false;
         }
         if is_keyframe {
+            if !self.first_frame_sent {
+                init_telemetry::log_first_keyframe_sent(self.ready_at.elapsed());
+            }
             self.first_frame_sent = true;
             self.awaiting_keyframe = false;
         } else if !self.first_frame_sent || self.awaiting_keyframe {
@@ -362,7 +392,7 @@ pub fn run_mirror_window_process(endpoint: &str, data_dir: &Path) {
     };
 
     let t_conn = Instant::now();
-    let (mut ipc_reader, mut ipc_writer) = match connect_mirror_window(endpoint, &token) {
+    let (mut ipc_reader, ipc_writer) = match connect_mirror_window(endpoint, &token) {
         Ok(pair) => {
             init_telemetry::log_stage_ok(MirrorInitStage::IpcConnect, t_conn.elapsed());
             pair
@@ -437,23 +467,6 @@ pub fn run_mirror_window_process(endpoint: &str, data_dir: &Path) {
         unlock_in_progress,
         focus_generation,
     ) = init;
-    let t_dec = Instant::now();
-    let Some(mut decoder) = MirrorVideoDecoder::new(codec) else {
-        let reason = format!("初始化视频解码器失败: {codec:?}");
-        init_telemetry::log_stage_failed(
-            MirrorInitStage::Decoder,
-            t_dec.elapsed(),
-            "service_unavailable",
-            &reason,
-        );
-        let _ = ipc_writer.write_window_event(&WindowEvent::Failed {
-            reason,
-            stage: MirrorInitStage::Decoder,
-        });
-        return;
-    };
-    init_telemetry::log_stage_ok(MirrorInitStage::Decoder, t_dec.elapsed());
-
     let (event_tx, event_rx) = std::sync::mpsc::channel::<WindowEvent>();
     let bridge = RemoteMirrorBridge::new(
         RemoteDisplayState {
@@ -479,7 +492,10 @@ pub fn run_mirror_window_process(endpoint: &str, data_dir: &Path) {
         })
         .ok();
 
-    // IPC 读 + 视频解码线程：接收二进制视频帧并写入 LatestFrameMailbox，同时同步显示状态与停机信号。
+    // 解码器初始化与窗口/WGPU 初始化并行执行；初始化结果经 `dec_ready_rx` 交由就绪转发线程统一收敛。
+    let (dec_ready_tx, dec_ready_rx) = std::sync::mpsc::sync_channel::<WgpuReadyResult>(1);
+
+    // IPC 读 + 视频解码线程：先并行初始化解码器，再接收二进制视频帧写入 LatestFrameMailbox，同时同步显示状态与停机信号。
     let reader_mailbox = Arc::clone(&mailbox);
     let reader_alive = Arc::clone(&alive);
     let reader_stop = Arc::clone(&stop_flag);
@@ -488,6 +504,24 @@ pub fn run_mirror_window_process(endpoint: &str, data_dir: &Path) {
     let _reader_thread = std::thread::Builder::new()
         .name("mirror-win-ipc-rx".into())
         .spawn(move || {
+            let t_dec = Instant::now();
+            let Some(mut decoder) = MirrorVideoDecoder::new(codec) else {
+                let reason = format!("初始化视频解码器失败: {codec:?}");
+                init_telemetry::log_stage_failed(
+                    MirrorInitStage::Decoder,
+                    t_dec.elapsed(),
+                    "service_unavailable",
+                    &reason,
+                );
+                let _ = dec_ready_tx.send(Err(init_telemetry::MirrorInitFailure::new(
+                    MirrorInitStage::Decoder,
+                    reason,
+                )));
+                return;
+            };
+            init_telemetry::log_stage_ok(MirrorInitStage::Decoder, t_dec.elapsed());
+            let _ = dec_ready_tx.send(Ok(()));
+
             let mut decoded_frames = Vec::with_capacity(4);
             let mut need_keyframe = true;
             loop {
@@ -545,6 +579,7 @@ pub fn run_mirror_window_process(endpoint: &str, data_dir: &Path) {
         Arc::clone(&stop_flag),
         backend,
         event_tx.clone(),
+        dec_ready_rx,
         t_proc,
     );
 
@@ -559,12 +594,14 @@ pub fn run_mirror_window_process(endpoint: &str, data_dir: &Path) {
     }
 }
 
-/// 启动窗口初始化结果转发线程，返回值表示是否已成功发出 `WindowEvent::Ready`。
+/// 启动窗口与解码器初始化结果转发线程，返回值表示是否已成功发出 `WindowEvent::Ready`。
 /// 窗口主循环结束后必须 `join` 该线程，保证 `WindowEvent::Failed` 在进程收尾前已入队，
 /// 避免被 `WindowEvent::Closed` 抢跑截断。
 fn spawn_ready_forwarder(
     ready_rx: std::sync::mpsc::Receiver<WgpuReadyResult>,
+    dec_ready_rx: Option<std::sync::mpsc::Receiver<WgpuReadyResult>>,
     event_tx: std::sync::mpsc::Sender<WindowEvent>,
+    on_decoder_failed: Option<(Arc<AtomicBool>, Arc<AtomicBool>, Arc<LatestFrameMailbox>)>,
     timeout: Duration,
     timeout_label: &'static str,
     started_at: Instant,
@@ -575,6 +612,51 @@ fn spawn_ready_forwarder(
             let t_wait = Instant::now();
             match ready_rx.recv_timeout(timeout) {
                 Ok(Ok(())) => {
+                    if let Some(dec_rx) = dec_ready_rx {
+                        let remaining = timeout
+                            .saturating_sub(t_wait.elapsed())
+                            .max(Duration::from_secs(2));
+                        let dec_res = match dec_rx.recv_timeout(remaining) {
+                            Ok(Ok(())) => Ok(()),
+                            Ok(Err(failure)) => Err(failure),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                init_telemetry::log_stage_failed(
+                                    MirrorInitStage::Decoder,
+                                    t_wait.elapsed(),
+                                    "timeout",
+                                    &"decoder_init_timeout",
+                                );
+                                Err(init_telemetry::MirrorInitFailure::new(
+                                    MirrorInitStage::Decoder,
+                                    "初始化视频解码器超时",
+                                ))
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                init_telemetry::log_stage_failed(
+                                    MirrorInitStage::Decoder,
+                                    t_wait.elapsed(),
+                                    "disconnected",
+                                    &"decoder_init_disconnected",
+                                );
+                                Err(init_telemetry::MirrorInitFailure::new(
+                                    MirrorInitStage::Decoder,
+                                    "视频解码器初始化线程提前退出",
+                                ))
+                            }
+                        };
+                        if let Err(failure) = dec_res {
+                            let _ = event_tx.send(WindowEvent::Failed {
+                                reason: failure.reason,
+                                stage: failure.stage,
+                            });
+                            if let Some((alive, stop_flag, mailbox)) = on_decoder_failed {
+                                alive.store(false, Ordering::Release);
+                                stop_flag.store(true, Ordering::Release);
+                                mailbox.notify_waiters();
+                            }
+                            return false;
+                        }
+                    }
                     tracing::info!(
                         elapsed_ms = init_telemetry::duration_ms(started_at.elapsed()),
                         "投屏子进程初始化就绪，发送 Ready"
@@ -628,6 +710,7 @@ fn run_subprocess_platform_window(
     stop_flag: Arc<AtomicBool>,
     backend: MirrorWindowBackend,
     event_tx: std::sync::mpsc::Sender<WindowEvent>,
+    dec_ready_rx: std::sync::mpsc::Receiver<WgpuReadyResult>,
     started_at: Instant,
 ) -> bool {
     use dispatch2::DispatchQueue;
@@ -666,7 +749,9 @@ fn run_subprocess_platform_window(
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<WgpuReadyResult>(1);
     let ready_fwd = match spawn_ready_forwarder(
         ready_rx,
+        Some(dec_ready_rx),
         event_tx.clone(),
+        Some((Arc::clone(&alive), Arc::clone(&stop_flag), Arc::clone(&mailbox))),
         MIRROR_WGPU_READY_TIMEOUT,
         "等待 macOS WGPU 投屏窗口初始化结果失败",
         started_at,
@@ -741,12 +826,15 @@ fn run_subprocess_platform_window(
     stop_flag: Arc<AtomicBool>,
     backend: MirrorWindowBackend,
     event_tx: std::sync::mpsc::Sender<WindowEvent>,
+    dec_ready_rx: std::sync::mpsc::Receiver<WgpuReadyResult>,
     started_at: Instant,
 ) -> bool {
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<WgpuReadyResult>(1);
     let ready_fwd = match spawn_ready_forwarder(
         ready_rx,
+        Some(dec_ready_rx),
         event_tx.clone(),
+        Some((Arc::clone(&alive), Arc::clone(&stop_flag), Arc::clone(&mailbox))),
         MIRROR_WGPU_READY_TIMEOUT,
         "等待 WGPU 投屏窗口初始化结果失败",
         started_at,
@@ -917,7 +1005,9 @@ mod tests {
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<WgpuReadyResult>(1);
             let ready_fwd = spawn_ready_forwarder(
                 ready_rx,
+                None,
                 event_tx.clone(),
+                None,
                 Duration::from_secs(2),
                 "等待 WGPU 投屏窗口初始化结果失败",
                 Instant::now(),
@@ -960,7 +1050,9 @@ mod tests {
         let (event_tx, event_rx) = std::sync::mpsc::channel::<WindowEvent>();
         let ready_fwd = spawn_ready_forwarder(
             ready_rx,
+            None,
             event_tx,
+            None,
             Duration::from_millis(20),
             "等待 WGPU 投屏窗口初始化结果失败",
             Instant::now(),
@@ -977,5 +1069,46 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn ready_forwarder_reports_decoder_stage_when_parallel_decoder_init_fails() {
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<WgpuReadyResult>(1);
+        let (dec_tx, dec_rx) = std::sync::mpsc::sync_channel::<WgpuReadyResult>(1);
+        let (event_tx, event_rx) = std::sync::mpsc::channel::<WindowEvent>();
+        let alive = Arc::new(AtomicBool::new(true));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let mailbox = Arc::new(LatestFrameMailbox::default());
+
+        let ready_fwd = spawn_ready_forwarder(
+            ready_rx,
+            Some(dec_rx),
+            event_tx,
+            Some((Arc::clone(&alive), Arc::clone(&stop_flag), Arc::clone(&mailbox))),
+            Duration::from_secs(2),
+            "等待 WGPU 投屏窗口初始化结果失败",
+            Instant::now(),
+        )
+        .expect("启动就绪转发线程");
+
+        ready_tx.send(Ok(())).expect("窗口就绪");
+        dec_tx
+            .send(Err(init_telemetry::MirrorInitFailure::new(
+                MirrorInitStage::Decoder,
+                "mock-decoder-error",
+            )))
+            .expect("解码器失败");
+
+        let window_ready = ready_fwd.join().expect("等待就绪转发线程退出");
+        assert!(!window_ready);
+        assert!(!alive.load(Ordering::Acquire));
+        assert!(stop_flag.load(Ordering::Acquire));
+        assert_eq!(
+            event_rx.recv().expect("应收到解码器失败事件"),
+            WindowEvent::Failed {
+                reason: "mock-decoder-error".into(),
+                stage: MirrorInitStage::Decoder,
+            }
+        );
     }
 }

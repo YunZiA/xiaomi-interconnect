@@ -78,13 +78,13 @@ impl FfmpegYuvPipeDecoder {
                 let total_len = y_len + uv_len * 2;
                 let mut buf = vec![0u8; total_len];
                 while stdout.read_exact(&mut buf).is_ok() {
-                    let frame = DecodedYuvFrame {
-                        width: out_w,
-                        height: out_h,
-                        y_plane: buf[0..y_len].to_vec(),
-                        u_plane: buf[y_len..y_len + uv_len].to_vec(),
-                        v_plane: buf[y_len + uv_len..total_len].to_vec(),
-                    };
+                    let frame = DecodedYuvFrame::yuv420p(
+                        out_w,
+                        out_h,
+                        buf[0..y_len].to_vec(),
+                        buf[y_len..y_len + uv_len].to_vec(),
+                        buf[y_len + uv_len..total_len].to_vec(),
+                    );
                     let _ = tx.try_send(frame);
                 }
             })

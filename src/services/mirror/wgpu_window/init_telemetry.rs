@@ -244,6 +244,31 @@ pub(super) fn log_first_frame(elapsed: Duration, outcome: Option<RenderOutcome>)
     tracing::info!(elapsed_ms, status, "投屏窗口初始化阶段完成：FirstFrame");
 }
 
+/// 记录投屏窗口从发起拉起到就绪可接收视频帧的耗时。
+pub(crate) fn log_window_ready(elapsed: Duration) {
+    let elapsed_ms = duration_ms(elapsed);
+    tracing::info!(elapsed_ms, "投屏窗口初始化完成：窗口已就绪");
+}
+
+/// 记录窗口就绪后首个视频关键帧发往渲染窗口的耗时。
+pub(crate) fn log_first_keyframe_sent(elapsed: Duration) {
+    let elapsed_ms = duration_ms(elapsed);
+    tracing::info!(elapsed_ms, "投屏窗口已发出首个视频关键帧");
+}
+
+/// 记录首个有效解码视频帧呈现至交换链的分阶段耗时与像素布局状态码：
+/// `status = 1` 表示 I420（YUV420P），`status = 2` 表示 NV12 双平面直接采样。
+pub(crate) fn log_first_valid_video_frame(
+    since_init: Duration,
+    since_first_stage: Duration,
+    is_nv12: bool,
+) {
+    let elapsed_ms = duration_ms(since_init);
+    let stage_to_present_ms = duration_ms(since_first_stage);
+    let status: i64 = if is_nv12 { 2 } else { 1 };
+    tracing::info!(elapsed_ms, stage_to_present_ms, status, "投屏窗口首个有效视频帧已呈现");
+}
+
 /// 记录投屏窗口初始化失败的具体阶段、耗时与白名单错误码。
 pub(crate) fn log_stage_failed(
     stage: MirrorInitStage,
@@ -685,5 +710,42 @@ mod tests {
         assert_eq!(poll_err.metrics.code, Some(Reason::Transport));
         assert_eq!(poll_err.metrics.status, None);
         assert!(poll_err.message.contains("退出状态未知"));
+    }
+
+    #[test]
+    fn mirror_window_ready_and_first_valid_video_frame_telemetry_are_registered_and_clean() {
+        use crate::host::logging::Role;
+
+        let rows = crate::host::logging::tests::capture_with_role(Role::Mirror, || {
+            log_window_ready(Duration::from_millis(128));
+            log_first_keyframe_sent(Duration::from_millis(64));
+            log_first_valid_video_frame(
+                Duration::from_millis(310),
+                Duration::from_millis(14),
+                false,
+            );
+            log_first_valid_video_frame(
+                Duration::from_millis(285),
+                Duration::from_millis(9),
+                true,
+            );
+        });
+
+        assert_eq!(rows.len(), 4);
+        assert_registered_and_clean(&rows, &["192.0.2.1", "/tmp/mirror"]);
+
+        assert_eq!(rows[0].message, "投屏窗口初始化完成：窗口已就绪");
+        assert_eq!(rows[0].metrics.elapsed_ms, Some(128));
+
+        assert_eq!(rows[1].message, "投屏窗口已发出首个视频关键帧");
+        assert_eq!(rows[1].metrics.elapsed_ms, Some(64));
+
+        assert_eq!(rows[2].message, "投屏窗口首个有效视频帧已呈现");
+        assert_eq!(rows[2].metrics.elapsed_ms, Some(310));
+        assert_eq!(rows[2].metrics.status, Some(1));
+
+        assert_eq!(rows[3].message, "投屏窗口首个有效视频帧已呈现");
+        assert_eq!(rows[3].metrics.elapsed_ms, Some(285));
+        assert_eq!(rows[3].metrics.status, Some(2));
     }
 }

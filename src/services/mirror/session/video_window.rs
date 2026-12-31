@@ -41,6 +41,7 @@ impl VideoWindowProcess {
                 Arc::clone(&stop_flag),
                 context.clone(),
             ) {
+                init_telemetry::log_window_ready(t_total.elapsed());
                 info!(
                     elapsed_ms = init_telemetry::duration_ms(t_total.elapsed()),
                     source_ip,
@@ -65,6 +66,7 @@ impl VideoWindowProcess {
                 context.clone(),
             )
         {
+            init_telemetry::log_window_ready(t_total.elapsed());
             info!(
                 elapsed_ms = init_telemetry::duration_ms(t_total.elapsed()),
                 source_ip,
@@ -108,6 +110,7 @@ pub(super) struct SubprocessMirrorWindowHandle {
     context: Arc<MirrorSessionContext>,
     source_ip: String,
     codec: VideoCodec,
+    ready_at: std::time::Instant,
     first_frame_sent: bool,
     awaiting_keyframe: bool,
     au_queue: Arc<(
@@ -417,6 +420,7 @@ impl SubprocessMirrorWindowHandle {
             context,
             source_ip: source_ip_owned,
             codec,
+            ready_at: Instant::now(),
             first_frame_sent: false,
             awaiting_keyframe: true,
             au_queue,
@@ -445,6 +449,9 @@ impl SubprocessMirrorWindowHandle {
             return false;
         }
         if is_keyframe {
+            if !self.first_frame_sent {
+                init_telemetry::log_first_keyframe_sent(self.ready_at.elapsed());
+            }
             self.first_frame_sent = true;
             self.awaiting_keyframe = false;
         } else if !self.first_frame_sent || self.awaiting_keyframe {
