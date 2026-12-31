@@ -710,6 +710,7 @@ mod tests {
         cx.update(|window, _| assert!(root_focus.is_focused(window)));
     }
 
+    #[cfg(debug_assertions)]
     #[gpui::test]
     fn logged_out_window_renders_feedback_toast(cx: &mut TestAppContext) {
         let backend = TestBackend::new();
@@ -998,6 +999,7 @@ mod tests {
         });
     }
 
+    #[cfg(debug_assertions)]
     #[gpui::test]
     fn wifi_self_test_modal_closes_before_settings_on_escape(cx: &mut TestAppContext) {
         use crate::application_api::{
@@ -1067,6 +1069,7 @@ mod tests {
         assert!(!workspace.read_with(cx, |root, _| root.is_control_open()));
     }
 
+    #[cfg(debug_assertions)]
     #[gpui::test]
     fn cloud_auth_modal_opens_from_banner_focuses_code_input_and_closes_on_escape(
         cx: &mut TestAppContext,

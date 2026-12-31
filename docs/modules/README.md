@@ -82,6 +82,7 @@ graph TD
 - [《蓝牙能力抽象与平台适配设计（历史提案）》](../bluetooth_capability_abstraction.md)：BLE 角色拆分早期提案与 2026-11 实测证据；当前 SDK 驱动契约与角色实现见 [《BLE 驱动契约》](../../interconnect-sdk/docs/ble-driver.md) 与 [模块 10 文档](10_sdk_migration.md)。
 - [《Windows Wi-Fi Direct（P2P）实施方案》](../windows_wifi_direct_implementation_plan.md)：用 WLAN API 以 legacy 客户端加入手机 GO，替代当前“声明支持却只能回退 WLAN”的路径。
 - [《单网卡并发直连适配实施方案》](../single_nic_concurrent_direct_plan.md)：单物理无线网卡并发能力五态模型、动作级切网门控、`WifiDirectMode` 三档单源配置、主网络保护守卫、闭环限速与两阶段自检规范。
+- [《性能优化提交记录与前后实测对比报告》](../performance_optimization_report.md)：2026-12-31 两批 11 项性能优化的 6 个分组提交、Release 模式前后对照实测数据、回归验证结果及跨平台/真机待测边界。
 
 ---
 
