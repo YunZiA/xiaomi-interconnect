@@ -25,6 +25,13 @@ impl RecentAttempts {
         self.0.retain(|_, (_, at)| now.duration_since(*at) < Duration::from_secs(30));
     }
 
+    pub(super) fn next_expiry(&self) -> Option<Instant> {
+        self.0
+            .values()
+            .map(|(_, at)| *at + Duration::from_secs(30))
+            .min()
+    }
+
     /// 缓存缺少新鲜度保证，只有近期完全没有尝试的设备才能用缓存拨号。
     pub(super) fn recent(&self, id: &str) -> bool {
         self.0.contains_key(id)

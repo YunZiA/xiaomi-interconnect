@@ -299,6 +299,12 @@ impl PluginHost {
         }
         let remote_feedback = Arc::downgrade(&remote_file);
         let mirror_for_remote = mirror_cast.clone();
+        let bus_for_wake = Arc::clone(&service_bus);
+        let business_wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            bus_for_wake.wake_business_loop();
+        });
+        notify_trans.set_business_wake(Arc::clone(&business_wake));
+        remote_file.set_business_wake(Arc::clone(&business_wake));
         remote_file.set_connect_handler(Arc::new(move |device_id| {
             if service_bus.send(crate::runtime::service_bus::XiaomiServiceCommand::StartRoutePlan {
                 target_device_id: device_id.to_string(),
@@ -321,6 +327,7 @@ impl PluginHost {
         let handoff = Arc::new(HandoffService::new(local_device_id.clone()));
         let kv_sync = Arc::new(KvSyncService::new(local_device_id.clone()));
         let hotspot = Arc::new(HotspotService::new());
+        hotspot.set_business_wake(Arc::clone(&business_wake));
         let registry = Arc::new(interconnect_core::sdk::ServiceRegistry::default());
         let clipboard_stream = crate::services::clipboard::channel_adapter::ClipboardChannelAdapter::register(&registry)
             .expect("剪贴板数据通道注册应唯一");
@@ -842,6 +849,11 @@ impl PluginHost {
             }
         }
         delivered
+    }
+
+    /// 返回是否存在尚未清空的插件出站队列，供业务线程决定是否保持短周期刷新。
+    pub(crate) fn has_pending_outbound(&self) -> bool {
+        self.remote_file.has_outbound_rpc() || self.hotspot.has_pending_outbound()
     }
 
     /// 排空全部已注册活跃对等设备的出站队列（支持单设备及多设备并发连接）。

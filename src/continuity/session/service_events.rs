@@ -70,27 +70,47 @@ pub enum XiaomiServiceCommand {
 pub struct XiaomiServiceCommandBus {
     buffer: LatchMutex<VecDeque<XiaomiServiceCommand>>,
     stop: ServiceStopToken,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl XiaomiServiceCommandBus {
     pub fn new(stop: ServiceStopToken) -> Self {
+        Self::new_with_wake(stop, None)
+    }
+
+    pub fn new_with_wake(
+        stop: ServiceStopToken,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
         Self {
+            buffer: LatchMutex::new(VecDeque::new()),
             stop,
-            ..Default::default()
+            wake,
         }
     }
+
     pub fn is_stopped(&self) -> bool {
         self.stop.is_stopped()
     }
 
+    pub fn has_pending(&self) -> bool {
+        self.buffer.with(|buffer| !buffer.is_empty())
+    }
+
     pub fn publish_command(&self, command: XiaomiServiceCommand) -> bool {
-        self.buffer.with(|buffer| {
+        let accepted = self.buffer.with(|buffer| {
             if self.is_stopped() || buffer.len() >= MAX_BUFFERED_SERVICE_COMMANDS {
                 return false;
             }
             buffer.push_back(command);
             true
-        })
+        });
+        if accepted {
+            if let Some(wake) = &self.wake {
+                wake();
+            }
+        }
+        accepted
     }
 
     pub fn take_commands(&self) -> Vec<XiaomiServiceCommand> {
@@ -114,17 +134,26 @@ struct EventSinkInner {
     sender: LatchMutex<Option<std::sync::mpsc::SyncSender<XiaomiServiceMessage>>>,
     recent_fetches: LatchMutex<VecDeque<RecentRemoteClipboardFetch>>,
     wlan_count: Arc<std::sync::atomic::AtomicU64>,
+    wake: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 impl ServiceEventSink {
     pub(crate) fn new(
         sender: std::sync::mpsc::SyncSender<XiaomiServiceMessage>,
         wlan_count: Arc<std::sync::atomic::AtomicU64>,
     ) -> Self {
+        Self::new_with_wake(sender, wlan_count, None)
+    }
+    pub(crate) fn new_with_wake(
+        sender: std::sync::mpsc::SyncSender<XiaomiServiceMessage>,
+        wlan_count: Arc<std::sync::atomic::AtomicU64>,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
         Self {
             inner: Arc::new(EventSinkInner {
                 sender: LatchMutex::new(Some(sender)),
                 recent_fetches: LatchMutex::new(VecDeque::new()),
                 wlan_count,
+                wake,
             }),
         }
     }
@@ -132,16 +161,25 @@ impl ServiceEventSink {
         self.inner.sender.with(|slot| {
             slot.take();
         });
+        if let Some(wake) = &self.inner.wake {
+            wake();
+        }
     }
     fn emit_message(&self, message: XiaomiServiceMessage) -> anyhow::Result<()> {
         use std::sync::mpsc::TrySendError;
-        self.inner.sender.with(|slot| {
+        let result = self.inner.sender.with(|slot| {
             let sender = slot.as_ref().ok_or_else(|| anyhow::anyhow!("业务事件代次已结束"))?;
             sender.try_send(message).map_err(|error| match error {
                 TrySendError::Full(_) => anyhow::anyhow!("业务事件队列已满"),
                 TrySendError::Disconnected(_) => anyhow::anyhow!("业务事件接收端已关闭"),
             })
-        })
+        });
+        if result.is_ok() {
+            if let Some(wake) = &self.inner.wake {
+                wake();
+            }
+        }
+        result
     }
     pub(crate) fn mark_wlan_clipboard_delivery(&self) {
         if self.inner.sender.with(|slot| slot.is_some()) {
@@ -319,5 +357,56 @@ mod instance_tests {
         assert!(old.claim_remote_clipboard_fetch("fixture", 1));
         assert!(!old.claim_remote_clipboard_fetch("fixture", 1));
         assert!(b.claim_remote_clipboard_fetch("fixture", 1));
+    }
+
+    #[test]
+    fn service_ports_with_wake_notify_on_accept_and_close_only() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sink_wakes = Arc::new(AtomicUsize::new(0));
+        let sw = Arc::clone(&sink_wakes);
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let sink = ServiceEventSink::new_with_wake(
+            tx,
+            Default::default(),
+            Some(Arc::new(move || {
+                sw.fetch_add(1, Ordering::SeqCst);
+            })),
+        );
+        sink.emit_sequenced_clipboard_event("fixture", "FEED0001", "", "", Some(1)).unwrap();
+        assert_eq!(sink_wakes.load(Ordering::SeqCst), 1);
+        // 满载拒收不应触发多余唤醒。
+        assert!(sink.emit_sequenced_clipboard_event("fixture2", "FEED0001", "", "", Some(2)).is_err());
+        assert_eq!(sink_wakes.load(Ordering::SeqCst), 1);
+        let _ = rx.try_recv();
+        sink.emit_sequenced_clipboard_event("fixture2", "FEED0001", "", "", Some(2)).unwrap();
+        assert_eq!(sink_wakes.load(Ordering::SeqCst), 2);
+        sink.close();
+        assert_eq!(sink_wakes.load(Ordering::SeqCst), 3);
+
+        let cmd_wakes = Arc::new(AtomicUsize::new(0));
+        let cw = Arc::clone(&cmd_wakes);
+        let stop = ServiceStopToken::default();
+        let bus = XiaomiServiceCommandBus::new_with_wake(
+            stop.clone(),
+            Some(Arc::new(move || {
+                cw.fetch_add(1, Ordering::SeqCst);
+            })),
+        );
+        let command = XiaomiServiceCommand::StartRoutePlan {
+            target_device_id: "FEED0001".into(),
+            plan_id: "fixture".into(),
+        };
+        for _ in 0..MAX_BUFFERED_SERVICE_COMMANDS {
+            assert!(bus.publish_command(command.clone()));
+        }
+        assert_eq!(cmd_wakes.load(Ordering::SeqCst), MAX_BUFFERED_SERVICE_COMMANDS);
+        assert!(!bus.publish_command(command.clone()));
+        assert_eq!(cmd_wakes.load(Ordering::SeqCst), MAX_BUFFERED_SERVICE_COMMANDS);
+        assert!(bus.has_pending());
+        assert_eq!(bus.take_commands().len(), MAX_BUFFERED_SERVICE_COMMANDS);
+        assert!(!bus.has_pending());
+        assert!(bus.publish_command(command));
+        assert_eq!(cmd_wakes.load(Ordering::SeqCst), MAX_BUFFERED_SERVICE_COMMANDS + 1);
     }
 }

@@ -159,6 +159,19 @@ impl ClipboardChannelAdapter {
         for fetch in pending.into_values() { fetch.lease.close(); }
     }
 
+    pub(crate) fn has_pending_fetches(&self) -> bool {
+        self.pending_fetches
+            .lock()
+            .is_ok_and(|pending| !pending.is_empty())
+    }
+
+    pub(crate) fn next_fetch_deadline(&self) -> Option<Instant> {
+        let Ok(pending) = self.pending_fetches.lock() else {
+            return None;
+        };
+        pending.values().map(|fetch| fetch.deadline).min()
+    }
+
     pub(crate) fn expire_fetches(&self) {
         let expired = {
             let Ok(mut pending) = self.pending_fetches.lock() else {

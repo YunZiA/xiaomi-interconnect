@@ -137,6 +137,8 @@ impl DeviceRemoteContext {
 pub struct RemoteFileService {
     cache_dir: PathBuf,
     connect_handler: LatchMutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
+    /// 出站 RPC 入队后用于唤醒业务循环的宿主回调。
+    pub(super) business_wake: LatchMutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(target_os = "windows")]
     mount_disconnect_handler: LatchMutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
     cache_lock: CriticalMutex<()>,
@@ -151,6 +153,7 @@ impl RemoteFileService {
         Self {
             cache_dir: data_dir.join("xiaomi/remote_fs"),
             connect_handler: LatchMutex::new(None),
+            business_wake: LatchMutex::new(None),
             #[cfg(target_os = "windows")]
             mount_disconnect_handler: LatchMutex::new(None),
             cache_lock: CriticalMutex::new((), "远程文件索引磁盘锁"),

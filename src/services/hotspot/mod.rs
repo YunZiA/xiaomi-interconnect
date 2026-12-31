@@ -417,6 +417,7 @@ pub struct HotspotService {
     devices: CriticalRwLock<HashMap<String, HotspotDeviceState>>,
     peer_services: CacheMutex<HashMap<String, String>>,
     observer: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
+    business_wake: LatchMutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>,
     outbound: LatchMutex<VecDeque<Vec<u8>>>,
     outbound_by_peer: LatchMutex<HashMap<String, VecDeque<Vec<u8>>>>,
 }
@@ -434,8 +435,20 @@ impl HotspotService {
             devices: CriticalRwLock::new(HashMap::new(), "热点设备状态表"),
             peer_services: CacheMutex::new_default("热点对端服务名缓存"),
             observer: Default::default(),
+            business_wake: LatchMutex::new(None),
             outbound: LatchMutex::new(VecDeque::new()),
             outbound_by_peer: LatchMutex::new(HashMap::new()),
+        }
+    }
+
+    /// 绑定业务循环唤醒回调，用于热点状态变化或出站入队时立即触发对账与刷新。
+    pub(crate) fn set_business_wake(&self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.business_wake.with(|slot| *slot = Some(wake));
+    }
+
+    fn wake_business(&self) {
+        if let Some(wake) = self.business_wake.with(|slot| slot.clone()) {
+            wake();
         }
     }
 
@@ -448,6 +461,22 @@ impl HotspotService {
         if let Some(observer) = self.observer.get() {
             observer();
         }
+        self.wake_business();
+    }
+
+    pub(crate) fn has_pending_outbound(&self) -> bool {
+        self.outbound.with(|q| !q.is_empty())
+            || self
+                .outbound_by_peer
+                .with(|queues| queues.values().any(|q| !q.is_empty()))
+    }
+
+    pub(crate) fn has_active_work(&self) -> bool {
+        self.has_pending_outbound()
+            || self.devices.read().ok().is_some_and(|devs| {
+                devs.values()
+                    .any(|d| matches!(d.phase, HotspotPhase::Opening | HotspotPhase::Closing))
+            })
     }
 
     /// 记录对端在 `business_services` 中实际宣告的热点服务全名（例如 `<package>:LyraAccountApService`）。
@@ -987,6 +1016,7 @@ impl HotspotService {
     pub fn queue_query_networking_status(&self) -> Vec<u8> {
         let frame = HotspotMessage::RequestNetworkingStatus.encode();
         self.outbound.with(|q| q.push_back(frame.clone()));
+        self.wake_business();
         frame
     }
 
@@ -1001,6 +1031,7 @@ impl HotspotService {
     pub fn queue_enable_auto_hotspot_switch(&self) -> Vec<u8> {
         let frame = HotspotMessage::RequestOpenAutoHotspotSwitch.encode();
         self.outbound.with(|q| q.push_back(frame.clone()));
+        self.wake_business();
         frame
     }
 
@@ -1015,6 +1046,7 @@ impl HotspotService {
     pub fn queue_query_linked_devices(&self) -> Vec<u8> {
         let frame = HotspotMessage::RequestLinkedDeviceNumbers.encode();
         self.outbound.with(|q| q.push_back(frame.clone()));
+        self.wake_business();
         frame
     }
 
@@ -1042,6 +1074,7 @@ impl HotspotService {
         self.outbound_by_peer.with(|queues| {
             queues.entry(peer).or_default().push_back(bytes);
         });
+        self.wake_business();
     }
 
     /// 定向热点控制不得被其他设备上的通道消费。

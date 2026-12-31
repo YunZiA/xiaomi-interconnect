@@ -93,9 +93,11 @@ impl Runtime {
 
         // 邮箱接收后由该具体租约承担交付责任，不能因为设备快照变化而重复走 BLE。
         if sent_to_kcp {
+            self.wake_business_loop();
             tracing::info!(%dev_id_upper, "Queued RingFind command over live WLAN KCP session");
             return;
         }
+        self.wake_business_loop();
         if kcp_route_available {
             token.trace.run(|| Timer::fallback(FallbackRoute::WlanToBle, Reason::Unavailable));
             tracing::warn!(

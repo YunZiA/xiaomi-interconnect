@@ -14,20 +14,28 @@ pub(super) struct SecondaryMirror {
 }
 
 impl SecondaryMirror {
-    pub(super) fn subscribe(mode: DeviceMode, engine: &Arc<InterconnectEngine>) -> Option<Self> {
+    pub(super) fn subscribe(
+        mode: DeviceMode,
+        engine: &Arc<InterconnectEngine>,
+        on_event: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Self> {
         (mode == DeviceMode::XiaomiPc).then(|| Self {
             engine: engine.clone(),
-            events: engine.subscribe(EVENT_CAPACITY),
+            events: engine.subscribe_with_waker(EVENT_CAPACITY, on_event),
         })
     }
 
-    pub(super) fn poll(&self, runtime: &Arc<Runtime>, generation: &ServiceGeneration) {
+    /// 轮询副身份投屏回退事件；若本轮达到批处理上限（可能仍有积压）返回 `true`。
+    pub(super) fn poll(&self, runtime: &Arc<Runtime>, generation: &ServiceGeneration) -> bool {
+        let mut drained = 0usize;
         for event in self.events.try_iter().take(EVENT_CAPACITY) {
+            drained += 1;
             if generation.stop.is_stopped() {
                 break;
             }
             runtime.consume_lan_cast_fallback(&self.engine, event);
         }
+        drained >= EVENT_CAPACITY
     }
 }
 

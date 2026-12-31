@@ -180,6 +180,13 @@ impl RingFindShareChannelImpl {
             .unwrap_or_default()
     }
 
+    pub(crate) fn has_pending_remote(&self) -> bool {
+        self.remote
+            .lock()
+            .map(|book| book.has_active_work())
+            .unwrap_or(false)
+    }
+
     pub(crate) fn has_remote_activity(&self) -> bool { self.remote_snapshots().iter().any(RemoteRingSnapshot::wants_ringing) }
 
     pub(crate) fn clear_remote(&self) {

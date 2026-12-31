@@ -417,6 +417,8 @@ pub struct NotifyTransService {
     relay_enabled: std::sync::atomic::AtomicBool,
     /// 账号切换后，旧会话的路由句柄不再影响同 ID 的新会话。
     route_generation: std::sync::atomic::AtomicU64,
+    /// 开关切换时唤醒业务线程以立即推送 `exc_key` / `un_sub`。
+    business_wake: LatchMutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Default for NotifyTransService {
@@ -485,6 +487,17 @@ impl NotifyTransService {
             reported_statuses: CacheMutex::new_default("通知流转诊断快照"),
             relay_enabled: std::sync::atomic::AtomicBool::new(true),
             route_generation: std::sync::atomic::AtomicU64::new(0),
+            business_wake: LatchMutex::new(None),
+        }
+    }
+
+    pub(crate) fn set_business_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.business_wake.with(|slot| *slot = Some(wake));
+    }
+
+    pub(super) fn wake_business(&self) {
+        if let Some(wake) = self.business_wake.with(|slot| slot.clone()) {
+            wake();
         }
     }
 

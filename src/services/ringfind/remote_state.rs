@@ -184,6 +184,10 @@ impl RemoteRingBook {
         (fallback, changed)
     }
 
+    pub(super) fn has_active_work(&self) -> bool {
+        self.entries.values().any(|entry| entry.snapshot.is_pending())
+    }
+
     pub(super) fn snapshots(&self) -> Vec<RemoteRingSnapshot> {
         let mut snapshots: Vec<_> = self.entries.values().map(|entry| entry.snapshot.clone()).collect();
         snapshots.sort_by(|a, b| a.target.cmp(&b.target));

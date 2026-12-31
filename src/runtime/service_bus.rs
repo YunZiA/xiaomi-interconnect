@@ -1,28 +1,123 @@
 //! Runtime 装配层持有当前运行代次的会话端口。
 pub use crate::continuity::session::service_events::*;
 use crate::host::lock_policy::LatchMutex;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
+
+/// 业务线程统一唤醒信号（单调序号 + 条件变量）。
+///
+/// 消费者每轮排空前先读取 `snapshot()`，末尾无积压且未停止时再调用 `wait_until()`，
+/// 避免在“排空完成 → 入睡”窗口内丢失并发投递的唤醒。
+#[derive(Default)]
+pub(crate) struct BusinessWake {
+    seq: Mutex<u64>,
+    condvar: Condvar,
+}
+
+impl BusinessWake {
+    /// 递增序号并唤醒等待中的业务线程。
+    pub(crate) fn notify(&self) {
+        if let Ok(mut seq) = self.seq.lock() {
+            *seq = seq.wrapping_add(1);
+            self.condvar.notify_one();
+        }
+    }
+
+    /// 读取当前唤醒序号，供本轮循环末尾比对是否出现新唤醒。
+    pub(crate) fn snapshot(&self) -> u64 {
+        self.seq.lock().map(|seq| *seq).unwrap_or(0)
+    }
+
+    /// 构造可跨线程共享的轻量唤醒闭包。
+    pub(crate) fn waker(self: &Arc<Self>) -> Arc<dyn Fn() + Send + Sync> {
+        let wake = Arc::clone(self);
+        Arc::new(move || wake.notify())
+    }
+
+    /// 阻塞等待直至序号变化、收到停止信号或到达 `deadline`。
+    /// 返回 `true` 表示因新唤醒/停止信号醒来，`false` 表示超时到期。
+    pub(crate) fn wait_until(
+        &self,
+        observed: u64,
+        deadline: Instant,
+        stop: &ServiceStopToken,
+    ) -> bool {
+        let Ok(mut seq) = self.seq.lock() else {
+            return true;
+        };
+        while *seq == observed {
+            if stop.is_stopped() {
+                return true;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let Ok((next, timed)) = self.condvar.wait_timeout(seq, remaining) else {
+                return true;
+            };
+            seq = next;
+            if *seq != observed || stop.is_stopped() {
+                return true;
+            }
+            if timed.timed_out() {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+struct ActiveBus {
+    events: ServiceEventSink,
+    commands: Arc<XiaomiServiceCommandBus>,
+    wake: Option<Arc<BusinessWake>>,
+}
 
 #[derive(Default)]
 pub(crate) struct RuntimeServiceBus {
-    current: LatchMutex<Option<(ServiceEventSink, Arc<XiaomiServiceCommandBus>)>>,
+    current: LatchMutex<Option<ActiveBus>>,
     pub(crate) wlan_count: Arc<std::sync::atomic::AtomicU64>,
 }
 impl RuntimeServiceBus {
-    pub(crate) fn install(&self, events: ServiceEventSink, commands: Arc<XiaomiServiceCommandBus>) {
-        if let Some((old, _)) = self.current.with(|slot| slot.replace((events, commands))) {
-            old.close();
+    pub(crate) fn install(
+        &self,
+        events: ServiceEventSink,
+        commands: Arc<XiaomiServiceCommandBus>,
+        wake: Arc<BusinessWake>,
+    ) {
+        if let Some(old) = self.current.with(|slot| {
+            slot.replace(ActiveBus {
+                events,
+                commands,
+                wake: Some(wake),
+            })
+        }) {
+            old.events.close();
+            if let Some(old_wake) = old.wake {
+                old_wake.notify();
+            }
         }
     }
     pub(crate) fn clear(&self) {
-        if let Some((events, _)) = self.current.with(Option::take) {
-            events.close();
+        if let Some(old) = self.current.with(Option::take) {
+            old.events.close();
+            if let Some(old_wake) = old.wake {
+                old_wake.notify();
+            }
+        }
+    }
+    pub(crate) fn wake_business_loop(&self) {
+        let wake = self
+            .current
+            .with(|slot| slot.as_ref().and_then(|bus| bus.wake.clone()));
+        if let Some(wake) = wake {
+            wake.notify();
         }
     }
     pub(crate) fn events(&self) -> ServiceEventSink {
         self.current.with(|slot| {
             slot.as_ref()
-                .map(|(events, _)| events.clone())
+                .map(|bus| bus.events.clone())
                 .unwrap_or_default()
         })
     }
@@ -30,14 +125,14 @@ impl RuntimeServiceBus {
     pub(crate) fn active_events(&self) -> Option<ServiceEventSink> {
         self.current.with(|slot| {
             slot.as_ref()
-                .filter(|(_, bus)| !bus.is_stopped())
-                .map(|(events, _)| events.clone())
+                .filter(|bus| !bus.commands.is_stopped())
+                .map(|bus| bus.events.clone())
         })
     }
     pub(crate) fn send(&self, command: XiaomiServiceCommand) -> bool {
         let bus = self
             .current
-            .with(|slot| slot.as_ref().map(|(_, bus)| Arc::clone(bus)));
+            .with(|slot| slot.as_ref().map(|bus| Arc::clone(&bus.commands)));
         let Some(bus) = bus else {
             return false;
         };
@@ -133,6 +228,46 @@ mod capability_order_tests {
             extract_human_capabilities(&services),
             vec!["跨端剪贴板", "小米互传"]
         );
+    }
+
+    #[test]
+    fn business_wake_does_not_lose_notify_before_wait_and_respects_stop_and_deadline() {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let wake = Arc::new(super::BusinessWake::default());
+        let stop = super::ServiceStopToken::default();
+
+        // 在 snapshot 与 wait_until 之间发生的 notify 绝不丢失。
+        let seen = wake.snapshot();
+        wake.notify();
+        let start = Instant::now();
+        assert!(wake.wait_until(seen, start + Duration::from_secs(5), &stop));
+        assert!(start.elapsed() < Duration::from_millis(50));
+
+        // 无唤醒时按截止时间返回 false。
+        let seen = wake.snapshot();
+        let start = Instant::now();
+        assert!(!wake.wait_until(seen, start + Duration::from_millis(25), &stop));
+        assert!(start.elapsed() >= Duration::from_millis(20));
+
+        // 停止信号（含子令牌）立即唤醒正在休眠的等待者。
+        let parent_stop = super::ServiceStopToken::default();
+        let child_stop = parent_stop.child();
+        let _stop_wake_guard = child_stop.register_wake(wake.waker());
+        let waiter_wake = Arc::clone(&wake);
+        let waiter_stop = child_stop.clone();
+        let seen = wake.snapshot();
+        let handle = std::thread::spawn(move || {
+            let t0 = Instant::now();
+            let woken = waiter_wake.wait_until(seen, t0 + Duration::from_secs(5), &waiter_stop);
+            (woken, t0.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        parent_stop.request_stop();
+        let (woken, elapsed) = handle.join().unwrap();
+        assert!(woken);
+        assert!(elapsed < Duration::from_millis(500));
     }
 
 }

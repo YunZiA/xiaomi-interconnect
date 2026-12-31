@@ -56,6 +56,14 @@ pub(super) struct NativeRemotePlans {
 }
 
 impl NativeRemotePlans {
+    pub(super) fn has_active_work(&self) -> bool {
+        !self.pending.is_empty()
+            || self
+                .bound
+                .as_ref()
+                .is_some_and(|(_, plans)| plans.has_in_flight_work())
+    }
+
     pub(super) fn enqueue(&mut self, runtime: &Runtime, target: String) {
         if self.pending.len() >= 128 && !self.pending.contains_key(&target) {
             runtime.plugin_host.remote_file.record_channel_error(&target, "远程文件连接计划已满");
@@ -120,6 +128,16 @@ struct BoundPlans {
 impl BoundPlans {
     fn new(routes: EngineRoutes, service: Arc<RemoteFileService>) -> Self {
         Self { routes, service, peers: HashMap::new() }
+    }
+
+    fn has_in_flight_work(&self) -> bool {
+        self.peers.values().any(|plan| {
+            plan.planner.has_pending_actions()
+                || plan
+                    .attempts
+                    .values()
+                    .any(|attempt| attempt.lease.snapshot().state != ChannelState::Open)
+        })
     }
 
     fn start(&mut self, peer: &str) {

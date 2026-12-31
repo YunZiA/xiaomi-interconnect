@@ -69,6 +69,38 @@ impl NativeActivities {
         }
     }
 
+    pub(super) fn has_active_work(&self) -> bool {
+        self.peers
+            .values()
+            .any(|entry| entry.pending.is_some() || !entry.topic_deliveries.is_empty())
+    }
+
+    /// 返回通道重开与通知握手所需的最近截止时间；所有在线对端均已稳定就绪时返回 `None`。
+    /// 仅当对端没有在途主题投递时才计算通知握手截止时间，避免与 `tick()` 的在途门控形成 0ms 空转。
+    pub(super) fn next_deadline(
+        &self,
+        notify_trans: &crate::services::notify_trans::NotifyTransService,
+        now: Instant,
+    ) -> Option<Instant> {
+        let relay_enabled = notify_trans.is_relay_enabled();
+        let mut earliest: Option<Instant> = None;
+        for (&id, entry) in &self.peers {
+            if entry.topic_deliveries.is_empty() {
+                if let Some(deadline) = notify_trans.next_client_deadline_for(&id.to_string(), now) {
+                    earliest = Some(earliest.map_or(deadline, |cur| cur.min(deadline)));
+                }
+            }
+            if relay_enabled
+                && entry.capabilities.notification_relay
+                && entry.pending.is_none()
+                && entry.opened.is_none()
+            {
+                earliest = Some(earliest.map_or(entry.next_open, |cur| cur.min(entry.next_open)));
+            }
+        }
+        earliest
+    }
+
     pub(super) fn tick(
         &mut self,
         engine: &InterconnectEngine,
@@ -246,5 +278,111 @@ mod tests {
         }];
         let phone_caps = wlan_peer_capabilities(&ready, &phone_meta).unwrap();
         assert!(phone_caps.notification_relay);
+    }
+
+    #[test]
+    fn next_deadline_gates_notify_deadline_while_topic_deliveries_in_flight() {
+        use std::sync::Arc;
+
+        struct EmptyIdentity;
+        impl interconnect_core::sdk::identity_provider::IdentityProvider for EmptyIdentity {
+            fn enrolled_identity(
+                &self,
+                _account: &interconnect_core::sdk::host_adapter::AccountIdentity,
+            ) -> anyhow::Result<interconnect_core::sdk::identity_provider::DeviceIdentity> {
+                anyhow::bail!("fixture no identity")
+            }
+
+            fn available_enrolled_identity(
+                &self,
+                _account: &interconnect_core::sdk::host_adapter::AccountIdentity,
+            ) -> anyhow::Result<Option<interconnect_core::sdk::identity_provider::DeviceIdentity>>
+            {
+                Ok(None)
+            }
+
+            fn enrollment_credential(
+                &self,
+                _account: &interconnect_core::sdk::host_adapter::AccountIdentity,
+            ) -> anyhow::Result<interconnect_core::sdk::identity_provider::ServiceToken> {
+                anyhow::bail!("fixture no enrollment credential")
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = super::super::Runtime::open_for_test(dir.path()).unwrap();
+        let mut config = interconnect_core::sdk::EngineConfig::new(dir.path().to_path_buf());
+        config.network.discovery_enabled = false;
+        let engine = InterconnectEngine::with_registry(
+            config,
+            runtime.sdk_host.clone(),
+            Arc::new(EmptyIdentity),
+            interconnect_core::sdk::DriverSet::default(),
+            Arc::new(interconnect_core::sdk::ServiceRegistry::default()),
+            Arc::new(interconnect_core::sdk::RoutePolicy::default()),
+        )
+        .unwrap();
+        engine.start().unwrap();
+        let routes = engine.routing_handle().unwrap();
+
+        let notify_trans = Arc::new(crate::services::notify_trans::NotifyTransService::new());
+        let peer_id = ShortDeviceId::from_hex("FEED0001").unwrap();
+        let _route_guard = notify_trans.attach_client_route("FEED0001");
+
+        let mut activities = NativeActivities::new(RouteActivityRegistry::default(), routes.clone());
+        let plugin_routes =
+            interconnect_core::sdk::protocol::session_registry::PluginRoutes::default();
+        let route = plugin_routes.register("FEED0001", "fixture-topic");
+        let receipt = route.sender().send_tracked(vec![1]).unwrap();
+        let envelope = TopicEnvelope {
+            key: interconnect_core::sdk::TopicKey::Dynamic("fixture".into()),
+            sequence: 1,
+            base_data: Vec::new(),
+            extend_data: Vec::new(),
+        };
+        let now = Instant::now();
+        let future_open = now + Duration::from_secs(3);
+        activities.peers.insert(
+            peer_id,
+            Activity {
+                cert_did: "fixture-did-1".to_owned(),
+                capabilities: DeviceKind::from_lyra_type(1).capabilities(),
+                activity: activities.registry.create_native(routes),
+                pending: None,
+                opened: None,
+                next_open: future_open,
+                topic_deliveries: vec![(envelope, receipt)],
+            },
+        );
+
+        // 1. 通知处于 ExchangingKey 且 next_retry = None，但存在在途主题投递时，
+        // next_deadline 不得返回 <= now（避免 0ms 空转），同时 has_active_work 为 true。
+        assert!(activities.has_active_work());
+        let exchanging_deadline = activities.next_deadline(&notify_trans, now);
+        assert!(
+            exchanging_deadline.is_none_or(|d| d > now),
+            "在途主题投递期间不应返回 <= now 的截止时间: {exchanging_deadline:?}"
+        );
+
+        // 2. 关闭通知流转触发 pending_unsubscribe = true，在途主题投递未清空前仍不得返回 <= now。
+        notify_trans.set_relay_enabled(false);
+        assert!(activities.has_active_work());
+        assert_eq!(activities.next_deadline(&notify_trans, now), None);
+
+        // 3. 清空在途主题投递后，pending_unsubscribe 立即返回 <= now 的截止时间。
+        activities
+            .peers
+            .get_mut(&peer_id)
+            .unwrap()
+            .topic_deliveries
+            .clear();
+        assert!(!activities.has_active_work());
+        let unsub_deadline = activities.next_deadline(&notify_trans, now);
+        assert!(
+            unsub_deadline.is_some_and(|d| d <= now),
+            "清空在途主题投递后应立即返回退订截止时间: {unsub_deadline:?}"
+        );
+
+        engine.stop().unwrap();
     }
 }

@@ -307,6 +307,7 @@ impl NotifyTransService {
         for peer_id in affected_peers {
             self.emit_client_status(&peer_id);
         }
+        self.wake_business();
     }
 
     pub fn attach_client_route(self: &Arc<Self>, peer_id: &str) -> ClientRouteGuard {
@@ -713,6 +714,41 @@ impl NotifyTransService {
         }
         self.emit_client_status(&peer_id);
         packets
+    }
+
+    /// 返回指定对端通知流转握手或退订所需的最近截止时间；已就绪、已断开或无活跃路由时返回 `None`。
+    pub(crate) fn next_client_deadline_for(&self, peer_id: &str, now: Instant) -> Option<Instant> {
+        let peer_id = peer_key(peer_id);
+        let Ok(peers) = self.peers.lock() else {
+            return None;
+        };
+        let client = peers.get(&peer_id)?.client.as_ref()?;
+        if client.routes == 0 {
+            return None;
+        }
+        if !self.is_relay_enabled() {
+            return client.pending_unsubscribe.then_some(now);
+        }
+        if client
+            .subscription_receipts
+            .iter()
+            .any(|receipt| !receipt.snapshot().state.is_terminal())
+        {
+            return Some(now + Duration::from_millis(100));
+        }
+        if matches!(
+            client.status.phase,
+            ClientPhase::ExchangingKey
+                | ClientPhase::Subscribing
+                | ClientPhase::PermissionDenied
+        ) {
+            return match client.next_retry {
+                Some(deadline) => Some(deadline),
+                None if client.status.phase != ClientPhase::PermissionDenied => Some(now),
+                None => None,
+            };
+        }
+        None
     }
 
     pub fn build_client_subscribe_packet() -> Vec<u8> {

@@ -16,31 +16,35 @@ pub(super) struct SecondaryHotspot {
 
 impl SecondaryHotspot {
     /// 在释放服务启动锁之前订阅，避免业务线程启动前漏掉首个请求的协商结果。
-    pub(super) fn subscribe(runtime: &Runtime) -> Option<Self> {
+    pub(super) fn subscribe(
+        runtime: &Runtime,
+        on_event: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Self> {
         let engine = runtime.business_engine(Business::Hotspot)?;
         if Arc::ptr_eq(&engine, &runtime.engine) {
             return None;
         }
         Some(Self {
-            events: engine.subscribe(EVENT_CAPACITY),
+            events: engine.subscribe_with_waker(EVENT_CAPACITY, on_event),
             engine,
             observed: Vec::new(),
         })
     }
 
-    pub(super) fn poll(&mut self, runtime: &Arc<Runtime>, generation: &ServiceGeneration) {
+    /// 轮询归属引擎的热点事件；若本轮达到批处理上限（可能仍有积压）返回 `true`。
+    pub(super) fn poll(&mut self, runtime: &Arc<Runtime>, generation: &ServiceGeneration) -> bool {
         if generation.stop.is_stopped()
             || !runtime
                 .business_engine(Business::Hotspot)
                 .is_some_and(|current| Arc::ptr_eq(&current, &self.engine))
         {
-            return;
+            return false;
         }
         let snapshot = self.engine.snapshot();
         if snapshot.state != EngineState::Running {
-            return;
+            return false;
         }
-        self.consume(runtime, generation, snapshot.peer_metadata);
+        self.consume(runtime, generation, snapshot.peer_metadata)
     }
 
     fn consume(
@@ -48,7 +52,7 @@ impl SecondaryHotspot {
         runtime: &Arc<Runtime>,
         generation: &ServiceGeneration,
         peers: Vec<PeerMetadataSnapshot>,
-    ) {
+    ) -> bool {
         // 启动订阅前或队列满时可能错过属性事件，按认证快照补齐服务声明。
         for entry in &peers {
             if !self.observed.contains(entry)
@@ -60,7 +64,9 @@ impl SecondaryHotspot {
             }
         }
         self.observed = peers;
+        let mut drained = 0usize;
         for event in self.events.try_iter().take(EVENT_CAPACITY) {
+            drained += 1;
             if generation.stop.is_stopped() {
                 break;
             }
@@ -68,6 +74,7 @@ impl SecondaryHotspot {
                 runtime.consume_hotspot_event(generation, event);
             }
         }
+        drained >= EVENT_CAPACITY
     }
 }
 

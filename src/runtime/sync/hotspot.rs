@@ -179,6 +179,7 @@ impl Runtime {
         if kcp_route_available
             && self.try_queue_hotspot_wlan(payload.clone(), 0x30, &token)
         {
+            self.wake_business_loop();
             tracing::info!(%dev_id_upper, "已通过实时 WLAN KCP 路由入队开启手机个人热点请求");
             return Ok(1);
         }
@@ -248,6 +249,7 @@ impl Runtime {
         if kcp_route_available
             && self.try_queue_hotspot_wlan(payload.clone(), 0x30, &token)
         {
+            self.wake_business_loop();
             tracing::info!(%dev_id_upper, "已通过实时 WLAN KCP 路由发送关闭手机个人热点请求");
             return Ok(1);
         }

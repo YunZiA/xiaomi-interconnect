@@ -155,6 +155,11 @@ impl Runtime {
     pub(crate) fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
     }
+
+    /// 唤醒当前运行代次的 SDK 业务线程（若正在运行）。
+    pub(crate) fn wake_business_loop(&self) {
+        self.service_bus.wake_business_loop();
+    }
     /// 打开隔离的本地存储与状态，不启动后台线程也不访问系统剪贴板；由宿主显式决定何时启动运行时。
     pub(crate) fn open(data_dir: &Path) -> anyhow::Result<Arc<Self>> {
         Self::open_internal(data_dir, false)

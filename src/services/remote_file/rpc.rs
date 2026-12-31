@@ -57,6 +57,27 @@ fn log_notify_event(device_id: &str, event: &str) {
 }
 
 impl RemoteFileService {
+    /// 绑定出站 RPC 入队唤醒回调，在释放状态锁后唤醒业务循环及时发包。
+    pub(crate) fn set_business_wake(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.business_wake.with(|slot| *slot = Some(wake));
+    }
+
+    fn wake_outbound(&self) {
+        if let Some(wake) = self.business_wake.with(|slot| slot.clone()) {
+            wake();
+        }
+    }
+
+    pub(crate) fn has_outbound_rpc(&self) -> bool {
+        let Ok(session) = self.session.read() else {
+            return false;
+        };
+        session
+            .devices
+            .values()
+            .any(|ctx| !ctx.outbound_rpc.is_empty())
+    }
+
     pub fn enqueue_rpc(&self, raw_device_id: &str, packet: Vec<u8>) {
         let device_id = canonical_peer_key(raw_device_id);
         if device_id.is_empty() {
@@ -65,6 +86,7 @@ impl RemoteFileService {
         if let Ok(mut session) = self.session.write() {
             session.device_mut(&device_id).outbound_rpc.push_back(packet);
         }
+        self.wake_outbound();
     }
 
     pub fn drain_outbound_rpc(&self, raw_device_id: &str) -> Vec<Vec<u8>> {
