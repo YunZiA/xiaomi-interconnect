@@ -1,7 +1,6 @@
 //! 展示和搜索使用同一份脱敏文本。聚合只统计当前筛选范围内已经结束的阶段。
 use super::{layout::business_label, LogPanel};
 use crate::application_api::{LogLevel, LogRecord, LogRole, LogStage};
-use crate::i18n::{current_locale, tr, Locale};
 use std::fmt::Write;
 
 pub(super) struct Line {
@@ -45,16 +44,16 @@ impl Line {
         }
         if let Some(step) = row.step {
             let label = match step.stage {
-                LogStage::Client => tr("客户端", "Client"),
-                LogStage::Server => tr("服务端", "Server"),
-                LogStage::BatchItem => tr("单文件", "File"),
+                LogStage::Client => tr!(logs::client),
+                LogStage::Server => tr!(logs::server),
+                LogStage::BatchItem => tr!(logs::file),
                 LogStage::Wlan => "WLAN",
                 LogStage::Express => "Express",
-                LogStage::Ble => tr("蓝牙", "BLE"),
+                LogStage::Ble => tr!(logs::ble),
                 LogStage::P2p => "P2P",
-                LogStage::Connect => tr("连接", "Connect"),
-                LogStage::Fallback => tr("回退", "Fallback"),
-                LogStage::Publish => tr("发布入队", "Publish"),
+                LogStage::Connect => tr!(common::connect),
+                LogStage::Fallback => tr!(logs::fallback),
+                LogStage::Publish => tr!(logs::publish),
             };
             let _ = write!(title, "  {label}");
             if let Some(route) = step.route {
@@ -83,7 +82,7 @@ impl Line {
         }
         if let Some(kcp) = row.metrics.kcp.as_deref() {
             if let Some(file_id) = kcp.kcp_file_id {
-                let _ = write!(detail, "  {} {file_id}", tr("文件", "File"));
+                let _ = write!(detail, "  {} {file_id}", tr!(common::file));
             }
             if let Some(ms) = kcp.stream_elapsed_ms {
                 let _ = write!(title, "  +{:.1} s", ms as f64 / 1_000.0);
@@ -92,13 +91,10 @@ impl Line {
                 let _ = write!(title, "  {rate:.2} MiB/s");
             }
             if let Some(pct) = kcp.quota_pct {
-                let _ = write!(title, "  {} {pct}%", tr("配额", "Quota"));
+                let _ = write!(title, "  {} {pct}%", tr!(logs::quota));
             }
             if let Some(retransmits) = kcp.retransmits {
-                let _ = match current_locale() {
-                    Locale::ZhCn => write!(title, "  重传 {retransmits} 段"),
-                    Locale::EnUs => write!(title, "  Retransmissions: {retransmits}"),
-                };
+                title.push_str(&tr!(logs::retransmissions, retransmits));
             }
         }
         let mut full = format!("{} {detail}\n{title}", row.level.label());
@@ -172,14 +168,10 @@ impl LogPanel {
 
     pub(super) fn stats(&self, lines: &[&Line]) -> String {
         if self.failed {
-            return tr(
-                "读取日志失败，请检查数据目录权限",
-                "Failed to read logs; check data directory permissions",
-            )
-            .into();
+            return tr!(logs::read_failed).into();
         }
         if self.loading {
-            return tr("正在读取日志…", "Loading logs…").into();
+            return tr!(logs::loading_logs).into();
         }
         let errors = lines
             .iter()
@@ -187,27 +179,17 @@ impl LogPanel {
             .count();
         let fallback = lines.iter().filter(|line| line.fallback).count();
         let failed = lines.iter().filter(|line| line.failed).count();
-        let mut summary = match current_locale() {
-            Locale::ZhCn => format!(
-                "近期 {} 条   错误 {errors}   阶段失败 {failed}   回退 {fallback}",
-                lines.len()
-            ),
-            Locale::EnUs => format!(
-                "Recent {}   Errors {errors}   Failed steps {failed}   Fallbacks {fallback}",
-                lines.len()
-            ),
-        };
+        let mut summary = tr!(
+            logs::recent_summary,
+            count = lines.len(),
+            errors = errors,
+            failed = failed,
+            fallback = fallback,
+        );
         let durations: Vec<_> = lines.iter().filter_map(|l| l.duration).collect();
         if !durations.is_empty() {
             let mean = durations.iter().map(|v| *v as u128).sum::<u128>() / durations.len() as u128;
-            match current_locale() {
-                Locale::ZhCn => {
-                    let _ = write!(summary, "   平均 {mean} ms");
-                }
-                Locale::EnUs => {
-                    let _ = write!(summary, "   Avg {mean} ms");
-                }
-            }
+            let _ = write!(summary, "   {} {mean} ms", tr!(logs::average));
         }
         summary
     }

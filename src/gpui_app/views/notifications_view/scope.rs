@@ -3,7 +3,6 @@
 use crate::application_api::{strip_owner_prefix, DeviceInfo, NotificationSource};
 use crate::application_api::{AppSnapshot, SharedList};
 use crate::application_api::{ClientPhase, ClientStatus};
-use crate::i18n::{current_locale, tr, Locale};
 use std::{collections::HashSet, sync::Arc};
 
 /// 查询词和正文页不影响设备范围。只保留轻量来源与设备列表，避免持有旧的通知正文。
@@ -256,25 +255,18 @@ pub(super) fn resolve_empty_state_copy(
 ) -> (String, String) {
     if !query_empty {
         return (
-            tr("未找到匹配通知", "No matching notifications").to_string(),
+            tr!(notifications::no_matching_notifications).to_string(),
             String::new(),
         );
     }
     if *scope == NotificationDeviceScope::All {
         return (
-            tr("暂无通知", "No Notifications").to_string(),
-            tr(
-                "已连接设备收到短信、验证码或应用消息时自动同步至此",
-                "SMS, verification codes, and app notifications from connected devices will sync here automatically",
-            )
-            .to_string(),
+            tr!(notifications::no_notifications).to_string(),
+            tr!(notifications::empty_all_hint).to_string(),
         );
     }
 
-    let title = match current_locale() {
-        Locale::ZhCn => format!("暂无来自 {scope_label} 的通知"),
-        Locale::EnUs => format!("No notifications from {scope_label}"),
-    };
+    let title = tr!(notifications::empty_scope, scope_label);
     if let NotificationDeviceScope::DeviceId(target_id) = scope {
         if let Some(status) = relay_statuses.iter().find(|s| {
             s.peer_id.trim().eq_ignore_ascii_case(target_id) && s.phase != ClientPhase::Ready
@@ -288,15 +280,9 @@ pub(super) fn resolve_empty_state_copy(
         .find(|opt| opt.scope.matches_option(scope))
         .is_some_and(|opt| opt.connected);
     let subtitle = if is_connected {
-        tr(
-            "该设备收到短信、验证码或应用消息时自动同步至此",
-            "Notifications from this device will sync here automatically",
-        )
+        tr!(notifications::empty_device_hint)
     } else {
-        tr(
-            "设备离线，重新连接后将自动同步新通知",
-            "Device is offline. New notifications will sync once reconnected.",
-        )
+        tr!(notifications::offline_hint)
     };
     (title, subtitle.to_string())
 }

@@ -295,7 +295,7 @@ pub(super) fn shape_document_lines(
                         Decoration::Image(img.clone(), px(w * scale))
                     } else {
                         Decoration::Attachment(label(
-                            crate::i18n::tr("▧  图片", "▧  Image").into(),
+                            tr!(text_input::image).into(),
                             font_size,
                             color.opacity(0.65),
                         ))
@@ -303,9 +303,9 @@ pub(super) fn shape_document_lines(
                 }
                 Object::Extension(raw) => Decoration::Attachment(label(
                     if raw.starts_with("<sound") {
-                        crate::i18n::tr("♫  录音", "♫  Audio")
+                        tr!(text_input::audio)
                     } else {
-                        crate::i18n::tr("附件", "Attachment")
+                        tr!(text_input::attachment)
                     }
                     .into(),
                     font_size,

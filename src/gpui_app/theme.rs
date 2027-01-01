@@ -18,9 +18,9 @@ pub enum ThemeMode {
 impl ThemeMode {
     pub fn label(self) -> &'static str {
         match self {
-            Self::System => crate::i18n::tr("跟随系统", "System"),
-            Self::Light => crate::i18n::tr("浅色", "Light"),
-            Self::Dark => crate::i18n::tr("深色", "Dark"),
+            Self::System => tr!(common::system),
+            Self::Light => tr!(common::light),
+            Self::Dark => tr!(common::dark),
         }
     }
 

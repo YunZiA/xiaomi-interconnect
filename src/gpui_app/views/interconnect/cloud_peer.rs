@@ -10,7 +10,6 @@ use crate::gpui_app::components::{
     IconButtonExt,
 };
 use crate::gpui_app::store::Confirmable;
-use crate::i18n::{current_locale, tr, Locale};
 use gpui::{App, Entity, FontWeight, Stateful};
 
 #[derive(Default)]
@@ -74,9 +73,9 @@ impl InterconnectView {
                         if changed {
                             this.show_toast(
                                 if options.selected.is_some() {
-                                    tr("已关联云设备", "Cloud device linked")
+                                    tr!(devices::cloud_device_linked)
                                 } else {
-                                    tr("已解除关联", "Cloud device unlinked")
+                                    tr!(devices::cloud_device_unlinked)
                                 },
                                 cx,
                             );
@@ -84,7 +83,7 @@ impl InterconnectView {
                         this.cloud_peer.options = Some(options);
                     }
                     Err(error) => this.report_error(
-                        tr("读取或关联云设备", "Load or link cloud device"),
+                        tr!(devices::load_or_link_cloud_device),
                         error,
                         cx,
                     ),
@@ -113,25 +112,19 @@ impl InterconnectView {
             opts.devices
                 .iter()
                 .find(|item| &item.key == selected)
-                .map(|item| match current_locale() {
-                    Locale::ZhCn => format!("已关联：{}", item.label),
-                    Locale::EnUs => format!("Linked: {}", item.label),
-                })
+                .map(|item| tr!(devices::linked_device, item.label))
         });
         let status: String = match phase {
-            Some(RingPhase::Ringing) => tr("设备正在响铃", "Device is ringing").into(),
-            Some(RingPhase::Stopped) => tr("设备已停止响铃", "Device stopped ringing").into(),
-            Some(RingPhase::Failed) => tr("命令未执行", "Command failed").into(),
-            Some(RingPhase::Unknown) => tr("执行结果未知", "Execution result unknown").into(),
+            Some(RingPhase::Ringing) => tr!(devices::device_is_ringing).into(),
+            Some(RingPhase::Stopped) => tr!(devices::device_stopped_ringing).into(),
+            Some(RingPhase::Failed) => tr!(devices::command_failed).into(),
+            Some(RingPhase::Unknown) => tr!(devices::execution_result_unknown).into(),
             Some(RingPhase::AwaitingConfirmation) => {
-                tr("已提交，等待设备确认", "Submitted; awaiting device confirmation").into()
+                tr!(devices::waiting_confirmation).into()
             }
-            Some(_) => tr("正在请求云服务", "Contacting Xiaomi Cloud").into(),
+            Some(_) => tr!(devices::contacting_xiaomi_cloud).into(),
             None => linked_label.unwrap_or_else(|| {
-                tr(
-                    "关联后可查看上报电量和使用云端响铃",
-                    "Link to view reported battery level and use cloud ring",
-                )
+                tr!(devices::link_benefits)
                 .into()
             }),
         };
@@ -140,7 +133,7 @@ impl InterconnectView {
             let target = device.id.clone();
             ui_button(
                 "cloud-ring-stop",
-                tr("尝试停止响铃", "Try Stopping Ring"),
+                tr!(devices::try_stopping_ring),
                 ButtonVariant::Subtle,
                 ButtonSize::Sm,
                 palette,
@@ -153,13 +146,10 @@ impl InterconnectView {
                     let result = client.ring().stop(target).await;
                     let _ = this.update(cx, |view, cx| match result {
                         Ok(()) => view.show_toast(
-                            tr(
-                                "已请求停止响铃，等待设备确认",
-                                "Requested to stop ringing; awaiting confirmation",
-                            ),
+                            tr!(devices::stopping_ring),
                             cx,
                         ),
-                        Err(error) => view.report_error(tr("停止响铃", "Stop ringing"), error, cx),
+                        Err(error) => view.report_error(tr!(devices::stop_ringing), error, cx),
                     });
                 })
                 .detach();
@@ -188,7 +178,7 @@ impl InterconnectView {
                             .text_size(px(FONT_BODY_COMPACT))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette.text_primary)
-                            .child(tr("小米云查找设备", "Xiaomi Cloud Find Device")),
+                            .child(tr!(devices::xiaomi_cloud_find_device)),
                     )
                     .child(
                         div()
@@ -209,7 +199,7 @@ impl InterconnectView {
                     .child(
                         ui_button(
                             "device-cloud-peers",
-                            tr("管理关联", "Manage Link"),
+                            tr!(devices::manage_link),
                             ButtonVariant::Subtle,
                             ButtonSize::Sm,
                             palette,
@@ -241,16 +231,7 @@ impl InterconnectView {
         let done_close = close.clone();
         let refresh_entity = entity.clone();
 
-        let subtitle = match current_locale() {
-            Locale::ZhCn => format!(
-                "为「{}」关联同账号云端设备，用于同步上报电量与云端响铃。",
-                device.display_name()
-            ),
-            Locale::EnUs => format!(
-                "Link {} to a Xiaomi Cloud device on the same account for battery reporting and cloud ring.",
-                device.display_name()
-            ),
-        };
+        let subtitle = tr!(devices::link_description, device.display_name());
 
         let header = div()
             .w_full()
@@ -268,7 +249,7 @@ impl InterconnectView {
                     .text_size(px(17.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette.text_primary)
-                    .child(tr("小米云查找设备", "Xiaomi Cloud Find Device")),
+                    .child(tr!(devices::xiaomi_cloud_find_device)),
             )
             .child(
                 ui_icon_button(
@@ -277,7 +258,7 @@ impl InterconnectView {
                     palette.text_secondary,
                     palette,
                 )
-                .with_hint(tr("关闭云设备关联", "Close cloud device link"), palette)
+                .with_hint(tr!(devices::close_cloud_device_link), palette)
                 .debug_selector(|| "dev-cloud-peer-close".into())
                 .rounded_full()
                 .on_click(move |_, _, cx| close(cx)),
@@ -296,7 +277,7 @@ impl InterconnectView {
                 .text_center()
                 .text_size(px(FONT_BODY_SM))
                 .text_color(palette.text_secondary)
-                .child(tr("正在读取同账号云端设备…", "Loading Xiaomi Cloud devices…"))
+                .child(tr!(devices::loading_xiaomi_cloud_devices))
                 .into_any_element()
         } else if let Some(options) = options {
             let matched = options
@@ -316,10 +297,7 @@ impl InterconnectView {
                     .text_center()
                     .text_size(px(FONT_BODY_SM))
                     .text_color(palette.text_muted)
-                    .child(tr(
-                        "暂无可选设备，请确认手机已开启查找设备后刷新。",
-                        "No devices available. Enable Find Device on your phone and refresh.",
-                    ))
+                    .child(tr!(devices::no_devices_hint))
                     .into_any_element()
             } else {
                 let total = options.devices.len();
@@ -342,10 +320,10 @@ impl InterconnectView {
                     let key = format!("cloud-binding-{}-{}", options.scope, item.key);
                     let confirm = confirming_key.as_deref() == Some(key.as_str());
                     let label = match (selected, confirm) {
-                        (true, true) => tr("确认解除", "Confirm Unlink"),
-                        (true, false) => tr("解除关联", "Unlink"),
-                        (false, true) => tr("确认关联", "Confirm Link"),
-                        (false, false) => tr("关联", "Link"),
+                        (true, true) => tr!(devices::confirm_unlink),
+                        (true, false) => tr!(devices::unlink),
+                        (false, true) => tr!(devices::confirm_link),
+                        (false, false) => tr!(devices::link),
                     };
                     let variant = if confirm && selected {
                         ButtonVariant::DangerTint
@@ -358,12 +336,9 @@ impl InterconnectView {
                     };
                     let change = (options.scope.clone(), (!selected).then(|| item.key.clone()));
                     let meta = match (selected, item.can_ring) {
-                        (true, true) => Some(tr("当前已关联", "Currently linked")),
-                        (true, false) => Some(tr(
-                            "当前已关联 · 不支持响铃",
-                            "Currently linked · Ring unsupported",
-                        )),
-                        (false, false) => Some(tr("不支持响铃", "Ring unsupported")),
+                        (true, true) => Some(tr!(devices::currently_linked)),
+                        (true, false) => Some(tr!(devices::currently_linked_ring_unsupported)),
+                        (false, false) => Some(tr!(devices::ring_unsupported)),
                         (false, true) => None,
                     };
                     let is_last = index + 1 == total && !show_expired;
@@ -453,15 +428,12 @@ impl InterconnectView {
                                     .min_w_0()
                                     .text_size(px(FONT_CAPTION))
                                     .text_color(palette.text_secondary)
-                                    .child(tr(
-                                        "当前关联的云端设备已不在列表中",
-                                        "The previously linked cloud device is no longer listed",
-                                    )),
+                                    .child(tr!(devices::link_missing)),
                             )
                             .child(
                                 ui_button(
                                     "forget-cloud-target",
-                                    tr("解除已失效的关联", "Remove Expired Link"),
+                                    tr!(devices::remove_expired_link),
                                     ButtonVariant::DangerTint,
                                     ButtonSize::Sm,
                                     palette,
@@ -491,10 +463,7 @@ impl InterconnectView {
                 .text_center()
                 .text_size(px(FONT_BODY_SM))
                 .text_color(palette.text_muted)
-                .child(tr(
-                    "未能读取云端设备列表，可点击下方刷新重试。",
-                    "Could not load cloud devices. Click Refresh below to retry.",
-                ))
+                .child(tr!(devices::device_list_failed))
                 .into_any_element()
         };
 
@@ -512,9 +481,9 @@ impl InterconnectView {
                 ui_button(
                     "dev-cloud-peer-refresh",
                     if loading {
-                        tr("正在刷新…", "Refreshing…")
+                        tr!(devices::refreshing)
                     } else {
-                        tr("刷新列表", "Refresh List")
+                        tr!(devices::refresh_list)
                     },
                     ButtonVariant::Subtle,
                     ButtonSize::Lg,
@@ -531,7 +500,7 @@ impl InterconnectView {
             .child(
                 ui_button(
                     "dev-cloud-peer-done",
-                    tr("完成", "Done"),
+                    tr!(devices::done),
                     ButtonVariant::Primary,
                     ButtonSize::Lg,
                     palette,
@@ -574,7 +543,7 @@ impl InterconnectView {
                 .focus_trap_scope(22, &trap_focus, cx)
                 .child(ui_modal_dialog(
                     "dev-cloud-peer-modal",
-                    tr("小米云查找设备", "Xiaomi Cloud Find Device"),
+                    tr!(devices::xiaomi_cloud_find_device),
                     dialog,
                 )),
         )

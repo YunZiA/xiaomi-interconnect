@@ -15,7 +15,6 @@ use crate::host::device_profile::{
     SelfTestStepStatus, WifiSelfTestGrade, WifiSelfTestPhase, WifiSelfTestReport, WifiSelfTestStep,
 };
 use crate::host::lock_policy::LatchMutex;
-use crate::i18n::tr;
 use interconnect_core::driver_api::StopToken;
 use std::sync::Arc;
 
@@ -58,17 +57,13 @@ impl WifiSelfTestManager {
                     ) {
                         step.status = SelfTestStepStatus::Skipped;
                         if step.detail.is_empty() {
-                            step.detail = tr("用户已取消自检", "Cancelled by user").into();
+                            step.detail = tr!(wifi::cancelled_by_user).into();
                         }
                     }
                 }
                 state.report.phase = WifiSelfTestPhase::Cancelled;
                 state.report.verification_grade = WifiSelfTestGrade::Cancelled.as_str().into();
-                state.report.summary = tr(
-                    "已取消无线网卡自检，临时资源已清理",
-                    "Wi-Fi self-test cancelled and temporary resources cleaned up",
-                )
-                .into();
+                state.report.summary = tr!(wifi::cancelled).into();
             }
             state.report.clone()
         })
@@ -88,16 +83,10 @@ impl WifiSelfTestManager {
                 verification_grade: WifiSelfTestGrade::Unverified.as_str().into(),
                 primary_interruptions: 0,
                 summary: if stage == 1 {
-                    tr(
-                        "正在执行阶段 1 基础静态与环境检测…",
-                        "Running Stage 1 static and environment checks…",
-                    )
+                    tr!(wifi::running_static)
                     .into()
                 } else {
-                    tr(
-                        "正在执行阶段 2 受控并发建组实测…",
-                        "Running Stage 2 controlled concurrency test…",
-                    )
+                    tr!(wifi::running_live)
                     .into()
                 },
             };

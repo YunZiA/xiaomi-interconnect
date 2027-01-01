@@ -48,7 +48,7 @@ impl UpdateChannel {
     /// 返回界面展示名称。
     pub fn label(self) -> &'static str {
         match self {
-            Self::Release => crate::i18n::tr("正式版", "Stable"),
+            Self::Release => tr!(update::stable),
             Self::Nightly => "Nightly",
         }
     }

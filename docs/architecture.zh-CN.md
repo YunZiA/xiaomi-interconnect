@@ -69,7 +69,8 @@ xiaomi-interconnect/
 │   ├── paths.rs                        # 数据目录与平台路径解析
 │   ├── daemon/                         # 常驻后台守护进程、单实例锁、三端原生托盘与子进程监管
 │   ├── ipc/                            # 本地跨进程通信服务端/客户端与订阅桥
-│   ├── i18n/                           # 系统语言识别、应用语言偏好与中英文文案
+│   ├── i18n/                           # 系统语言识别、应用语言偏好与文案查询
+│   │   ├── locales/                    # localnx 编译期校验的 zh-CN.toml 和 en-US.toml
 │   ├── gpui_app/                       # 桌面前端层 (独立 --ui / 确认窗 GPUI 子进程)
 │   │   ├── mod.rs                      # UI 子进程入口、构建一致性校验与 macOS Dock 策略
 │   │   ├── workspace.rs / workspace/   # 主工作台状态机、视图分发与快捷键

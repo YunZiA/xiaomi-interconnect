@@ -10,84 +10,59 @@ use crate::gpui_app::{
     theme::ThemePalette,
     views::page::WorkspacePage,
 };
-use crate::i18n::{current_locale, tr, Locale};
 use gpui::{div, prelude::*, px, Context, Div};
 
 pub(super) fn secondary_status(profile: DeviceProfileState) -> String {
     let Some(mode) = profile.identity_plan.secondary else {
-        return tr("已关闭", "Off").into();
+        return tr!(common::off).into();
     };
     let status = if profile.secondary_ready {
-        tr("已就绪", "Ready")
+        tr!(common::ready)
     } else {
-        tr("未就绪", "Not Ready")
+        tr!(common::not_ready)
     };
     let name = identity_name(mode);
-    match current_locale() {
-        Locale::ZhCn => format!("{name}（{status}）"),
-        Locale::EnUs => format!("{name} ({status})"),
-    }
+    tr!(identity::identity_status, name = name, status = status)
 }
 
 fn plan_hint(profile: DeviceProfileState) -> &'static str {
     if !profile.custom_identities {
         if profile.mode == DeviceMode::XiaomiPc {
             return if profile.lan_receiver.enabled() {
-                tr(
-                    "默认方案已开启「纯局域网接收」。选择其他方案会暂停此开关，恢复默认后重新启用。",
-                    "LAN-only receiving is on. Another option pauses it until you restore the default.",
-                )
+                tr!(identity::default_lan_enabled)
             } else {
-                tr(
-                    "默认方案沿用下方「纯局域网接收」设置。选择副身份可按业务分配，副身份仅使用局域网。",
-                    "Default follows LAN-only receiving below. Choose a secondary identity to assign services over LAN.",
-                )
+                tr!(identity::default_lan_inherited)
             };
         }
-        return tr(
-            "默认仅使用主身份。选择副身份后可按业务分配，副身份仅使用局域网。",
-            "Default uses only the primary identity. Choose a secondary identity to assign services over LAN.",
-        );
+        return tr!(identity::secondary_assignment);
     }
     if profile.identity_plan.secondary.is_none() {
-        return tr(
-            "仅使用主身份。选择「恢复默认」可恢复此主身份原有的接收设置。",
-            "Only the primary identity is active. Restore the default to use its previous receiving settings.",
-        );
+        return tr!(identity::primary_only);
     }
     if !profile.secondary_ready {
-        return tr(
-            "副身份未就绪，分配给它的业务已暂停。请检查证书和跨设备流转开关，再点一次副身份重试。",
-            "Secondary services are paused. Check the certificate and Cross-Device Flow, then select the same identity to retry.",
-        );
+        return tr!(identity::secondary_not_ready);
     }
-    tr(
-        "副身份仅使用局域网。默认优先使用主身份，修改分配会中断当前传输并重新连接。",
-        "The secondary identity uses LAN only. Services prefer the primary by default. Changes stop transfers and reconnect devices.",
-    )
+    tr!(identity::secondary_lan_only)
 }
 
 fn fixed_owner(owner: Option<DeviceMode>) -> String {
     let Some(mode) = owner else {
-        return tr("不可用", "Unavailable").into();
+        return tr!(identity::unavailable).into();
     };
     let name = identity_name(mode);
-    match current_locale() {
-        Locale::ZhCn => format!("仅{name}"),
-        Locale::EnUs => format!("{name} only"),
-    }
+    tr!(identity::only_identity, name)
 }
 
 fn business_label(business: Business) -> &'static str {
     match business {
-        Business::Clipboard => tr("同步剪贴板", "Clipboard Sync"),
-        Business::Send => tr("发送文件", "Send Files"),
-        Business::Receive => tr("接收文件", "Receive Files"),
-        Business::RemoteFile => tr("远程文件管理", "Remote Files"),
-        Business::Mirror => tr("投屏与应用流转", "Mirroring & Apps"),
-        Business::Notification => tr("通知流转", "Notification Relay"),
-        Business::Ring => tr("响铃查找", "Ring Device"),
-        Business::Hotspot => tr("热点共享", "Hotspot Sharing"),
+        Business::Clipboard => tr!(common::clipboard_sync),
+        Business::Send => tr!(identity::send_files),
+        Business::Receive => tr!(identity::receive_files),
+        Business::RemoteFile => tr!(identity::remote_files),
+        Business::Mirror => tr!(identity::mirroring_apps),
+        Business::Notification => tr!(common::notification_relay),
+        Business::Ring => tr!(identity::ring_device),
+        Business::Hotspot => tr!(identity::hotspot_sharing),
     }
 }
 
@@ -110,7 +85,7 @@ impl ControlCenterModal {
             return;
         }
         if !snapshot.logged_in {
-            self.show_toast(tr("请先登录小米账号", "Sign in to your Xiaomi Account first"), cx);
+            self.show_toast(tr!(identity::sign_in_to_your_xiaomi_account_first), cx);
             return;
         }
         if let Some(secondary) = next.and_then(|plan| plan.secondary) {
@@ -122,10 +97,14 @@ impl ControlCenterModal {
         self.update_setting(
             |_| {},
             move |client| async move {
-                client.settings().set_identity_plan(generation, profile.mode, next).await
+                client
+                    .settings()
+                    .set_identity_plan(generation, profile.mode, next)
+                    .await
             },
-            next.is_none().then(|| tr("已恢复默认身份方案", "Default identity settings restored")),
-            tr("保存身份与业务分配失败", "Failed to save identity settings"),
+            next.is_none()
+                .then(|| tr!(identity::default_identity_settings_restored)),
+            tr!(identity::failed_to_save_identity_settings),
             cx,
         );
     }
@@ -138,13 +117,13 @@ impl ControlCenterModal {
     ) -> Div {
         let generation = self.client.account().generation();
         let default_label = if profile.custom_identities {
-            tr("恢复默认", "Restore Default")
+            tr!(identity::restore_default)
         } else {
-            tr("默认", "Default")
+            tr!(identity::default)
         };
         let choices = [
             (default_label, None),
-            (tr("关闭", "Off"), Some(IdentityPlan::default())),
+            (tr!(identity::off), Some(IdentityPlan::default())),
         ].into_iter().chain(
             [DeviceMode::XiaomiPc, DeviceMode::MacBook, DeviceMode::OtherPc]
                 .into_iter()
@@ -176,7 +155,7 @@ impl ControlCenterModal {
             .child(
                 div().w_full().flex().items_center().justify_between().gap_2()
                     .child(div().text_size(px(FONT_BODY_LG)).text_color(palette.text_primary)
-                        .child(tr("副身份", "Secondary")))
+                        .child(tr!(identity::secondary)))
                     .child(ui_segmented_control(SegmentedSize::Md, false, palette, options)
                         .debug_selector(|| "settings-secondary-mode".into())
                         .bg(palette.subtle_btn_hover)),
@@ -225,8 +204,14 @@ impl ControlCenterModal {
                 assignments = assignments.child(row);
             }
         }
-        div().w_full().flex().flex_col()
-            .child(ui_section_label(tr("身份与业务分配", "Service Assignments"), palette))
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(ui_section_label(
+                tr!(identity::service_assignments),
+                palette,
+            ))
             .child(assignments)
     }
 }

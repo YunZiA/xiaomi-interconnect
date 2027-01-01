@@ -7,7 +7,6 @@ use crate::gpui_app::components::{
     ui_icon_button, ui_modal_dialog, ui_popover_backdrop, ui_popover_surface, FocusScopeExt,
     IconButtonExt, FONT_MD, RADIUS_DIALOG,
 };
-use crate::i18n::{current_locale, tr, Locale};
 
 impl InterconnectView {
     /// 弹窗仅展示当前详情对应的最新快照，不保留离线前的网络和屏幕读数。
@@ -35,7 +34,7 @@ impl InterconnectView {
             .text_size(px(17.0))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(palette.text_primary)
-            .child(tr("设备信息", "Device Info"))
+            .child(tr!(device_detail::device_info))
             .child(
                 ui_icon_button(
                     "dev-detail-info-close",
@@ -43,7 +42,7 @@ impl InterconnectView {
                     palette.text_secondary,
                     palette,
                 )
-                .with_hint(tr("关闭设备信息", "Close device info"), palette)
+                .with_hint(tr!(device_detail::close_device_info), palette)
                 .debug_selector(|| "dev-detail-info-close".into())
                 .rounded_full()
                 .on_click(move |_, _, cx| close(cx)),
@@ -65,7 +64,7 @@ impl InterconnectView {
                 .focus_trap_scope(21, &trap_focus, cx)
                 .child(ui_modal_dialog(
                     "dev-detail-info-modal",
-                    tr("设备信息", "Device Info"),
+                    tr!(device_detail::device_info),
                     surface,
                 )),
         )
@@ -109,40 +108,52 @@ fn info_fields(device: &DeviceInfo, palette: ThemePalette) -> Stateful<Div> {
         .text_size(px(FONT_MD))
         .line_height(px(20.0))
         .child(field(
-            tr("设备名称", "Device Name"),
+            tr!(device_detail::device_name),
             device.display_name().to_owned(),
         ))
-        .when_some(device.battery.filter(|_| device.connected() || device.battery_from_cloud), |info, level| {
-            let source = if device.battery_from_cloud {
-                tr("云端上报", "Cloud")
-            } else {
-                tr("本地同步", "Local")
-            };
-            let time = device.battery_updated_ms
-                .map(|ts| crate::gpui_app::views::micloud::format_timestamp_ms(ts as i64))
-                .unwrap_or_else(|| tr("时间未知", "Unknown").into());
-            let charging = match device.battery_charging {
-                Some(true) => tr(" · 充电中", " · Charging"),
-                Some(false) => tr(" · 未充电", " · Not charging"),
-                None => "",
-            };
-            info.child(field(tr("电量", "Battery"), format!("{level}%{charging}")))
-                .child(field(tr("更新时间", "Updated"), format!("{source} · {time}")))
-        })
+        .when_some(
+            device
+                .battery
+                .filter(|_| device.connected() || device.battery_from_cloud),
+            |info, level| {
+                let source = if device.battery_from_cloud {
+                    tr!(device_detail::cloud_report)
+                } else {
+                    tr!(device_detail::local_sync)
+                };
+                let time = device
+                    .battery_updated_ms
+                    .map(|ts| crate::gpui_app::views::micloud::format_timestamp_ms(ts as i64))
+                    .unwrap_or_else(|| tr!(device_detail::unknown).into());
+                let charging = match device.battery_charging {
+                    Some(true) => tr!(device_detail::charging_suffix),
+                    Some(false) => tr!(device_detail::not_charging),
+                    None => "",
+                };
+                info.child(field(
+                    tr!(device_detail::battery),
+                    format!("{level}%{charging}"),
+                ))
+                .child(field(
+                    tr!(device_detail::updated),
+                    format!("{source} · {time}"),
+                ))
+            },
+        )
         .when_some(device.model_display_label(), |info, model| {
-            info.child(field(tr("设备型号", "Model"), model))
+            info.child(field(tr!(device_detail::model), model))
         })
         .when_some(device.screen_state_label(), |info, (screen, _)| {
             info.child(
-                field(tr("屏幕状态", "Screen"), screen.into())
+                field(tr!(device_detail::screen), screen.into())
                     .debug_selector(|| "dev-detail-screen".into()),
             )
         })
         .child(field(
             if device.connected() {
-                tr("连接方式", "Connection")
+                tr!(device_detail::connection)
             } else {
-                tr("连接状态", "Status")
+                tr!(device_detail::status)
             },
             device.channel_label().into(),
         ))
@@ -152,13 +163,13 @@ fn info_fields(device: &DeviceInfo, palette: ThemePalette) -> Stateful<Div> {
             )
         })
         .when(network && !device.ip_addresses.is_empty(), |info| {
-            let sep = match current_locale() {
-                Locale::ZhCn => "、",
-                Locale::EnUs => ", ",
-            };
+            let sep = tr!(common::list_separator);
             info.child(
-                field(tr("IP 地址", "IP Address"), device.ip_addresses.join(sep))
-                    .debug_selector(|| "dev-detail-ip".into()),
+                field(
+                    tr!(device_detail::ip_address),
+                    device.ip_addresses.join(sep),
+                )
+                .debug_selector(|| "dev-detail-ip".into()),
             )
         })
 }

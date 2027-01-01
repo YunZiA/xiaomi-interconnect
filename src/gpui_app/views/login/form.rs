@@ -14,7 +14,6 @@ use crate::gpui_app::components::{
     FocusableControlExt, IconButtonExt, InputFrameStyle,
 };
 use crate::gpui_app::theme::ThemePalette;
-use crate::i18n::tr;
 
 impl LoginView {
     pub(super) fn render_form(
@@ -25,18 +24,18 @@ impl LoginView {
     ) -> impl IntoElement {
         let busy = self.busy_message(cx).is_some();
         let button_label = match (&self.login_stage, busy) {
-            (LoginStage::Credentials, true) => tr("登录中…", "Signing in…"),
-            (LoginStage::EnterCode(_), true) => tr("验证中…", "Verifying…"),
-            (LoginStage::Credentials, false) => tr("登录", "Sign In"),
-            (LoginStage::EnterCode(_), false) => tr("验证", "Verify"),
+            (LoginStage::Credentials, true) => tr!(login::signing_in),
+            (LoginStage::EnterCode(_), true) => tr!(login::verifying),
+            (LoginStage::Credentials, false) => tr!(login::sign_in),
+            (LoginStage::EnterCode(_), false) => tr!(login::verify),
         };
         let has_account_text = !self.account_input.read(cx).text().is_empty();
 
         let form_title = match self.login_stage {
-            LoginStage::Credentials => tr("小米账号登录", "Xiaomi Account Sign In"),
-            LoginStage::EnterCode(VerifyChannel::Sms) => tr("短信验证码", "SMS Verification Code"),
+            LoginStage::Credentials => tr!(login::xiaomi_account_sign_in),
+            LoginStage::EnterCode(VerifyChannel::Sms) => tr!(login::sms_verification_code),
             LoginStage::EnterCode(VerifyChannel::Email) => {
-                tr("邮箱验证码", "Email Verification Code")
+                tr!(login::email_verification_code)
             }
         };
 
@@ -136,7 +135,7 @@ impl LoginView {
         div()
             .id("login-account-clear-btn")
             .debug_selector(|| "login-account-clear-btn".into())
-            .with_hint(tr("清空账号", "Clear account"), palette)
+            .with_hint(tr!(login::clear_account), palette)
             .size(px(28.0))
             .flex_shrink_0()
             .rounded(px(RADIUS_SM))
@@ -169,9 +168,9 @@ impl LoginView {
             "icons/eye_open.svg"
         };
         let hint = if hidden {
-            tr("显示密码", "Show password")
+            tr!(login::show_password)
         } else {
-            tr("隐藏密码", "Hide password")
+            tr!(login::hide_password)
         };
         div()
             .id("toggle-pwd-eye-btn")
@@ -210,7 +209,7 @@ impl LoginView {
             .id("remember-password-row")
             .debug_selector(|| "remember-password-row".into())
             .role(Role::CheckBox)
-            .aria_label(tr("记住密码", "Remember password"))
+            .aria_label(tr!(login::remember_password))
             .aria_toggled(self.remember_password.into())
             .mt_3()
             .h(px(24.0))
@@ -245,7 +244,7 @@ impl LoginView {
                     chk.border_1().border_color(palette.login_checkbox_border)
                 }),
             )
-            .child(tr("记住密码", "Remember password"))
+            .child(tr!(login::remember_password))
     }
 
     fn resend_button(
@@ -276,7 +275,7 @@ impl LoginView {
             .child(if seconds > 0 {
                 format!("{seconds}s")
             } else {
-                tr("重发", "Resend").into()
+                tr!(login::resend).into()
             })
     }
 }

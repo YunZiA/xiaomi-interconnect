@@ -702,10 +702,7 @@ if ! python3 - <<'PY'
 import pathlib, re, sys
 
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
-TR_CALL_RE = re.compile(
-    r'\btr\s*\(\s*"((?:\\.|[^"\\])*)"\s*,\s*"((?:\\.|[^"\\])*)"\s*,?\s*\)',
-    re.S,
-)
+TR_CALL_RE = re.compile(r'\btr\s*\(\s*"')
 TEXT_INPUT_ZH_RE = re.compile(r'TextInput::new\s*\(\s*cx\s*,\s*"[^"]*[\u4e00-\u9fff]')
 
 scan_targets = [
@@ -740,12 +737,18 @@ for path in files:
         line = prod.count("\n", 0, m.start()) + 1
         errors.append(f"{rel}:{line}: TextInput 占位文案含中文，请使用 TextInput::new_localized")
 
-    # 2. 校验 tr("zh", "en") 第二参数非空且不含中文
+    # 2. 业务代码通过文案键取值，禁止重新引入内联双语文案。
     for m in TR_CALL_RE.finditer(prod):
-        en = m.group(2)
-        if not en.strip() or CJK_RE.search(en):
-            line = prod.count("\n", 0, m.start()) + 1
-            errors.append(f"{rel}:{line}: tr() 英文参数为空或包含中文: {en!r}")
+        line = prod.count("\n", 0, m.start()) + 1
+        errors.append(f"{rel}:{line}: 请使用 tr!(分组::文案键)")
+
+# TOML 解析及键和参数的一致性由 localnx 在构建时检查。这里沿用单行文案检查，兼容 Python 3.9。
+english = pathlib.Path("src/i18n/locales/en-US.toml")
+for number, line in enumerate(english.read_text(encoding="utf-8").splitlines(), 1):
+    if line.lstrip().startswith("#"):
+        continue
+    if CJK_RE.search(line) or re.search(r'''=\s*(["'])\s*\1\s*(?:#.*)?$''', line):
+        errors.append(f"{english}:{number}: 英文文案为空或包含中文")
 
 if errors:
     print("[门禁失败] 多语言静态防漂移检查未通过：", file=sys.stderr)

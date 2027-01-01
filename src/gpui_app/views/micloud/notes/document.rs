@@ -6,7 +6,6 @@ use unicode_segmentation::UnicodeSegmentation;
 use super::{CloudNoteView, CloudNotesView, PageLayout, ThemePalette};
 use crate::gpui_app::components::{scroll_view, FONT_BODY_SM, FONT_TITLE};
 use crate::gpui_app::views::micloud::{format_timestamp_ms, icon_svg};
-use crate::i18n::{current_locale, tr, Locale};
 
 fn character_count(text: &str) -> usize {
     text.graphemes(true)
@@ -31,15 +30,15 @@ impl CloudNotesView {
         let inset = px(((body_width - 340.0) * 0.11).clamp(8.0, 42.0));
         let count = character_count(&self.note_body_input.read(cx).text());
         let status = if self.note_trash_mode {
-            Some(tr("只读", "Read-only"))
+            Some(tr!(notes::read_only))
         } else if self.note_saving {
-            Some(tr("保存中…", "Saving…"))
+            Some(tr!(notes::saving))
         } else if self.recovered_copy {
-            Some(tr("草稿已恢复，保存为新笔记", "Draft restored. Save as a new note."))
+            Some(tr!(notes::draft_restored_save_as_a_new_note))
         } else if self.is_dirty(cx) {
-            Some(tr("未保存", "Unsaved"))
+            Some(tr!(notes::unsaved))
         } else if note.is_some() && self.note_editor_base.is_none() {
-            Some(tr("只读预览", "Preview"))
+            Some(tr!(notes::preview))
         } else {
             None
         };
@@ -57,10 +56,7 @@ impl CloudNotesView {
                 row.child(format_timestamp_ms(n.modify_date))
                     .child(div().w(px(1.0)).h(px(12.0)).bg(palette.border))
             })
-            .child(match current_locale() {
-                Locale::ZhCn => format!("{count} 字"),
-                Locale::EnUs => format!("{count} chars"),
-            })
+            .child(tr!(notes::character_count, count))
             .when_some(status, |row, label| {
                 row.child(div().text_color(palette.text_secondary).child(label))
             });
@@ -132,13 +128,13 @@ impl CloudNotesView {
                     },
                 ))
                 .child(if locked && self.has_suspended_draft() {
-                    tr("笔记已锁定，草稿暂存在内存中", "Notes locked. Your draft is kept in memory.")
+                    tr!(notes::locked_draft)
                 } else if locked {
-                    tr("笔记已锁定", "Notes locked")
+                    tr!(notes::notes_locked)
                 } else if can_create {
-                    tr("新建笔记", "New Note")
+                    tr!(notes::new_note)
                 } else {
-                    tr("未选择笔记", "No Note Selected")
+                    tr!(notes::no_note_selected)
                 }),
         )
     }

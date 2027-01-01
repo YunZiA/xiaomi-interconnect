@@ -7,7 +7,6 @@ use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::page::{PageEvent, WorkspacePage};
 use crate::gpui_app::views::page_layout::PageLayout;
 use crate::gpui_app::workspace::SidebarNavItem;
-use crate::i18n::tr;
 
 /// 两页的标题、搜索与列表共用同一宽度（逻辑像素），让长文件夹名给切换入口让位。
 pub(super) fn list_width(layout: PageLayout) -> f32 {
@@ -63,9 +62,9 @@ pub(super) fn heading<T: WorkspacePage + EventEmitter<PageEvent> + 'static>(
                 "editor-sync",
                 "notes/sync.svg",
                 if syncing {
-                    tr("正在同步", "Syncing")
+                    tr!(common::syncing_status)
                 } else {
-                    tr("同步云服务", "Sync Xiaomi Cloud")
+                    tr!(notes::sync_xiaomi_cloud)
                 },
                 if syncing {
                     palette.accent

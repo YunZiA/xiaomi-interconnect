@@ -53,10 +53,10 @@ impl Role {
 
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::App => crate::i18n::tr("后台", "Daemon"),
-            Self::Ui => crate::i18n::tr("界面", "UI"),
-            Self::Confirm => crate::i18n::tr("确认", "Confirm"),
-            Self::Mirror => crate::i18n::tr("投屏", "Mirror"),
+            Self::App => tr!(logs::daemon),
+            Self::Ui => tr!(logs::ui),
+            Self::Confirm => tr!(common::confirm),
+            Self::Mirror => tr!(common::mirror),
         }
     }
 }
@@ -84,7 +84,7 @@ impl Level {
     ];
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Auto => crate::i18n::tr("自动", "Auto"),
+            Self::Auto => tr!(logs::auto),
             Self::Error => "ERROR",
             Self::Warn => "WARN",
             Self::Info => "INFO",

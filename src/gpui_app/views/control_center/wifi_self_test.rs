@@ -22,11 +22,10 @@ use crate::gpui_app::components::{
     ButtonSize, ButtonVariant, FocusScopeExt, IconButtonExt,
 };
 use crate::gpui_app::theme::ThemePalette;
-use crate::i18n::{current_locale, tr, Locale};
 
 /// 无线网卡兼容性自检的统一中英文标题，供「设备互联」与「诊断」双入口与弹窗共享。
 pub(super) fn wifi_self_test_title() -> &'static str {
-    tr("无线网卡兼容性自检", "Wi-Fi Compatibility Self-Test")
+    tr!(wifi::wifi_compatibility_self_test)
 }
 
 /// 控制中心持有的无线网卡兼容性自检弹窗瞬态；自检报告正文仍以 `RuntimeStore` 快照为唯一数据源。
@@ -110,29 +109,25 @@ impl ControlCenterModal {
         let report = &p2p.self_test;
         if self.is_wifi_self_test_stage2_running(report) {
             return (
-                tr("正在执行受控并发实测", "Running Stage 2 live test").to_owned(),
+                tr!(common::running_stage_2_live_test).to_owned(),
                 palette.accent,
                 palette.accent_bg,
             );
         }
         if self.is_wifi_self_test_stage1_running(report) {
             return (
-                tr("正在执行基础静态检测", "Running Stage 1 static check").to_owned(),
+                tr!(common::running_stage_1_static_check).to_owned(),
                 palette.accent,
                 palette.accent_bg,
             );
         }
         let grade_text = p2p.self_test_grade_label();
         let label = if report.primary_interruptions > 0 {
-            match current_locale() {
-                Locale::ZhCn => {
-                    format!("{grade_text}（主网中断 {} 次）", report.primary_interruptions)
-                }
-                Locale::EnUs => format!(
-                    "{grade_text} ({} primary interruptions)",
-                    report.primary_interruptions
-                ),
-            }
+            tr!(
+                wifi::grade_interruptions,
+                grade_text = grade_text,
+                count = report.primary_interruptions,
+            )
         } else {
             grade_text.to_owned()
         };
@@ -237,11 +232,7 @@ impl ControlCenterModal {
         let summary_text = if !report.summary.trim().is_empty() {
             report.summary.clone()
         } else {
-            tr(
-                "阶段 1 执行零断网风险的静态环境检查；阶段 2 在主网保护下实测虚拟网卡并发建组能力。",
-                "Stage 1 runs zero-risk static checks; Stage 2 tests virtual adapter concurrency while protecting your primary network.",
-            )
-            .to_owned()
+            tr!(wifi::stages_description).to_owned()
         };
 
         let header = div()
@@ -305,10 +296,7 @@ impl ControlCenterModal {
                             palette,
                         )
                         .with_hint(
-                            tr(
-                                "关闭无线网卡兼容性自检",
-                                "Close Wi-Fi compatibility self-test",
-                            ),
+                            tr!(wifi::close_wifi_compatibility_self_test),
                             palette,
                         )
                         .debug_selector(|| "diag-wifi-selftest-close".into())
@@ -344,15 +332,9 @@ impl ControlCenterModal {
                     palette.text_muted
                 })
                 .child(if is_running {
-                    tr(
-                        "正在采集无线网卡与系统网络环境信息…",
-                        "Collecting Wi-Fi adapter and system network details…",
-                    )
+                    tr!(wifi::collecting_environment)
                 } else {
-                    tr(
-                        "尚未执行检测，可点击下方按钮开始检测。",
-                        "No check results yet. Click below to start.",
-                    )
+                    tr!(wifi::ready_to_check)
                 })
                 .into_any_element()
         } else {
@@ -427,11 +409,11 @@ impl ControlCenterModal {
         };
 
         let stage1_label = if running_stage1 {
-            tr("正在检测…", "Checking…")
+            tr!(wifi::checking)
         } else if report.steps.is_empty() {
-            tr("检测无线网卡兼容性", "Check Compatibility")
+            tr!(wifi::check_compatibility)
         } else {
-            tr("重新检测", "Re-check")
+            tr!(wifi::re_check)
         };
         let stage1_btn = ui_button(
             "diag-wifi-selftest-stage1-btn",
@@ -451,7 +433,7 @@ impl ControlCenterModal {
         let right_action = if running_stage2 {
             ui_button(
                 "diag-wifi-selftest-cancel-btn",
-                tr("取消实测", "Cancel Test"),
+                tr!(wifi::cancel_test),
                 ButtonVariant::DangerTint,
                 ButtonSize::Lg,
                 palette,
@@ -463,7 +445,7 @@ impl ControlCenterModal {
         } else {
             ui_button(
                 "diag-wifi-selftest-stage2-btn",
-                tr("启动受控并发实测", "Run Concurrent Test"),
+                tr!(wifi::run_concurrent_test),
                 ButtonVariant::Primary,
                 ButtonSize::Lg,
                 palette,
@@ -540,15 +522,9 @@ impl ControlCenterModal {
         if emit_start_toast && !self.wifi_self_test.open {
             self.show_toast(
                 if include_stage2 {
-                    tr(
-                        "正在启动受控并发实测（全程保护主网络）…",
-                        "Starting controlled concurrency test (primary network protected)…",
-                    )
+                    tr!(wifi::starting_concurrency)
                 } else {
-                    tr(
-                        "正在执行无线网卡基础兼容性检测…",
-                        "Running basic Wi-Fi compatibility check…",
-                    )
+                    tr!(wifi::checking_compatibility)
                 },
                 cx,
             );
@@ -574,28 +550,19 @@ impl ControlCenterModal {
                             match phase {
                                 WifiSelfTestPhase::Cancelled => {
                                     this.show_toast(
-                                        tr(
-                                            "无线网卡并发实测已取消",
-                                            "Wi-Fi concurrency test cancelled",
-                                        ),
+                                        tr!(wifi::concurrency_cancelled),
                                         cx,
                                     );
                                 }
                                 WifiSelfTestPhase::Failed => {
                                     this.show_toast(
-                                        tr(
-                                            "无线网卡兼容性自检未通过，可打开自检弹窗查看详情",
-                                            "Wi-Fi compatibility self-test failed; open the self-test dialog for details",
-                                        ),
+                                        tr!(wifi::self_test_failed_hint),
                                         cx,
                                     );
                                 }
                                 _ => {
                                     this.show_toast(
-                                        tr(
-                                            "无线网卡兼容性自检已完成",
-                                            "Wi-Fi compatibility self-test completed",
-                                        ),
+                                        tr!(wifi::compatibility_complete),
                                         cx,
                                     );
                                 }
@@ -604,12 +571,7 @@ impl ControlCenterModal {
                     }
                     Err(err) => {
                         this.show_toast(
-                            match current_locale() {
-                                Locale::ZhCn => format!("执行无线网卡兼容性自检失败：{err}"),
-                                Locale::EnUs => {
-                                    format!("Failed to run Wi-Fi compatibility self-test: {err}")
-                                }
-                            },
+                            tr!(wifi::self_test_failed, err),
                             cx,
                         );
                     }
@@ -637,22 +599,14 @@ impl ControlCenterModal {
                         this.refresh_now(Domain::Device, cx);
                         if !this.wifi_self_test.open {
                             this.show_toast(
-                                tr(
-                                    "已取消无线网卡并发实测",
-                                    "Wi-Fi concurrency test cancelled",
-                                ),
+                                tr!(wifi::cancel_complete),
                                 cx,
                             );
                         }
                     }
                     Err(err) => {
                         this.show_toast(
-                            match current_locale() {
-                                Locale::ZhCn => format!("取消无线网卡实测失败：{err}"),
-                                Locale::EnUs => {
-                                    format!("Failed to cancel Wi-Fi concurrency test: {err}")
-                                }
-                            },
+                            tr!(wifi::cancel_failed, err),
                             cx,
                         );
                     }
@@ -666,11 +620,11 @@ impl ControlCenterModal {
 
 fn self_test_step_display(status: SelfTestStepStatus, palette: ThemePalette) -> (&'static str, Hsla) {
     match status {
-        SelfTestStepStatus::Pending => (tr("待执行", "Pending"), palette.text_muted),
-        SelfTestStepStatus::Running => (tr("检测中", "Running"), palette.accent),
-        SelfTestStepStatus::Passed => (tr("通过", "Passed"), palette.connected),
-        SelfTestStepStatus::Warning => (tr("告警", "Warning"), palette.warning),
-        SelfTestStepStatus::Failed => (tr("失败", "Failed"), palette.danger),
-        SelfTestStepStatus::Skipped => (tr("跳过", "Skipped"), palette.text_muted),
+        SelfTestStepStatus::Pending => (tr!(wifi::pending), palette.text_muted),
+        SelfTestStepStatus::Running => (tr!(wifi::running), palette.accent),
+        SelfTestStepStatus::Passed => (tr!(wifi::passed), palette.connected),
+        SelfTestStepStatus::Warning => (tr!(wifi::warning), palette.warning),
+        SelfTestStepStatus::Failed => (tr!(wifi::failed), palette.danger),
+        SelfTestStepStatus::Skipped => (tr!(wifi::skipped), palette.text_muted),
     }
 }

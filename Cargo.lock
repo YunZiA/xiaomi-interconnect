@@ -4508,6 +4508,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4744e383959f0db86ede514b809b1c53251889093803c05267acc7d4e7030d70"
 
 [[package]]
+name = "localnx"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ee8ee4b19a760fd4db5fc6186bab87cab842abed04ebe361d3369742f666b8a"
+dependencies = [
+ "localnx-macros",
+]
+
+[[package]]
+name = "localnx-macros"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ca29373a91f620b109a7ba8d25666a68328fb02f63deed84bef19448ae6443c6"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "toml 1.2.0+spec-1.1.0",
+]
+
+[[package]]
 name = "lock_api"
 version = "0.4.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10253,6 +10274,7 @@ dependencies = [
  "interconnect-driver-windows",
  "libc",
  "libloading 0.8.9",
+ "localnx",
  "md-5 0.10.6",
  "notify-rust",
  "objc2 0.6.5",

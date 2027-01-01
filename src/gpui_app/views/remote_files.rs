@@ -19,7 +19,6 @@ use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::page::{available_owner, impl_page_services, WorkspacePage};
 use crate::gpui_app::views::page_layout::PageLayout;
 use crate::gpui_app::workspace::SidebarNavItem;
-use crate::i18n::{current_locale, tr, Locale};
 use gpui::{App, Entity, PathPromptOptions, Render, Window};
 use std::path::PathBuf;
 
@@ -84,10 +83,10 @@ fn default_remote_file_device_id(devices: &[DeviceInfo]) -> Option<String> {
 impl RemoteFilesView {
     pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
         let name_input = cx.new(|cx| {
-            TextInput::new_localized(cx, || tr("输入名称…", "Enter name…"), false).with_tab_index(11)
+            TextInput::new_localized(cx, || tr!(remote_files::enter_name), false).with_tab_index(11)
         });
         let remote_file_search_input = cx.new(|cx| {
-            TextInput::new_localized(cx, || tr("搜索文件…", "Search files…"), false)
+            TextInput::new_localized(cx, || tr!(remote_files::search_files), false)
                 .with_tab_index(10)
         });
         cx.subscribe(&name_input, |this, _, event: &TextInputEvent, cx| {
@@ -289,7 +288,7 @@ impl WorkspacePage for RemoteFilesView {
         }
         self.close_popovers(cx);
         self.reload_current_query(cx);
-        self.show_toast(tr("正在刷新远程文件目录…", "Refreshing remote files…"), cx);
+        self.show_toast(tr!(remote_files::refreshing_remote_files), cx);
     }
 }
 
@@ -307,11 +306,8 @@ impl Render for RemoteFilesView {
                     .debug_selector(|| "rf-owner-unavailable".into())
                     .child(PageLayout::empty_state(
                         SidebarNavItem::RemoteFiles,
-                        tr("远程文件身份未就绪", "Remote Files Unavailable"),
-                        tr(
-                            "请在设备互联设置中检查远程文件管理的身份和证书",
-                            "Check the remote files identity and certificate in Interconnect settings.",
-                        ),
+                        tr!(remote_files::remote_files_unavailable),
+                        tr!(remote_files::identity_hint),
                         palette,
                     )))
                 .into_any_element();
@@ -322,7 +318,7 @@ impl Render for RemoteFilesView {
 
 /// 将手机路径（如 `/sdcard/DCIM/Camera`）拆分为可点击跳转的面包屑序列 `(显示名, 完整路径)`。
 fn build_remote_breadcrumbs(cur_path: &str) -> Vec<(String, String)> {
-    let root_label = tr("内部存储", "Internal Storage").to_string();
+    let root_label = tr!(remote_files::internal_storage).to_string();
     let trimmed = cur_path.trim().trim_end_matches('/');
     if trimmed.is_empty() || trimmed == "/" || trimmed == "/sdcard" {
         return vec![(root_label, "/sdcard".to_string())];
@@ -425,7 +421,7 @@ impl RemoteFilesView {
                     .map(|s| s.device_name.clone())
                     .filter(|n| !n.is_empty())
             })
-            .unwrap_or_else(|| tr("选择手机设备", "Select Device").to_string());
+            .unwrap_or_else(|| tr!(remote_files::select_device).to_string());
 
         let smb_ready = active_state.as_ref().is_some_and(connection::ready);
         let smb_readonly_index = active_state
@@ -476,13 +472,13 @@ impl RemoteFilesView {
                     ui_button(
                         "rf-connect-auth-btn",
                         if waiting_confirmation {
-                            tr("待确认", "Confirm on Phone")
+                            tr!(remote_files::confirm_on_phone)
                         } else if is_connecting {
-                            tr("连接中", "Connecting")
+                            tr!(remote_files::connecting)
                         } else if retry {
-                            tr("重试", "Retry")
+                            tr!(common::retry)
                         } else {
-                            tr("连接", "Connect")
+                            tr!(common::connect)
                         },
                         ButtonVariant::AccentTint,
                         ButtonSize::Md,
@@ -506,7 +502,7 @@ impl RemoteFilesView {
             .child(
                 ui_button(
                     "rf-mount-open-btn",
-                    tr("挂载", "Mount"),
+                    tr!(remote_files::mount),
                     ButtonVariant::Subtle,
                     ButtonSize::Md,
                     palette,
@@ -547,12 +543,15 @@ impl RemoteFilesView {
                 false,
                 palette,
                 [
-                    (None, tr("全部", "All")),
-                    (Some(RemoteFileCategory::Image), tr("图片", "Images")),
-                    (Some(RemoteFileCategory::Video), tr("视频", "Videos")),
-                    (Some(RemoteFileCategory::Document), tr("文档", "Docs")),
-                    (Some(RemoteFileCategory::Audio), tr("音频", "Audio")),
-                    (Some(RemoteFileCategory::Archive), tr("压缩包", "Archives")),
+                    (None, tr!(common::all)),
+                    (Some(RemoteFileCategory::Image), tr!(common::images)),
+                    (Some(RemoteFileCategory::Video), tr!(common::videos)),
+                    (Some(RemoteFileCategory::Document), tr!(remote_files::docs)),
+                    (Some(RemoteFileCategory::Audio), tr!(common::audio)),
+                    (
+                        Some(RemoteFileCategory::Archive),
+                        tr!(remote_files::archives),
+                    ),
                 ]
                 .into_iter()
                 .enumerate()
@@ -575,7 +574,7 @@ impl RemoteFilesView {
                         palette.text_primary,
                         palette,
                     )
-                    .with_hint(tr("返回上一级目录", "Parent folder"), palette)
+                    .with_hint(tr!(remote_files::parent_folder), palette)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.navigate_remote_parent_dir(dev_id_for_up_bar.clone(), cx);
                     })),
@@ -653,21 +652,20 @@ impl RemoteFilesView {
                     .unwrap_or_default();
                 let all_failed = report.succeeded == 0;
                 let summary = if all_failed {
-                    match current_locale() {
-                        Locale::ZhCn => format!("上传失败（共 {failed} 个文件）：{first_reason}"),
-                        Locale::EnUs => format!("Upload failed ({failed} file(s)): {first_reason}"),
-                    }
+                    tr!(
+                        remote_files::upload_failed,
+                        failed = failed,
+                        first_reason = first_reason
+                    )
                 } else {
-                    match current_locale() {
-                        Locale::ZhCn => format!(
-                            "已上传 {} 个，{failed} 个失败（{} · {}）：{first_reason}",
-                            report.succeeded, report.device_name, report.remote_dir
-                        ),
-                        Locale::EnUs => format!(
-                            "Uploaded {}, {failed} failed ({} · {}): {first_reason}",
-                            report.succeeded, report.device_name, report.remote_dir
-                        ),
-                    }
+                    tr!(
+                        remote_files::upload_partial_details,
+                        succeeded = report.succeeded,
+                        failed = failed,
+                        device = report.device_name,
+                        directory = report.remote_dir,
+                        first_reason = first_reason,
+                    )
                 };
                 div()
                     .debug_selector(|| "rf-upload-report".into())
@@ -707,9 +705,9 @@ impl RemoteFilesView {
                         ui_button(
                             "rf-upload-retry-btn",
                             if all_failed {
-                                tr("重试", "Retry")
+                                tr!(common::retry)
                             } else {
-                                tr("重试失败项", "Retry Failed")
+                                tr!(remote_files::retry_failed)
                             },
                             ButtonVariant::Subtle,
                             ButtonSize::Sm,
@@ -724,7 +722,7 @@ impl RemoteFilesView {
                     .child(
                         ui_button(
                             "rf-upload-report-close-btn",
-                            tr("关闭", "Dismiss"),
+                            tr!(common::dismiss),
                             ButtonVariant::Ghost,
                             ButtonSize::Sm,
                             palette,
@@ -761,16 +759,13 @@ impl RemoteFilesView {
                                 .truncate()
                                 .text_size(px(FONT_CAPTION))
                                 .text_color(palette.text_secondary)
-                                .child(match current_locale() {
-                                    Locale::ZhCn => format!("目标目录：{cur_path}"),
-                                    Locale::EnUs => format!("Upload target: {cur_path}"),
-                                }),
+                                .child(tr!(remote_files::target_folder, cur_path)),
                         )
                         .when(!is_root, |row| {
                             row.child(
                                 ui_button(
                                     "rf-reset-upload-root-btn",
-                                    tr("切回根目录", "Reset to /sdcard"),
+                                    tr!(remote_files::reset_to_sdcard),
                                     ButtonVariant::Ghost,
                                     ButtonSize::Sm,
                                     palette,
@@ -808,10 +803,7 @@ impl RemoteFilesView {
                             .child(if waiting_confirmation || smb_readonly_index {
                                 hint.to_string()
                             } else {
-                                match current_locale() {
-                                    Locale::ZhCn => format!("{hint}。当前列表可能已过期。"),
-                                    Locale::EnUs => format!("{hint}. The current list may be outdated."),
-                                }
+                                tr!(remote_files::stale_list, hint)
                             }),
                     )
                 },
@@ -846,50 +838,38 @@ impl RemoteFilesView {
                             .child(if self.remote_file_loading {
                                 PageLayout::empty_state(
                                     SidebarNavItem::RemoteFiles,
-                                    tr("正在读取手机目录…", "Loading phone directory…"),
+                                    tr!(remote_files::loading_phone_directory),
                                     "",
                                     palette,
                                 )
                             } else if !has_eligible_devices {
                                 PageLayout::empty_state(
                                     SidebarNavItem::RemoteFiles,
-                                    tr("暂无支持远程文件的设备", "No Compatible Devices"),
-                                    tr(
-                                        "远程文件仅支持同账号的小米手机与小米平板",
-                                        "Remote files are supported on Xiaomi phones and tablets signed into the same account",
-                                    ),
+                                    tr!(remote_files::no_compatible_devices),
+                                    tr!(remote_files::supported_devices),
                                     palette,
                                 )
                             } else {
                                 let subtitle = if let Some(hint) = connection_hint.as_deref() {
                                     hint.to_string()
                                 } else if is_connecting {
-                                    tr(
-                                        "正在连接手机文件服务并同步目录索引…",
-                                        "Connecting to phone file service and syncing index…",
-                                    )
+                                    tr!(remote_files::connecting_index)
                                     .to_string()
                                 } else if smb_ready || has_indexed_files {
-                                    tr(
-                                        "可将本机文件直接拖拽到此处上传",
-                                        "Drag and drop local files here to upload",
-                                    )
+                                    tr!(remote_files::drag_upload_hint)
                                     .to_string()
                                 } else {
-                                    tr(
-                                        "请点击「连接」读取手机文件",
-                                        "Click Connect to browse files on your phone",
-                                    )
+                                    tr!(remote_files::connect_hint)
                                     .to_string()
                                 };
                                 PageLayout::empty_state(
                                     SidebarNavItem::RemoteFiles,
                                     if waiting_confirmation {
-                                        tr("等待手机确认", "Waiting for Phone Confirmation")
+                                        tr!(remote_files::waiting_for_phone_confirmation)
                                     } else if retry {
-                                        tr("无法读取手机目录", "Unable to Read Directory")
+                                        tr!(remote_files::unable_to_read_directory)
                                     } else {
-                                        tr("暂无文件", "No Files")
+                                        tr!(remote_files::no_files)
                                     },
                                     subtitle,
                                     palette,
@@ -939,14 +919,11 @@ impl RemoteFilesView {
                                 .text_color(palette.accent)
                                 .invisible()
                                 .group_drag_over::<ExternalPaths>("rf-drop", |s| s.visible())
-                                .child(match current_locale() {
-                                    Locale::ZhCn => {
-                                        format!("松开上传至「{drop_dev_name}」：{drop_cur_path}")
-                                    }
-                                    Locale::EnUs => format!(
-                                        "Drop to upload to \"{drop_dev_name}\": {drop_cur_path}"
-                                    ),
-                                }),
+                                .child(tr!(
+                                    remote_files::drop_upload,
+                                    drop_dev_name = drop_dev_name,
+                                    drop_cur_path = drop_cur_path,
+                                )),
                         )
                     }),
             )

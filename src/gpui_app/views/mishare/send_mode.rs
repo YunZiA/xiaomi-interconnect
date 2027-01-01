@@ -7,7 +7,6 @@ use crate::gpui_app::components::{
     ui_button, ui_file_icon_box, ButtonSize, ButtonVariant, FONT_BODY_COMPACT, FONT_CAPTION,
     RADIUS_CARD,
 };
-use crate::i18n::{current_locale, tr, Locale};
 use gpui::{div, prelude::*, px, svg, Context, FontWeight, Role};
 
 /// 单批直连授权只适用于承担发送业务且具备直连能力的主身份。
@@ -30,19 +29,20 @@ impl MiShareView {
         let selected = self.send_mode != MiShareSendMode::Auto;
         ui_button(
             "mishare-direct",
-            tr("大文件直连", "Direct Transfer"),
-            if selected { ButtonVariant::Primary } else { ButtonVariant::Subtle },
+            tr!(mishare::direct_transfer),
+            if selected {
+                ButtonVariant::Primary
+            } else {
+                ButtonVariant::Subtle
+            },
             ButtonSize::Md,
             palette,
         )
         .role(Role::Button)
         .aria_label(if selected {
-            tr("取消本次直连", "Cancel direct transfer")
+            tr!(mishare::cancel_direct_transfer)
         } else {
-            tr(
-                "大文件直连，可能暂时断开 Wi-Fi",
-                "Transfer large files directly. Wi-Fi may disconnect temporarily.",
-            )
+            tr!(mishare::large_file_hint)
         })
         .debug_selector(|| "mishare-direct".into())
         .rounded_full()
@@ -56,20 +56,14 @@ impl MiShareView {
                 }
                 if !snapshot.cross_device_flow_enabled {
                     this.show_toast(
-                        tr(
-                            "请先在设备互联设置中开启跨设备流转",
-                            "Enable Cross-Device Flow in Interconnect settings first",
-                        ),
+                        tr!(mishare::enable_continuity),
                         cx,
                     );
                     return;
                 }
                 if snapshot.device_profile.wifi_direct_mode == WifiDirectMode::LanOnly {
                     this.show_toast(
-                        tr(
-                            "当前仅使用局域网，请在网络与直连设置中选择智能连接",
-                            "LAN Only is on. Select Smart Connect in Network & Direct settings.",
-                        ),
+                        tr!(mishare::lan_policy_hint),
                         cx,
                     );
                     return;
@@ -93,20 +87,19 @@ impl MiShareView {
         let direct = self.send_mode != MiShareSendMode::Auto;
         let count = self.pending_send_files.len();
         let (title, icon) = if let Some(first) = self.pending_send_files.first() {
-            let name = first.file_name().unwrap_or(first.as_os_str()).to_string_lossy();
-            let title = match (current_locale(), count) {
-                (Locale::ZhCn, 1) => format!("待发送：{name}"),
-                (Locale::ZhCn, _) => format!("待发送 {count} 个文件：{name} 等"),
-                (Locale::EnUs, 1) => format!("Ready to send: {name}"),
-                (Locale::EnUs, _) => format!("Ready to send {count} files: {name}, etc."),
+            let name = first
+                .file_name()
+                .unwrap_or(first.as_os_str())
+                .to_string_lossy();
+            let title = if count == 1 {
+                tr!(mishare::ready_single, name)
+            } else {
+                tr!(mishare::ready_multiple, count = count, name = name)
             };
             (title, ui_file_icon_box(resolve_file_name_icon(&name)).into_any_element())
         } else if direct {
             let icon = svg().path("icons/file_send.svg").size(px(22.0)).text_color(palette.warning);
-            let title = tr(
-                "点击设备选择文件，或将文件拖到设备上",
-                "Click a device to choose files or drop files onto it",
-            );
+            let title = tr!(mishare::select_or_drag);
             (title.into(), icon.into_any_element())
         } else {
             return None;
@@ -118,12 +111,9 @@ impl MiShareView {
             palette.accent
         };
         let hint = if direct {
-            tr(
-                "仅本次使用 P2P，可能断开当前 Wi-Fi，结束后尝试恢复",
-                "P2P may disconnect Wi-Fi for this transfer. We'll try to reconnect afterwards.",
-            )
+            tr!(mishare::one_time_direct_hint)
         } else {
-            tr("点击下方设备卡片立即发送", "Click a device card below to send now")
+            tr!(mishare::select_target)
         };
         Some(
             div().w_full().px(layout.inset).pb_2p5().child(
@@ -162,10 +152,16 @@ impl MiShareView {
                             ),
                     )
                     .child(
-                        ui_button("mishare-pending-send-cancel", tr("取消", "Cancel"), ButtonVariant::Subtle, ButtonSize::Sm, palette)
-                            .debug_selector(|| "mishare-pending-send-cancel".into())
-                            .rounded_full()
-                            .on_click(cx.listener(|this, _, _, cx| this.clear_pending_send_files(cx))),
+                        ui_button(
+                            "mishare-pending-send-cancel",
+                            tr!(common::cancel),
+                            ButtonVariant::Subtle,
+                            ButtonSize::Sm,
+                            palette,
+                        )
+                        .debug_selector(|| "mishare-pending-send-cancel".into())
+                        .rounded_full()
+                        .on_click(cx.listener(|this, _, _, cx| this.clear_pending_send_files(cx))),
                     ),
             ),
         )

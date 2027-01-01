@@ -20,76 +20,67 @@ use credentials::Slot;
 
 fn certificate_status(state: IdentityCredentials) -> &'static str {
     match state {
-        IdentityCredentials::SignedOut => crate::i18n::tr("未登录", "Signed Out"),
-        IdentityCredentials::Missing => crate::i18n::tr("未配置", "Not Configured"),
-        IdentityCredentials::Present => crate::i18n::tr("待校验", "Pending Verification"),
-        IdentityCredentials::Invalid => crate::i18n::tr("校验失败", "Verification Failed"),
-        IdentityCredentials::Ready => crate::i18n::tr("已就绪", "Ready"),
+        IdentityCredentials::SignedOut => tr!(common::signed_out),
+        IdentityCredentials::Missing => tr!(identity::not_configured),
+        IdentityCredentials::Present => tr!(identity::pending_verification),
+        IdentityCredentials::Invalid => tr!(identity::verification_failed),
+        IdentityCredentials::Ready => tr!(common::ready),
     }
 }
 
 fn identity_name(mode: DeviceMode) -> &'static str {
     match mode {
-        DeviceMode::XiaomiPc => crate::i18n::tr("小米电脑", "Xiaomi PC"),
+        DeviceMode::XiaomiPc => tr!(common::xiaomi_pc),
         DeviceMode::MacBook => "MacBook",
-        DeviceMode::XiaomiPad => crate::i18n::tr("小米平板", "Xiaomi Pad"),
-        DeviceMode::OtherPc => crate::i18n::tr("其他电脑", "Other PC"),
+        DeviceMode::XiaomiPad => tr!(common::xiaomi_pad),
+        DeviceMode::OtherPc => tr!(identity::other_pc),
     }
 }
 
 pub(super) fn diagnostic_rows(state: DeviceProfileState) -> [(&'static str, String); 6] {
     let mode_label = identity_name(state.mode);
     let ready = if state.identity_ready {
-        crate::i18n::tr("已就绪", "Ready")
+        tr!(common::ready)
     } else {
-        crate::i18n::tr("未就绪", "Not Ready")
+        tr!(common::not_ready)
     };
     let network = match state.wifi_direct_mode {
-        WifiDirectMode::LanOnly => crate::i18n::tr("仅使用局域网", "LAN Only"),
+        WifiDirectMode::LanOnly => tr!(common::lan_only),
         WifiDirectMode::ConcurrentOnly => {
-            crate::i18n::tr("智能连接（不断网）", "Smart Connect (Keep Wi-Fi)")
+            tr!(common::smart_connect_keep_wifi)
         }
         WifiDirectMode::AllowSwitch => {
             if state.confirm_network_switch {
-                crate::i18n::tr(
-                    "允许切换网络（切网前确认）",
-                    "Allow Network Switch (Ask First)",
-                )
+                tr!(identity::allow_network_switch_ask_first)
             } else {
-                crate::i18n::tr(
-                    "允许切换网络（结束后恢复原网）",
-                    "Allow Network Switch (Restore After)",
-                )
+                tr!(identity::allow_network_switch_restore_after)
             }
         }
     };
-    let mode_display = match crate::i18n::current_locale() {
-        crate::i18n::Locale::ZhCn => format!("{mode_label}（{ready}）"),
-        crate::i18n::Locale::EnUs => format!("{mode_label} ({ready})"),
-    };
+    let mode_display = tr!(identity::mode_status, mode_label = mode_label, ready = ready);
     [
-        (crate::i18n::tr("主身份", "Primary"), mode_display),
+        (tr!(identity::primary), mode_display),
         (
-            crate::i18n::tr("小米电脑证书", "Xiaomi PC Certificate"),
+            tr!(identity::xiaomi_pc_certificate),
             certificate_status(state.pc_credentials).into(),
         ),
         (
-            crate::i18n::tr("MacBook 证书", "MacBook Certificate"),
+            tr!(identity::macbook_certificate),
             certificate_status(state.macbook_credentials).into(),
         ),
         (
-            crate::i18n::tr("其他电脑证书", "Other PC Certificate"),
+            tr!(identity::other_pc_certificate),
             certificate_status(state.other_pc_credentials).into(),
         ),
         if state.custom_identities {
-            (crate::i18n::tr("副身份", "Secondary"), plan::secondary_status(state))
+            (tr!(identity::secondary), plan::secondary_status(state))
         } else {
             (
-                crate::i18n::tr("局域网接收副身份", "Secondary LAN Receiver"),
+                tr!(identity::secondary_lan_receiver),
                 super::lan_receiver::status(state.lan_receiver).into(),
             )
         },
-        (crate::i18n::tr("网络策略", "Network Policy"), network.into()),
+        (tr!(identity::network_policy), network.into()),
     ]
 }
 
@@ -118,18 +109,18 @@ impl ControlCenterModal {
                 this.update_setting(
                     |_| {},
                     move |client| async move { client.settings().set_device_mode(mode).await },
-                    Some(crate::i18n::tr("已切换设备身份", "Device identity switched")),
-                    crate::i18n::tr("切换设备身份失败", "Failed to switch device identity"),
+                    Some(tr!(identity::device_identity_switched)),
+                    tr!(identity::failed_to_switch_device_identity),
                     cx,
                 );
             })),
         }).collect();
         let summary_text = match profile.mode {
-            DeviceMode::XiaomiPc => crate::i18n::tr("电脑管家兼容协议", "PC Manager"),
-            DeviceMode::XiaomiPad => crate::i18n::tr("平板兼容协议", "Tablet"),
+            DeviceMode::XiaomiPc => tr!(identity::pc_manager),
+            DeviceMode::XiaomiPad => tr!(identity::tablet),
             DeviceMode::MacBook => certificate_status(profile.macbook_credentials),
             DeviceMode::OtherPc if !profile.identity_ready => certificate_status(profile.other_pc_credentials),
-            DeviceMode::OtherPc => crate::i18n::tr("仅局域网（实验性）", "LAN only (Beta)"),
+            DeviceMode::OtherPc => tr!(identity::lan_only_beta),
         };
         let description = div()
             .flex_1()
@@ -142,7 +133,7 @@ impl ControlCenterModal {
                     .debug_selector(|| "settings-device-mode-title".into())
                     .text_size(px(FONT_BODY_LG))
                     .text_color(palette.text_primary)
-                    .child(crate::i18n::tr("主身份", "Primary")),
+                    .child(tr!(identity::primary)),
             )
             .child(
                 div()
@@ -196,7 +187,7 @@ impl ControlCenterModal {
                     .await
             },
             None,
-            crate::i18n::tr("保存网络连接模式失败", "Failed to save network mode"),
+            tr!(identity::failed_to_save_network_mode),
             cx,
         );
     }
@@ -222,7 +213,7 @@ impl ControlCenterModal {
                     .await
             },
             None,
-            crate::i18n::tr("保存高级网络设置失败", "Failed to save advanced network settings"),
+            tr!(identity::network_save_failed),
             cx,
         );
     }
@@ -238,10 +229,7 @@ impl ControlCenterModal {
                     .py_2()
                     .text_size(px(FONT_CAPTION))
                     .text_color(palette.text_secondary)
-                    .child(crate::i18n::tr(
-                        "「其他电脑」仅使用局域网，可试用同账号互传、剪贴板同步和远程文件管理。",
-                        "Other PC uses LAN only. Try MiShare, clipboard sync and remote files on the same account.",
-                    )),
+                    .child(tr!(identity::other_pc_description)),
             );
         }
         let p2p = &snapshot.p2p;
@@ -261,31 +249,22 @@ impl ControlCenterModal {
                 WifiDirectMode::ConcurrentOnly,
                 "ctrl-wifi-mode-concurrent",
                 "settings-wifi-mode-concurrent",
-                crate::i18n::tr("智能连接（推荐）", "Smart Connect (Recommended)"),
-                crate::i18n::tr(
-                    "保持当前 Wi-Fi，支持时可并发直连，也可使用局域网或蓝牙传输",
-                    "Stay on Wi-Fi. Use a direct connection when supported, or transfer over LAN or Bluetooth.",
-                ),
+                tr!(identity::smart_connect_recommended),
+                tr!(identity::concurrent_hint),
             ),
             (
                 WifiDirectMode::LanOnly,
                 "ctrl-wifi-mode-lan-only",
                 "settings-wifi-mode-lan-only",
-                crate::i18n::tr("仅使用局域网", "LAN Only"),
-                crate::i18n::tr(
-                    "仅使用现有局域网传输，不建立 Wi-Fi Direct 也不回退蓝牙互传；剪贴板与响铃照常",
-                    "Transfer over existing LAN only; disable Wi-Fi Direct and Bluetooth fallback for file transfer",
-                ),
+                tr!(common::lan_only),
+                tr!(identity::lan_only_hint),
             ),
             (
                 WifiDirectMode::AllowSwitch,
                 "ctrl-wifi-mode-allow-switch",
                 "settings-wifi-mode-allow-switch",
-                crate::i18n::tr("允许切换网络", "Allow Network Switch"),
-                crate::i18n::tr(
-                    "局域网与并发直连均不可用时，允许临时切入手机直连网络并在结束后尝试恢复原网",
-                    "Temporarily join phone Wi-Fi Direct when LAN and concurrent direct are unavailable, then restore Wi-Fi",
-                ),
+                tr!(common::allow_network_switch),
+                tr!(identity::allow_switch_hint),
             ),
         ];
 
@@ -369,11 +348,8 @@ impl ControlCenterModal {
         let advanced_card = card(palette)
             .child(ui_switch_row_enabled(
                 "ctrl-prefer-lan-concurrent",
-                crate::i18n::tr("同网始终优先局域网", "Prefer LAN on Same Network"),
-                Some(crate::i18n::tr(
-                    "关闭后，同网发送文件时优先尝试不切换当前 Wi-Fi 的直连",
-                    "When off, try a direct transfer first on the same network without switching Wi-Fi",
-                )),
+                tr!(identity::prefer_lan_on_same_network),
+                Some(tr!(identity::prefer_lan_hint)),
                 advanced.prefer_lan_when_concurrent,
                 true,
                 false,
@@ -387,11 +363,8 @@ impl ControlCenterModal {
             ))
             .child(ui_switch_row_enabled(
                 "ctrl-adaptive-rate-limit",
-                crate::i18n::tr("自动调整传输速度", "Adaptive Transfer Speed"),
-                Some(crate::i18n::tr(
-                    "根据主网排队延迟与重传自动限速，保护日常上网体验",
-                    "Throttle transfers based on primary network latency to keep browsing smooth",
-                )),
+                tr!(identity::adaptive_transfer_speed),
+                Some(tr!(identity::throttle_hint)),
                 advanced.adaptive_rate_limit,
                 true,
                 false,
@@ -405,11 +378,8 @@ impl ControlCenterModal {
             ))
             .child(ui_switch_row_enabled(
                 "ctrl-prioritize-mirror",
-                crate::i18n::tr("投屏播放优先", "Prioritize Screen Mirroring"),
-                Some(crate::i18n::tr(
-                    "投屏期间优先保障流畅度，自动抑制文件互传并暂停后台扫描",
-                    "Keep mirroring smooth by pacing file transfers and pausing background scans",
-                )),
+                tr!(identity::prioritize_screen_mirroring),
+                Some(tr!(identity::mirror_priority_hint)),
                 advanced.prioritize_mirror,
                 true,
                 false,
@@ -433,10 +403,7 @@ impl ControlCenterModal {
                         .border_color(palette.surface_hover)
                         .text_size(px(FONT_CAPTION))
                         .text_color(palette.text_secondary)
-                        .child(crate::i18n::tr(
-                            "手机向平板身份发送文件时可能请求直连。可切换到小米电脑并开启「纯局域网接收」，或使用 MacBook 身份。",
-                            "Transfers to Xiaomi Pad may request Wi-Fi Direct. For LAN transfers, switch to Xiaomi PC and enable LAN-only receiving, or use the MacBook identity.",
-                        )),
+                        .child(tr!(identity::tablet_direct_hint)),
                 )
             })
             .child(
@@ -507,9 +474,9 @@ impl ControlCenterModal {
                     .flex_col()
                     .child(ui_section_label(
                         if state.identity_plan.secondary.is_some() {
-                            crate::i18n::tr("主身份网络与直连", "Primary Network & Direct")
+                            tr!(identity::primary_network_direct)
                         } else {
-                            crate::i18n::tr("网络与直连", "Network & Direct")
+                            tr!(identity::network_direct)
                         },
                         palette,
                     ))
@@ -521,7 +488,7 @@ impl ControlCenterModal {
                     .flex()
                     .flex_col()
                     .child(ui_section_label(
-                        crate::i18n::tr("高级网络设置", "Advanced Network"),
+                        tr!(identity::advanced_network),
                         palette,
                     ))
                     .child(advanced_card),

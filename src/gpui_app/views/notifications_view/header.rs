@@ -4,7 +4,6 @@ use super::{NotificationDeviceScope, NotificationsView, PageLayout, ThemePalette
 use crate::gpui_app::components::render_popover_menu_row;
 use crate::gpui_app::components::tokens::{FONT_CAPTION, FONT_CAPTION_COMPACT};
 use crate::gpui_app::workspace::SidebarNavItem;
-use crate::i18n::{current_locale, tr, Locale};
 use gpui::{div, prelude::*, px, svg, Context, Div, ElementId, MouseButton, Stateful};
 
 impl NotificationsView {
@@ -93,10 +92,7 @@ impl NotificationsView {
                     .whitespace_nowrap()
                     .text_size(px(FONT_CAPTION_COMPACT))
                     .text_color(palette.text_muted)
-                    .child(match current_locale() {
-                        Locale::ZhCn => format!("{count} 条"),
-                        Locale::EnUs => count.to_string(),
-                    }),
+                    .child(tr!(notifications::notification_count, count)),
             )
         };
         let options = &self.scope_index.options;
@@ -104,7 +100,7 @@ impl NotificationsView {
             .child(
                 row(
                     "notif-dev-pop-all".into(),
-                    tr("全部设备", "All Devices"),
+                    tr!(notifications::all_devices),
                     NotificationDeviceScope::All,
                     total,
                 )
@@ -129,7 +125,7 @@ impl NotificationsView {
                         .py_1p5()
                         .text_size(px(FONT_CAPTION))
                         .text_color(palette.text_muted)
-                        .child(tr("暂无已发现设备", "No devices found")),
+                        .child(tr!(notifications::no_devices_found)),
                 )
             })
     }

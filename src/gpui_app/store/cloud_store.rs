@@ -4,7 +4,7 @@ use super::{FeedbackBus, RuntimeStore};
 use crate::application_api::{
     events::Domain, AppError, CloudContentScope, CloudSession, CloudSnapshot,
 };
-use crate::i18n::{current_locale, tr, Locale};
+use crate::i18n::{current_locale, Locale};
 use gpui::{App, Context, Entity};
 use std::sync::Arc;
 
@@ -40,17 +40,17 @@ impl CloudSyncNotice {
         // 快照中的模块名沿用原有缓存值，展示时再本地化。
         fn module_name(module: &str) -> &str {
             match module {
-                "云空间配额" => tr("云空间配额", "Storage"),
-                "查找设备" => tr("查找设备", "Find device"),
-                "待办" => tr("待办", "Tasks"),
-                "笔记" => tr("笔记", "Notes"),
-                "已删除笔记" => tr("已删除笔记", "Deleted notes"),
-                "相册" => tr("相册", "Gallery"),
-                "已删除相册" => tr("已删除相册", "Deleted photos"),
+                "云空间配额" => tr!(cloud::storage),
+                "查找设备" => tr!(cloud::find_device),
+                "待办" => tr!(common::tasks),
+                "笔记" => tr!(common::notes),
+                "已删除笔记" => tr!(cloud::deleted_notes),
+                "相册" => tr!(cloud::gallery),
+                "已删除相册" => tr!(cloud::deleted_photos),
                 other => other,
             }
         }
-        let separator = tr("、", ", ");
+        let separator = tr!(common::list_separator);
         let other = errors
             .modules
             .iter()
@@ -66,19 +66,13 @@ impl CloudSyncNotice {
             .join(separator);
         let mut parts = Vec::new();
         if !blocked.is_empty() {
-            parts.push(match current_locale() {
-                Locale::ZhCn => format!("云服务已开启端到端加密。请使用可信手机收到的验证码授权本次登录，继续同步{blocked}。"),
-                Locale::EnUs => format!("End-to-end encryption is on. Enter the code sent to your trusted phone to sync {blocked}."),
-            });
+            parts.push(tr!(cloud::verify_encrypted_data, blocked));
         }
         if !other.is_empty() {
-            parts.push(match current_locale() {
-                Locale::ZhCn => format!("{other}同步失败，可重试。"),
-                Locale::EnUs => format!("Could not sync {other}. Try again."),
-            });
+            parts.push(tr!(cloud::sync_retry, other));
         }
         if errors.retained_cache {
-            parts.push(tr("已保留旧缓存。", "Cached data was kept.").to_owned());
+            parts.push(tr!(cloud::cached_data_was_kept).to_owned());
         }
         let message = match current_locale() {
             Locale::ZhCn => parts.concat(),
@@ -87,12 +81,9 @@ impl CloudSyncNotice {
         let toast = if blocked.is_empty() {
             message.clone()
         } else if other.is_empty() {
-            tr("请验证可信设备以同步端到端加密内容", "Verify your trusted device to sync encrypted content.").into()
+            tr!(cloud::verify_trusted_device).into()
         } else {
-            match current_locale() {
-                Locale::ZhCn => format!("部分内容需要可信设备验证，另有{other}同步失败"),
-                Locale::EnUs => format!("Some items need verification. Could not sync {other}."),
-            }
+            tr!(cloud::partial_sync_failed, other)
         };
         Some(Self {
             message,
@@ -276,7 +267,7 @@ impl CloudStore {
         let client = self.session(cx);
         if !client.is_current() {
             self.feedback.update(cx, |bus, cx| {
-                bus.toast(tr("请先登录小米账号", "Please sign in to your Xiaomi Account").into(), cx)
+                bus.toast(tr!(cloud::sign_in_required).into(), cx)
             });
             return;
         }
@@ -311,10 +302,7 @@ impl CloudStore {
                     Err(err) => {
                         let message = match err {
                             AppError::PreconditionFailed(_) => err.to_string(),
-                            _ => match current_locale() {
-                                Locale::ZhCn => format!("云服务同步失败：{err}"),
-                                Locale::EnUs => format!("Cloud sync failed: {err}"),
-                            },
+                            _ => tr!(cloud::sync_failed, err),
                         };
                         Some(CloudSyncNotice {
                             needs_authorization: false,
@@ -325,7 +313,7 @@ impl CloudStore {
                     }
                 };
                 let message = this.error.as_ref().map_or_else(
-                    || tr("已同步小米云服务数据", "Xiaomi Cloud synced").into(),
+                    || tr!(cloud::xiaomi_cloud_synced).into(),
                     |notice| notice.toast.clone(),
                 );
                 this.feedback.update(cx, |bus, cx| bus.toast(message, cx));

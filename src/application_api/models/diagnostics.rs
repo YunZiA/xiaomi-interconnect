@@ -298,23 +298,23 @@ impl P2pView {
     /// 五态无线并发能力标签。
     pub fn capability_state_label(state: &str) -> &'static str {
         match state.trim().to_ascii_lowercase().as_str() {
-            "verified" => crate::i18n::tr("实测可用", "Verified"),
-            "advertised" => crate::i18n::tr("驱动声明支持", "Driver Advertised"),
-            "unstable" => crate::i18n::tr("不稳定（已降级）", "Unstable (Degraded)"),
-            "unsupported" => crate::i18n::tr("不支持", "Unsupported"),
-            _ => crate::i18n::tr("未探测", "Not Probed"),
+            "verified" => tr!(diagnostics::verified),
+            "advertised" => tr!(diagnostics::driver_advertised),
+            "unstable" => tr!(diagnostics::unstable_degraded),
+            "unsupported" => tr!(diagnostics::unsupported),
+            _ => tr!(common::not_probed),
         }
     }
 
     /// 核心网络与直连模式标签。
     pub fn direct_mode_label(mode: WifiDirectMode) -> &'static str {
         match mode {
-            WifiDirectMode::LanOnly => crate::i18n::tr("仅使用局域网", "LAN Only"),
+            WifiDirectMode::LanOnly => tr!(common::lan_only),
             WifiDirectMode::ConcurrentOnly => {
-                crate::i18n::tr("智能连接（不断网）", "Smart Connect (Keep Wi-Fi)")
+                tr!(common::smart_connect_keep_wifi)
             }
             WifiDirectMode::AllowSwitch => {
-                crate::i18n::tr("允许切换网络", "Allow Network Switch")
+                tr!(common::allow_network_switch)
             }
         }
     }
@@ -336,7 +336,7 @@ impl P2pView {
             "pcie" => Some("PCIe"),
             "usb" => Some("USB"),
             "sdio" => Some("SDIO"),
-            "integrated" => Some(crate::i18n::tr("集成", "Integrated")),
+            "integrated" => Some(tr!(diagnostics::integrated)),
             _ => Some(self.bus_type.trim()),
         };
         match (vendor, bus) {
@@ -360,19 +360,19 @@ impl P2pView {
             return grade.label();
         }
         match self.self_test.phase {
-            WifiSelfTestPhase::Idle => crate::i18n::tr("未执行", "Not Run"),
+            WifiSelfTestPhase::Idle => tr!(diagnostics::not_run),
             WifiSelfTestPhase::RunningStage1 => {
-                crate::i18n::tr("正在执行基础静态检测", "Running Stage 1 static check")
+                tr!(common::running_stage_1_static_check)
             }
             WifiSelfTestPhase::Stage1Ready => {
-                crate::i18n::tr("静态环境检查通过", "Stage 1 check passed")
+                tr!(diagnostics::stage_1_check_passed)
             }
             WifiSelfTestPhase::RunningStage2 => {
-                crate::i18n::tr("正在执行受控并发实测", "Running Stage 2 live test")
+                tr!(common::running_stage_2_live_test)
             }
-            WifiSelfTestPhase::Completed => crate::i18n::tr("已完成", "Completed"),
-            WifiSelfTestPhase::Cancelled => crate::i18n::tr("已取消", "Cancelled"),
-            WifiSelfTestPhase::Failed => crate::i18n::tr("检测未通过", "Check Failed"),
+            WifiSelfTestPhase::Completed => tr!(common::completed),
+            WifiSelfTestPhase::Cancelled => tr!(common::cancelled),
+            WifiSelfTestPhase::Failed => tr!(common::check_failed),
         }
     }
 

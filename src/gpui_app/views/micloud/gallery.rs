@@ -26,7 +26,6 @@ use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::page::{impl_page_services, WorkspacePage};
 use crate::gpui_app::views::page_layout::PageLayout;
 use crate::gpui_app::workspace::SidebarNavItem;
-use crate::i18n::tr;
 
 mod actions;
 mod grid;
@@ -83,7 +82,7 @@ impl_page_services!(CloudGalleryView);
 impl CloudGalleryView {
     pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
         let album_new_input = cx.new(|cx| {
-            TextInput::new_localized(cx, || tr("相册名称", "Album name"), false).with_tab_index(10)
+            TextInput::new_localized(cx, || tr!(gallery::album_name), false).with_tab_index(10)
         });
         cx.subscribe(&album_new_input, |this, _, event: &TextInputEvent, cx| {
             if matches!(event, TextInputEvent::Submitted(_)) {
@@ -282,11 +281,11 @@ impl CloudGalleryView {
             display_album_name(aname).to_string()
         } else {
             match subtab {
-                CloudGalleryTab::Photos => tr("照片", "Photos").to_string(),
-                CloudGalleryTab::Albums => tr("全部相册", "All Albums").to_string(),
-                CloudGalleryTab::Videos => tr("视频", "Videos").to_string(),
-                CloudGalleryTab::Trash => tr("最近删除", "Recently Deleted").to_string(),
-                CloudGalleryTab::Transfers => tr("传输列表", "Transfers").to_string(),
+                CloudGalleryTab::Photos => tr!(gallery::photos).to_string(),
+                CloudGalleryTab::Albums => tr!(gallery::all_albums).to_string(),
+                CloudGalleryTab::Videos => tr!(common::videos).to_string(),
+                CloudGalleryTab::Trash => tr!(common::recently_deleted).to_string(),
+                CloudGalleryTab::Transfers => tr!(gallery::transfers).to_string(),
             }
         };
 
@@ -336,7 +335,7 @@ impl CloudGalleryView {
                                 row.child(
                                     ui_button(
                                         "gal-back-btn",
-                                        tr("返回相册", "Back to Albums"),
+                                        tr!(gallery::back_to_albums),
                                         ButtonVariant::Subtle,
                                         ButtonSize::Sm,
                                         palette,
@@ -359,7 +358,7 @@ impl CloudGalleryView {
                                     row.child(
                                         ui_button(
                                             "gal-toggle-create-album-btn",
-                                            tr("新建相册", "New Album"),
+                                            tr!(gallery::new_album),
                                             if self.album_create_open {
                                                 ButtonVariant::AccentTint
                                             } else {
@@ -387,7 +386,7 @@ impl CloudGalleryView {
                             .child(
                                 ui_button(
                                     "gal-circle-upload-btn",
-                                    tr("上传", "Upload"),
+                                    tr!(gallery::upload),
                                     ButtonVariant::Subtle,
                                     ButtonSize::Sm,
                                     palette,
@@ -412,9 +411,9 @@ impl CloudGalleryView {
                                 )
                                 .with_hint(
                                     if self.cloud_syncing(cx) {
-                                        tr("正在同步", "Syncing")
+                                        tr!(common::syncing_status)
                                     } else {
-                                        tr("刷新云相册", "Refresh cloud photos")
+                                        tr!(gallery::refresh_cloud_photos)
                                     },
                                     palette,
                                 )
@@ -445,11 +444,23 @@ impl CloudGalleryView {
     ) -> gpui::Stateful<gpui::Div> {
         PageLayout::menu("gallery-scope-popover", palette).children(
             [
-                ("gpop-photos", tr("照片", "Photos"), CloudGalleryTab::Photos),
-                ("gpop-albums", tr("全部相册", "All Albums"), CloudGalleryTab::Albums),
-                ("gpop-videos", tr("视频", "Videos"), CloudGalleryTab::Videos),
-                ("gpop-trash", tr("最近删除", "Recently Deleted"), CloudGalleryTab::Trash),
-                ("gpop-transfers", tr("传输列表", "Transfers"), CloudGalleryTab::Transfers),
+                ("gpop-photos", tr!(gallery::photos), CloudGalleryTab::Photos),
+                (
+                    "gpop-albums",
+                    tr!(gallery::all_albums),
+                    CloudGalleryTab::Albums,
+                ),
+                ("gpop-videos", tr!(common::videos), CloudGalleryTab::Videos),
+                (
+                    "gpop-trash",
+                    tr!(common::recently_deleted),
+                    CloudGalleryTab::Trash,
+                ),
+                (
+                    "gpop-transfers",
+                    tr!(gallery::transfers),
+                    CloudGalleryTab::Transfers,
+                ),
             ]
             .into_iter()
             .map(|(id, label, tab)| {
@@ -484,9 +495,9 @@ impl CloudGalleryView {
     ) -> gpui::AnyElement {
         let is_video = media.media_type == "video";
         let type_label = if is_video {
-            tr("视频", "Video")
+            tr!(common::video)
         } else {
-            tr("照片", "Photo")
+            tr!(gallery::photo)
         };
         let display_name = if media.file_name.trim().is_empty() {
             format!("{} · {}", type_label, format_timestamp_ms(media.date_taken))
@@ -585,15 +596,11 @@ impl CloudGalleryView {
                 trap_focus: self.purge_dialog_focus.clone(),
                 cancel_focus: self.purge_cancel_focus.clone(),
                 confirm_focus: self.purge_confirm_focus.clone(),
-                title: tr("永久删除此项目？", "Permanently Delete Item?").into(),
+                title: tr!(gallery::permanently_delete_item).into(),
                 preview: Some(preview),
-                body: tr(
-                    "永久删除后将从小米云相册彻底移除，无法恢复。",
-                    "This item will be permanently removed from Xiaomi Cloud Photos and cannot be recovered.",
-                )
-                .into(),
-                cancel_label: tr("取消", "Cancel").into(),
-                confirm_label: tr("永久删除", "Delete Permanently").into(),
+                body: tr!(gallery::permanent_delete_warning).into(),
+                cancel_label: tr!(common::cancel).into(),
+                confirm_label: tr!(common::delete_permanently).into(),
                 destructive: true,
                 palette,
             },

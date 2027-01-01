@@ -111,10 +111,10 @@ pub(crate) fn render_clipboard_row<T: 'static>(
         (
             "icons/star_filled.svg",
             palette.favorite_star,
-            crate::i18n::tr("取消收藏", "Remove Favorite"),
+            tr!(clipboard::remove_favorite),
         )
     } else {
-        ("icons/star.svg", meta_color, crate::i18n::tr("收藏", "Favorite"))
+        ("icons/star.svg", meta_color, tr!(clipboard::favorite))
     };
     row.debug_selector(|| format!("clipboard-row-{id}"))
         .h(scope.row_height())
@@ -148,7 +148,7 @@ pub(crate) fn render_clipboard_row<T: 'static>(
                         palette,
                     )
                     .debug_selector(|| format!("clipboard-detail-{id}"))
-                    .with_hint(crate::i18n::tr("查看详情", "View Details"), palette)
+                    .with_hint(tr!(clipboard::view_details), palette)
                     .when(single_device, |button| button.size(px(24.0)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .on_click(cx.listener(move |this, _, _, cx| {

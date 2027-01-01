@@ -4,7 +4,6 @@ use super::MiShareView;
 use crate::application_api::{events::Domain, Business, MiShareSendMode, SystemApi};
 use crate::gpui_app::store::Confirmable;
 use crate::gpui_app::views::page::available_owner;
-use crate::i18n::{current_locale, tr, Locale};
 use gpui::{Context, PathPromptOptions};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -52,14 +51,11 @@ impl MiShareView {
                 if dir_count > 0 {
                     let file_count = self.pending_send_files.len();
                     self.show_toast(
-                        match current_locale() {
-                            Locale::ZhCn => {
-                                format!("已忽略 {dir_count} 个文件夹，请点击目标设备发送其余 {file_count} 个文件")
-                            }
-                            Locale::EnUs => format!(
-                                "Ignored {dir_count} folder(s); click a device to send {file_count} file(s)"
-                            ),
-                        },
+                        tr!(
+                            mishare::folders_ignored,
+                            dir_count = dir_count,
+                            file_count = file_count
+                        ),
                         cx,
                     );
                 }
@@ -71,12 +67,9 @@ impl MiShareView {
             if new_valid_files.is_empty() {
                 self.pending_send_files.clear();
                 let message = if dir_count > 0 {
-                    tr(
-                        "小米互传暂不支持直接发送文件夹，请选择文件",
-                        "MiShare does not support sending folders directly. Please select files.",
-                    )
+                    tr!(mishare::folder_not_supported)
                 } else {
-                    tr("未找到可发送的本地文件", "No local files found to send")
+                    tr!(mishare::no_local_files_found_to_send)
                 };
                 self.show_toast(message, cx);
                 cx.notify();
@@ -90,14 +83,11 @@ impl MiShareView {
         self.set_expanded(true, cx);
         if dir_count > 0 {
             self.show_toast(
-                match current_locale() {
-                    Locale::ZhCn => {
-                        format!("已忽略 {dir_count} 个文件夹，请点击目标设备发送其余 {file_count} 个文件")
-                    }
-                    Locale::EnUs => format!(
-                        "Ignored {dir_count} folder(s); click a device to send {file_count} file(s)"
-                    ),
-                },
+                tr!(
+                    mishare::folders_ignored,
+                    dir_count = dir_count,
+                    file_count = file_count
+                ),
                 cx,
             );
         }
@@ -117,7 +107,7 @@ impl MiShareView {
         cx: &mut Context<Self>,
     ) {
         if self.busy_message(cx).is_some() {
-            self.show_toast(tr("正在发起互传，请稍候", "Starting transfer, please wait"), cx);
+            self.show_toast(tr!(mishare::starting_transfer_please_wait), cx);
             return;
         }
         self.direct_prompt = None;
@@ -126,7 +116,7 @@ impl MiShareView {
             files: true,
             directories: false,
             multiple: true,
-            prompt: (mode != MiShareSendMode::Auto).then(|| tr("直连发送", "Send Directly").into()),
+            prompt: (mode != MiShareSendMode::Auto).then(|| tr!(mishare::send_directly).into()),
         });
         if target_override.is_some() {
             self.selected_mishare_device_id = target_override;
@@ -167,15 +157,17 @@ impl MiShareView {
         }
         let profile = self.snapshot(cx).device_profile;
         if available_owner(profile, Business::Send).is_none() {
-            self.show_toast(tr("发送身份未就绪", "The sending identity is not ready."), cx);
+            self.show_toast(tr!(mishare::the_sending_identity_is_not_ready), cx);
             return;
         }
-        if matches!(mode, MiShareSendMode::P2pOnly { .. }) && !super::send_mode::offers_direct(profile) {
-            self.show_toast(tr("当前发送身份仅使用局域网", "The sending identity uses LAN only."), cx);
+        if matches!(mode, MiShareSendMode::P2pOnly { .. })
+            && !super::send_mode::offers_direct(profile)
+        {
+            self.show_toast(tr!(mishare::the_sending_identity_uses_lan_only), cx);
             return;
         }
         if self.busy_message(cx).is_some() {
-            self.show_toast(tr("正在发起互传，请稍候", "Starting transfer, please wait"), cx);
+            self.show_toast(tr!(mishare::starting_transfer_please_wait), cx);
             return;
         }
         let target = match mode {
@@ -186,10 +178,7 @@ impl MiShareView {
         };
         self.mishare_sending_target = target.clone();
         self.set_busy_message(
-            Some(match current_locale() {
-                Locale::ZhCn => format!("正在发送 {} 个文件…", paths.len()),
-                Locale::EnUs => format!("Sending {} file(s)…", paths.len()),
-            }),
+            Some(tr!(mishare::sending_count, paths.len())),
             cx,
         );
         cx.notify();
@@ -209,18 +198,15 @@ impl MiShareView {
                         let count = batch.ids.len();
                         let direct = mode != MiShareSendMode::Auto;
                         this.show_toast(
-                            match (current_locale(), direct) {
-                                (Locale::ZhCn, false) => format!("已发起 {count} 个文件的互传"),
-                                (Locale::ZhCn, true) => format!("已发起 {count} 个文件的直连发送"),
-                                (Locale::EnUs, false) => format!("Started sending {count} file(s)"),
-                                (Locale::EnUs, true) => {
-                                    format!("Started direct transfer of {count} file(s)")
-                                }
+                            if direct {
+                                tr!(mishare::direct_send_started, count)
+                            } else {
+                                tr!(mishare::send_started, count)
                             },
                             cx,
                         );
                     }
-                    Err(error) => this.report_error(tr("发起互传", "Send files"), error, cx),
+                    Err(error) => this.report_error(tr!(mishare::send_files), error, cx),
                 }
                 cx.notify();
             });
@@ -231,10 +217,7 @@ impl MiShareView {
     pub(super) fn open_path(&self, path: &Path, label: &str, cx: &mut Context<Self>) {
         if let Err(err) = SystemApi::open_local_path(path) {
             self.show_toast(
-                match current_locale() {
-                    Locale::ZhCn => format!("打开{label}失败：{err}"),
-                    Locale::EnUs => format!("Failed to open {label}: {err}"),
-                },
+                tr!(mishare::open_failed, label = label, err = err),
                 cx,
             );
         }
@@ -259,18 +242,18 @@ impl MiShareView {
             let api = client.transfer();
             let (done_msg, fail_prefix, result) = match action {
                 ClearHistory => (
-                    tr("已清空互传记录", "Transfer history cleared"),
-                    tr("清空互传记录", "Clear transfer history"),
+                    tr!(mishare::transfer_history_cleared),
+                    tr!(mishare::clear_mishare_history),
                     api.clear().await,
                 ),
                 Cancel(id) => (
-                    tr("已取消互传任务", "Transfer cancelled"),
-                    tr("取消互传任务", "Cancel transfer"),
+                    tr!(mishare::transfer_cancelled),
+                    tr!(mishare::cancel_task),
                     api.cancel(id).await,
                 ),
                 Remove(id) => (
-                    tr("已删除互传记录", "Transfer removed"),
-                    tr("删除互传记录", "Remove transfer"),
+                    tr!(mishare::transfer_removed),
+                    tr!(mishare::remove_transfer),
                     api.remove(id).await,
                 ),
             };
@@ -284,10 +267,7 @@ impl MiShareView {
                     Err(err) => {
                         this.refresh_now(Domain::Transfer, cx);
                         this.show_toast(
-                            match current_locale() {
-                                Locale::ZhCn => format!("{fail_prefix}失败：{err}"),
-                                Locale::EnUs => format!("{fail_prefix} failed: {err}"),
-                            },
+                            tr!(mishare::action_failed, fail_prefix = fail_prefix, err = err),
                             cx,
                         );
                     }

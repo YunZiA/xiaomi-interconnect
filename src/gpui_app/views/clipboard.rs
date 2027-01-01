@@ -28,7 +28,6 @@ use crate::gpui_app::text_input::{TextInput, TextInputEvent};
 use crate::gpui_app::views::page::{impl_page_services, PageEvent, WorkspacePage};
 use crate::gpui_app::views::page_layout::PageLayout;
 use crate::gpui_app::workspace::SidebarNavItem;
-use crate::i18n::{current_locale, tr, Locale};
 use gpui::{App, Entity, Focusable, Render, Window};
 
 mod actions;
@@ -48,7 +47,7 @@ impl_page_services!(ClipboardView);
 impl ClipboardView {
     pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
         let search_input = cx.new(|cx| {
-            TextInput::new_localized(cx, || tr("搜索剪贴板…", "Search clipboard…"), false)
+            TextInput::new_localized(cx, || tr!(clipboard::search_clipboard), false)
                 .with_tab_index(10)
         });
         let item_detail_text_input = cx.new(|cx| {
@@ -176,7 +175,7 @@ impl WorkspacePage for ClipboardView {
     }
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh_now(Domain::Clipboard, cx);
-        self.show_toast(tr("正在刷新状态", "Refreshing…"), cx);
+        self.show_toast(tr!(common::refreshing), cx);
     }
 }
 impl Render for ClipboardView {
@@ -250,9 +249,9 @@ impl ClipboardView {
                         PageLayout::actions()
                             .child({
                                 let sort_hint = if sort_asc {
-                                    tr("切换为最新记录优先", "Sort newest first")
+                                    tr!(clipboard::sort_newest_first)
                                 } else {
-                                    tr("切换为最早记录优先", "Sort oldest first")
+                                    tr!(clipboard::sort_oldest_first)
                                 };
                                 let sort = ui_icon_button(
                                     "clipboard-sort-header",
@@ -274,9 +273,9 @@ impl ClipboardView {
                                         reset_scroll("clipboard-virtual-list");
                                         this.show_toast(
                                             if this.clipboard_sort_asc {
-                                                tr("已切换为最早记录优先", "Sorted oldest first")
+                                                tr!(clipboard::sorted_oldest_first)
                                             } else {
-                                                tr("已切换为最新记录优先", "Sorted newest first")
+                                                tr!(clipboard::sorted_newest_first)
                                             },
                                             cx,
                                         );
@@ -297,7 +296,7 @@ impl ClipboardView {
                                 row.child(
                                     ui_clear_history_button_with_scope(
                                         "bottom-clear-rose-btn",
-                                        tr("清空剪贴板历史", "Clear clipboard history"),
+                                        tr!(clipboard::clear_clipboard_history),
                                         confirm_label,
                                         clear_confirming,
                                         palette,
@@ -329,9 +328,9 @@ impl ClipboardView {
                     .child(PageLayout::empty_state(
                         SidebarNavItem::Clipboard,
                         if !self.search_query.is_empty() {
-                            tr("没有匹配的剪贴板记录", "No matching clipboard items")
+                            tr!(clipboard::no_matching_clipboard_items)
                         } else {
-                            tr("暂无剪贴板记录", "No clipboard history")
+                            tr!(common::no_clipboard_history)
                         },
                         "",
                         palette,
@@ -443,9 +442,9 @@ impl ClipboardView {
                                     ui_button(
                                         "detail-fav-btn",
                                         if is_fav {
-                                            tr("已收藏", "Favorited")
+                                            tr!(clipboard::favorited)
                                         } else {
-                                            tr("收藏", "Favorite")
+                                            tr!(clipboard::favorite)
                                         },
                                         if is_fav {
                                             ButtonVariant::AccentTint
@@ -465,7 +464,7 @@ impl ClipboardView {
                                     row.child(
                                         ui_button(
                                             "detail-open-dir-btn",
-                                            tr("所在目录", "Show in Folder"),
+                                            tr!(clipboard::show_in_folder),
                                             ButtonVariant::Subtle,
                                             ButtonSize::Sm,
                                             palette,
@@ -476,16 +475,7 @@ impl ClipboardView {
                                                     SystemApi::open_local_path(&dir_path)
                                                 {
                                                     this.show_toast(
-                                                        match current_locale() {
-                                                            Locale::ZhCn => {
-                                                                format!("打开目录失败：{err}")
-                                                            }
-                                                            Locale::EnUs => {
-                                                                format!(
-                                                                    "Failed to open folder: {err}"
-                                                                )
-                                                            }
-                                                        },
+                                                        tr!(common::open_folder_failed, err),
                                                         cx,
                                                     );
                                                 }
@@ -496,7 +486,7 @@ impl ClipboardView {
                                 .child(
                                     ui_button(
                                         "detail-copy-btn",
-                                        tr("复制", "Copy"),
+                                        tr!(common::copy),
                                         ButtonVariant::Primary,
                                         ButtonSize::Sm,
                                         palette,
@@ -511,9 +501,9 @@ impl ClipboardView {
                                     ui_button(
                                         "detail-del-btn",
                                         if del_confirming {
-                                            tr("确认删除", "Confirm Delete")
+                                            tr!(common::confirm_delete)
                                         } else {
-                                            tr("删除", "Delete")
+                                            tr!(common::delete)
                                         },
                                         ButtonVariant::DangerTint,
                                         ButtonSize::Sm,
@@ -539,10 +529,7 @@ impl ClipboardView {
                             .bg(palette.warning_bg)
                             .text_size(px(FONT_BODY_SM))
                             .text_color(palette.warning)
-                            .child(tr(
-                                "本地缓存文件已被系统清理或移动，当前仅保留原始路径记录。",
-                                "The cached local file was moved or removed; only the original path remains.",
-                            )),
+                            .child(tr!(clipboard::cached_file_missing)),
                     )
                 })
                 .child(if item.is_image() && exists {
@@ -585,10 +572,9 @@ impl ClipboardView {
 
 /// 按是否存在收藏项生成明确标注清空范围与条数的确认文案。
 fn clipboard_clear_confirm_label(clearable_count: usize, has_favorites: bool) -> String {
-    match (current_locale(), has_favorites) {
-        (Locale::ZhCn, true) => format!("确认清空 {clearable_count} 条非收藏"),
-        (Locale::EnUs, true) => format!("Clear {clearable_count} (Keep Favorites)"),
-        (Locale::ZhCn, false) => format!("确认清空全部 {clearable_count} 条"),
-        (Locale::EnUs, false) => format!("Clear All {clearable_count} Items"),
+    if has_favorites {
+        tr!(clipboard::clear_unstarred, clearable_count)
+    } else {
+        tr!(clipboard::clear_all, clearable_count)
     }
 }

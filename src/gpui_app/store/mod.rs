@@ -165,10 +165,7 @@ impl ViewServices {
                 self.show_toast(error.to_string(), cx);
             }
             _ => self.show_toast(
-                match crate::i18n::current_locale() {
-                    crate::i18n::Locale::ZhCn => format!("{action}失败：{error}"),
-                    crate::i18n::Locale::EnUs => format!("{action} failed: {error}"),
-                },
+                tr!(cloud::action_failed, action = action, error = error),
                 cx,
             ),
         }

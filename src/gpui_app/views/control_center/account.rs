@@ -36,11 +36,11 @@ impl ControlCenterModal {
 
     fn profile(snapshot: &AppSnapshot, palette: ThemePalette, scale_factor: f32) -> gpui::Div {
         let display_name = if !snapshot.logged_in {
-            crate::i18n::tr("未登录小米账号", "Not Signed In").to_owned()
+            tr!(account::not_signed_in).to_owned()
         } else if !snapshot.account_nickname.is_empty() {
             snapshot.account_nickname.clone()
         } else {
-            crate::i18n::tr("小米账号（已连接）", "Xiaomi Account (Connected)").to_owned()
+            tr!(account::xiaomi_account_connected).to_owned()
         };
 
         div()
@@ -80,22 +80,11 @@ impl ControlCenterModal {
                             .line_height(px(18.))
                             .text_color(palette.text_secondary)
                             .child(if !snapshot.logged_in {
-                                crate::i18n::tr(
-                                    "登录后自动发现同账号小米设备",
-                                    "Sign in to discover Xiaomi devices on the same account",
-                                )
-                                .to_owned()
+                                tr!(account::sign_in_hint).to_owned()
                             } else if snapshot.account_user_id.is_empty() {
-                                crate::i18n::tr("已登录", "Signed In").into()
+                                tr!(account::signed_in).into()
                             } else {
-                                match crate::i18n::current_locale() {
-                                    crate::i18n::Locale::ZhCn => {
-                                        format!("小米 ID {}", snapshot.account_user_id)
-                                    }
-                                    crate::i18n::Locale::EnUs => {
-                                        format!("Xiaomi ID {}", snapshot.account_user_id)
-                                    }
-                                }
+                                tr!(account::xiaomi_id, snapshot.account_user_id)
                             }),
                     ),
             )
@@ -129,8 +118,8 @@ impl ControlCenterModal {
         if self.snapshot(cx).logged_in {
             card_action_button(
                 "ctrl-logout-btn",
-                crate::i18n::tr("退出登录", "Sign Out"),
-                crate::i18n::tr("确认退出", "Confirm Sign Out"),
+                tr!(account::sign_out),
+                tr!(account::confirm_sign_out),
                 logout_confirming,
                 palette,
             )
@@ -143,7 +132,7 @@ impl ControlCenterModal {
                     return;
                 }
                 this.set_busy_message(
-                    Some(crate::i18n::tr("正在退出小米账号…", "Signing out…").into()),
+                    Some(tr!(account::signing_out).into()),
                     cx,
                 );
                 cx.notify();
@@ -155,18 +144,11 @@ impl ControlCenterModal {
                         this.align_account(cx);
                         match result {
                             Ok(()) => this.show_toast(
-                                crate::i18n::tr("已退出小米账号", "Signed out of Xiaomi Account"),
+                                tr!(account::signed_out_of_xiaomi_account),
                                 cx,
                             ),
                             Err(err) => {
-                                let msg = match crate::i18n::current_locale() {
-                                    crate::i18n::Locale::ZhCn => {
-                                        format!("退出小米账号失败：{err}")
-                                    }
-                                    crate::i18n::Locale::EnUs => {
-                                        format!("Failed to sign out: {err}")
-                                    }
-                                };
+                                let msg = tr!(account::sign_out_failed, err);
                                 this.show_toast(msg, cx);
                             }
                         }
@@ -178,7 +160,7 @@ impl ControlCenterModal {
         } else {
             ui_button(
                 "ctrl-login-btn",
-                crate::i18n::tr("立即登录", "Sign In"),
+                tr!(account::sign_in),
                 ButtonVariant::Primary,
                 ButtonSize::Xl,
                 palette,
@@ -203,7 +185,7 @@ impl ControlCenterModal {
     ) -> impl IntoElement {
         let device_id = self.snapshot(cx).device_id.clone();
         let id_row = Self::device_row(
-            crate::i18n::tr("设备标识", "Device ID"),
+            tr!(account::device_id),
             "settings-device-id-label",
             palette,
         )
@@ -229,7 +211,7 @@ impl ControlCenterModal {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.copy_text_with_toast(
                             device_id.clone(),
-                            crate::i18n::tr("已复制本机设备标识", "Device ID copied"),
+                            tr!(account::device_id_copied),
                             cx,
                         );
                     }))
@@ -239,7 +221,7 @@ impl ControlCenterModal {
             .flex()
             .flex_col()
             .child(ui_section_label(
-                crate::i18n::tr("本机信息", "This Device"),
+                tr!(account::this_device),
                 palette,
             ))
             .child(
@@ -327,20 +309,12 @@ impl ControlCenterModal {
                                 .update(cx, |input, cx| input.set_text_silent(name, cx));
                         }
                         this.show_toast(
-                            crate::i18n::tr(
-                                "本机名称已保存，设备广播将自动更新",
-                                "Device name saved; discovery broadcast will update automatically",
-                            ),
+                            tr!(account::device_name_saved),
                             cx,
                         );
                     }
                     Err(error) => {
-                        let msg = match crate::i18n::current_locale() {
-                            crate::i18n::Locale::ZhCn => format!("保存本机名称失败：{error}"),
-                            crate::i18n::Locale::EnUs => {
-                                format!("Failed to save device name: {error}")
-                            }
-                        };
+                        let msg = tr!(account::save_name_failed, error);
                         this.show_toast(msg, cx);
                     }
                 }

@@ -69,7 +69,8 @@ xiaomi-interconnect/
 │   ├── paths.rs                        # Data directory and platform path resolution
 │   ├── daemon/                         # Background daemon, single-instance lock, native tray, and child supervision
 │   ├── ipc/                            # Local IPC server/client and subscription bridge
-│   ├── i18n/                           # System locale detection, language preference, and EN/ZH strings
+│   ├── i18n/                           # System locale detection, language preference, and message lookup
+│   │   ├── locales/                    # zh-CN.toml and en-US.toml, checked by localnx at compile time
 │   ├── gpui_app/                       # Desktop frontend (standalone --ui / confirm GPUI child processes)
 │   │   ├── mod.rs                      # UI child entry, build consistency check, and macOS Dock policy
 │   │   ├── workspace.rs / workspace/   # Main workspace state machine, view routing, and shortcuts

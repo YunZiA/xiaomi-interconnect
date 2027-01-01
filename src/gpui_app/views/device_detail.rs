@@ -9,7 +9,6 @@ use crate::gpui_app::components::{
 };
 use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::page_layout::PageLayout;
-use crate::i18n::tr;
 
 #[path = "device_detail/info.rs"]
 mod info;
@@ -73,10 +72,7 @@ impl InterconnectView {
                 .justify_center()
                 .text_size(px(FONT_BODY_COMPACT))
                 .text_color(palette.text_secondary)
-                .child(tr(
-                    "暂时找不到这台设备，请返回设备互联重新发现",
-                    "This device could not be found. Return to Interconnect to rediscover it.",
-                ))
+                .child(tr!(device_detail::device_missing))
                 .into_any_element();
         };
         let device_id = device.id.as_str();

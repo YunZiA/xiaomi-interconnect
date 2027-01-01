@@ -11,7 +11,6 @@ use crate::gpui_app::components::{
 use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::page::{available_owner, PageEvent};
 use crate::gpui_app::workspace::ControlTab;
-use crate::i18n::{current_locale, tr, Locale};
 use gpui::{
     div, prelude::*, px, svg, Context, Div, ExternalPaths, FontWeight, Role, StyleRefinement,
 };
@@ -29,11 +28,8 @@ impl MiShareView {
         let sender = available_owner(profile, Business::Send);
         if snapshot.cross_device_flow_enabled && sender.is_none() {
             return ui_empty_device_card(
-                tr("发送身份未就绪", "Sender Not Ready"),
-                tr(
-                    "请在设备互联设置中检查发送文件的身份和证书",
-                    "Check the sending identity and certificate in Interconnect settings.",
-                ),
+                tr!(mishare::sender_not_ready),
+                tr!(mishare::send_identity_hint),
                 palette,
             ).debug_selector(|| "mishare-sender-unavailable".into());
         }
@@ -41,14 +37,14 @@ impl MiShareView {
         if visible.is_empty() {
             if !snapshot.cross_device_flow_enabled {
                 return ui_empty_device_card(
-                    tr("跨设备流转已关闭", "Cross-Device Flow Is Off"),
-                    tr("开启后即可发现附近设备", "Turn on to discover nearby devices"),
+                    tr!(mishare::cross_device_flow_is_off),
+                    tr!(mishare::turn_on_to_discover_nearby_devices),
                     palette,
                 )
                 .child(
                     ui_button(
                         "mishare-enable-flow",
-                        tr("前往设置", "Settings"),
+                        tr!(mishare::settings),
                         ButtonVariant::Subtle,
                         ButtonSize::Sm,
                         palette,
@@ -63,23 +59,14 @@ impl MiShareView {
                 );
             }
             let hint = if sender != Some(profile.mode) || profile.mode == DeviceMode::OtherPc {
-                tr(
-                    "请确认两台设备登录同一小米账号并连接同一局域网",
-                    "Use the same Xiaomi Account and local network on both devices.",
-                )
+                tr!(mishare::check_network_hint)
             } else if snapshot.devices.is_empty() {
-                tr(
-                    "请确认设备已开启 Wi-Fi 和蓝牙",
-                    "Make sure Wi-Fi and Bluetooth are enabled on your devices",
-                )
+                tr!(mishare::check_radios_hint)
             } else {
-                tr(
-                    "当前发现的设备不支持文件互传",
-                    "Discovered devices do not support MiShare",
-                )
+                tr!(mishare::unsupported_devices)
             };
             return ui_empty_device_card(
-                tr("未发现可投送设备", "No Available Devices"),
+                tr!(mishare::no_available_devices),
                 hint,
                 palette,
             );
@@ -101,20 +88,15 @@ impl MiShareView {
             let dev_name = device.display_name();
             card.id(("mishare-target", idx))
                 .role(Role::Button)
-                .aria_label(match (current_locale(), direct) {
-                    (Locale::ZhCn, true) => format!("直连发送文件到{dev_name}，可能暂时断网"),
-                    (Locale::EnUs, true) => {
-                        format!("Send files directly to {dev_name}. Wi-Fi may disconnect temporarily.")
-                    }
-                    (Locale::ZhCn, false) => format!("发送文件到{dev_name}"),
-                    (Locale::EnUs, false) => format!("Send files to {dev_name}"),
+                .aria_label(if direct {
+                    tr!(mishare::send_direct_to, dev_name)
+                } else {
+                    tr!(mishare::send_to_device, dev_name)
                 })
                 // 离线设备不可投送：保持默认光标且不挂载点击和拖放回调。
                 .when(!connected, |card| {
-                    card.cursor_default().aria_description(tr(
-                        "设备未连接，暂不可发送",
-                        "Device disconnected",
-                    ))
+                    card.cursor_default()
+                        .aria_description(tr!(mishare::device_disconnected))
                 })
                 .when(connected, |card| {
                     card.drag_over::<ExternalPaths>(move |style, _, _, _| {
@@ -203,9 +185,9 @@ impl MiShareView {
                             .text_color(palette.text_secondary),
                     )
                     .child(if direct {
-                        tr("将文件拖到设备上直连发送", "Drop files onto a device to send directly")
+                        tr!(mishare::drag_direct_hint)
                     } else {
-                        tr("将文件拖到设备上发送", "Drop files onto a device to send")
+                        tr!(mishare::drop_files_onto_a_device_to_send)
                     }),
             )
             .child(grid)
@@ -278,10 +260,10 @@ fn send_button(
                 }),
         )
         .child(if pending {
-            tr("发送中…", "Sending…")
+            tr!(mishare::sending)
         } else if direct {
-            tr("直连发送", "Send Directly")
+            tr!(mishare::send_directly)
         } else {
-            tr("发送", "Send")
+            tr!(mishare::send)
         })
 }

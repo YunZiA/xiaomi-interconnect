@@ -5,7 +5,6 @@ use crate::gpui_app::{
     components::{tokens::FONT_CAPTION, ui_button, ButtonSize, ButtonVariant},
     store::Confirmable,
 };
-use crate::i18n::tr;
 use gpui::{div, prelude::*, px, Context, Div};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -57,17 +56,14 @@ impl ControlCenterModal {
                 if matches!(current.pc_credentials, IdentityCredentials::Ready | IdentityCredentials::Present) {
                     return true;
                 }
-                self.show_toast(tr(
-                    "请先将小米电脑设为主身份并完成认证",
-                    "Select Xiaomi PC as primary and verify it first.",
-                ), cx);
+                self.show_toast(tr!(identity::primary_pc_required), cx);
                 return false;
             }
             DeviceMode::XiaomiPc | DeviceMode::XiaomiPad => return true,
         };
         match identity.status(current) {
             IdentityCredentials::SignedOut => {
-                self.show_toast(tr("请先登录小米账号", "Sign in to your Xiaomi Account first"), cx);
+                self.show_toast(tr!(identity::sign_in_to_your_xiaomi_account_first), cx);
             }
             IdentityCredentials::Missing => {
                 let key = identity.key(self.client.account().generation(), slot);
@@ -76,10 +72,7 @@ impl ControlCenterModal {
                 }
             }
             IdentityCredentials::Invalid => {
-                self.show_toast(tr(
-                    "独立证书或设备档案无效，请检查当前账号的身份配置",
-                    "Check this account’s device profile and certificate.",
-                ), cx);
+                self.show_toast(tr!(identity::check_profile), cx);
             }
             IdentityCredentials::Present | IdentityCredentials::Ready => return true,
         }
@@ -115,26 +108,20 @@ impl ControlCenterModal {
         let confirming = self.confirm.is_confirming(&key);
         let (id, selector, description) = match identity {
             Enrolment::MacBook => ("ctrl-enrol-macbook", "settings-enrol-macbook", if confirming {
-                tr(
-                    "将用当前账号向小米申请新的 MacBook 证书，保留电脑证书。",
-                    "Request a new MacBook certificate from Xiaomi and keep your PC certificate.",
-                )
+                tr!(identity::request_macbook_confirm)
             } else {
-                tr("首次使用 MacBook 需单独申请证书。", "MacBook requires a separate certificate.")
+                tr!(identity::macbook_needs_certificate)
             }),
             Enrolment::OtherPc => ("ctrl-enrol-other-pc", "settings-enrol-other-pc", if confirming {
-                tr(
-                    "将用当前账号向小米申请「其他电脑」证书。保留当前身份和局域网接收设置。",
-                    "Request an Other PC certificate from Xiaomi. Your identity and LAN receiver settings will stay unchanged.",
-                )
+                tr!(identity::request_other_pc_confirm)
             } else {
-                tr("当前账号缺少「其他电脑」证书。", "This account needs an Other PC certificate.")
+                tr!(identity::other_pc_needs_certificate)
             }),
         };
         let label = if confirming {
-            tr("确认向小米申请", "Confirm Request")
+            tr!(identity::confirm_request)
         } else {
-            tr("申请独立证书", "Request Certificate")
+            tr!(identity::request_certificate)
         };
         Some(div().w_full().flex().items_center().justify_between().gap_2().py_1()
             .child(div().flex_1().min_w_0().text_size(px(FONT_CAPTION))
@@ -156,7 +143,7 @@ impl ControlCenterModal {
                     {
                         return;
                     }
-                    view.show_toast(tr("正在申请设备证书", "Requesting device certificate"), cx);
+                    view.show_toast(tr!(identity::requesting_device_certificate), cx);
                     view.update_setting(
                         |_| {},
                         move |client| async move {
@@ -166,10 +153,10 @@ impl ControlCenterModal {
                             }
                         },
                         Some(match identity {
-                            Enrolment::MacBook => tr("MacBook 独立证书已就绪", "MacBook certificate is ready"),
-                            Enrolment::OtherPc => tr("其他电脑证书已就绪", "Other PC certificate is ready"),
+                            Enrolment::MacBook => tr!(identity::macbook_certificate_is_ready),
+                            Enrolment::OtherPc => tr!(identity::other_pc_certificate_is_ready),
                         }),
-                        tr("申请独立证书失败", "Failed to request certificate"),
+                        tr!(identity::failed_to_request_certificate),
                         cx,
                     );
                 }))))

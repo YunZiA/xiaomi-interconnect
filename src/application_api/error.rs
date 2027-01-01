@@ -246,14 +246,8 @@ impl std::fmt::Display for AppError {
                     "当前设备身份前置条件未满足，请检查账号登录状态与证书档案" => {
                         errors::err_identity_precondition_failed()
                     }
-                    "暂不支持编辑带子笔记的加密记录，原件未修改" => crate::i18n::tr(
-                        "暂不支持编辑带子笔记的加密记录，原件未修改",
-                        "Encrypted notes with subnotes cannot be edited yet. The original is unchanged.",
-                    ),
-                    "暂不支持改写复合加密待办的正文，仍可切换完成状态" => crate::i18n::tr(
-                        "暂不支持改写复合加密待办的正文，仍可切换完成状态",
-                        "You can change the completion status of this encrypted task, but cannot edit its text.",
-                    ),
+                    "暂不支持编辑带子笔记的加密记录，原件未修改" => tr!(errors::encrypted_subnote_read_only),
+                    "暂不支持改写复合加密待办的正文，仍可切换完成状态" => tr!(errors::encrypted_task_read_only),
                     other => other,
                 };
                 f.write_str(localized)

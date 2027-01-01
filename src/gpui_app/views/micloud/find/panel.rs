@@ -13,7 +13,6 @@ use crate::gpui_app::components::{
 use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::page_layout::PageLayout;
 use crate::gpui_app::workspace::SidebarNavItem;
-use crate::i18n::{current_locale, tr, Locale};
 
 fn device_icon(dev: &CloudFindDeviceView, side: f32, cx: &App) -> impl IntoElement {
     let kind = DeviceKind::from_label(&dev.device_type);
@@ -33,19 +32,22 @@ impl CloudFindView {
     ) -> Div {
         let syncing = self.cloud_syncing(cx);
         let status = if syncing {
-            tr("同步中…", "Syncing…").into()
+            tr!(common::syncing).into()
         } else if count == 0 {
-            tr("暂无设备", "No devices").into()
+            tr!(find_device::no_devices).into()
         } else {
-            match current_locale() {
-                Locale::ZhCn => format!("{count} 台"),
-                Locale::EnUs => count.to_string(),
-            }
+            tr!(common::device_count, count)
         };
         let (chevron, toggle_label) = if self.panel_collapsed {
-            ("icons/chevron_down.svg", tr("展开设备面板", "Expand device panel"))
+            (
+                "icons/chevron_down.svg",
+                tr!(find_device::expand_device_panel),
+            )
         } else {
-            ("icons/chevron_up.svg", tr("收起设备面板", "Collapse device panel"))
+            (
+                "icons/chevron_up.svg",
+                tr!(find_device::collapse_device_panel),
+            )
         };
         // 只让标题和状态响应窗口拖动，地图上沿仍可平移或双击缩放。
         div()
@@ -103,7 +105,7 @@ impl CloudFindView {
                             palette,
                         )
                         .debug_selector(|| "find-sync".into())
-                        .with_hint(tr("刷新设备列表", "Refresh devices"), palette)
+                        .with_hint(tr!(find_device::refresh_devices), palette)
                         .rounded_full()
                         .on_click(cx.listener(|this, _, _, cx| this.sync_cloud_all(cx))),
                     ),
@@ -193,16 +195,13 @@ impl CloudFindView {
         cx: &Context<Self>,
     ) -> Div {
         let mut meta = vec![if dev.online {
-            tr("在线", "Online").to_owned()
+            tr!(find_device::online).to_owned()
         } else {
-            tr("离线", "Offline").to_owned()
+            tr!(find_device::offline).to_owned()
         }];
         if let Some(level) = dev.battery_level {
             meta.push(if dev.battery_charging {
-                match current_locale() {
-                    Locale::ZhCn => format!("{level}% 充电中"),
-                    Locale::EnUs => format!("{level}% Charging"),
-                }
+                tr!(find_device::charging, level)
             } else {
                 format!("{level}%")
             });
@@ -284,21 +283,25 @@ impl CloudFindView {
                             .text_color(palette.text_secondary)
                             .children(updated_at),
                     )
-                    .child(link("find-card-copy-btn", tr("复制", "Copy")).on_click(cx.listener(
-                        move |this, _, _, cx| {
-                            this.services.copy_text_with_toast(
-                                copy_str.clone(),
-                                tr("已复制设备位置信息", "Device location copied"),
-                                cx,
-                            );
-                        },
-                    )))
-                    .when_some(map_url, |row, url| {
-                        row.child(link("find-card-open-map-btn", tr("打开地图", "Open Map")).on_click(
-                            move |_, _, _| {
-                                SystemApi::open_external_url(&url);
+                    .child(
+                        link("find-card-copy-btn", tr!(common::copy)).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.services.copy_text_with_toast(
+                                    copy_str.clone(),
+                                    tr!(find_device::device_location_copied),
+                                    cx,
+                                );
                             },
-                        ))
+                        )),
+                    )
+                    .when_some(map_url, |row, url| {
+                        row.child(
+                            link("find-card-open-map-btn", tr!(find_device::open_map)).on_click(
+                                move |_, _, _| {
+                                    SystemApi::open_external_url(&url);
+                                },
+                            ),
+                        )
                     }),
             )
             .child(self.command_buttons(dev, palette, cx))
@@ -324,12 +327,12 @@ impl CloudFindView {
             .flex()
             .gap_2()
             .child(
-                button("find-card-ring-btn", tr("播放声音", "Play Sound"), ButtonVariant::Primary)
+                button("find-card-ring-btn", tr!(find_device::play_sound), ButtonVariant::Primary)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.trigger_cloud_find_command(
                             ring.clone(),
                             FindCommand::Ring,
-                            tr("播放声音", "Play Sound"),
+                            tr!(find_device::play_sound),
                             cx,
                         );
                     })),
@@ -337,12 +340,12 @@ impl CloudFindView {
             .when(dev.can_stop_ring, |row| {
                 let stop = dev.clone();
                 row.child(
-                    button("find-card-stop-ring-btn", tr("停止", "Stop"), ButtonVariant::Subtle)
+                    button("find-card-stop-ring-btn", tr!(find_device::stop), ButtonVariant::Subtle)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.trigger_cloud_find_command(
                                 stop.clone(),
                                 FindCommand::StopRing,
-                                tr("停止响铃", "Stop Ring"),
+                                tr!(common::stop_ring),
                                 cx,
                             );
                         })),
@@ -351,7 +354,7 @@ impl CloudFindView {
             .child(
                 button(
                     "find-card-locate-btn",
-                    tr("刷新位置", "Refresh"),
+                    tr!(find_device::refresh),
                     ButtonVariant::AccentTint,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {

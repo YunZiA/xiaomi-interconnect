@@ -8,7 +8,6 @@ use crate::gpui_app::components::{
     ui_button, ui_icon_button, ButtonSize, ButtonVariant, FocusableControlExt, IconButtonExt,
 };
 use crate::gpui_app::theme::ThemePalette;
-use crate::i18n::tr;
 
 impl LoginView {
     pub(super) fn render_qr(
@@ -22,11 +21,11 @@ impl LoginView {
             QrUiState::Ready { image } => (Some(image), None),
             QrUiState::Expired { image } => (
                 image.as_ref(),
-                Some((tr("二维码已过期", "QR code expired"), palette.warning)),
+                Some((tr!(login::qr_code_expired), palette.warning)),
             ),
             QrUiState::Cancelled { image } => (
                 image.as_ref(),
-                Some((tr("扫码已取消", "QR sign-in cancelled"), palette.text_secondary)),
+                Some((tr!(login::qr_sign_in_cancelled), palette.text_secondary)),
             ),
             QrUiState::Failed { image, message } => {
                 (image.as_ref(), Some((message.as_str(), palette.danger)))
@@ -89,7 +88,7 @@ impl LoginView {
                             let weak = cx.weak_entity();
                             ui_button(
                                 "qr-overlay-refresh-btn",
-                                tr("刷新", "Refresh"),
+                                tr!(common::refresh),
                                 ButtonVariant::Primary,
                                 ButtonSize::Lg,
                                 palette,
@@ -115,7 +114,7 @@ impl LoginView {
                     div()
                         .text_size(px(FONT_CAPTION))
                         .text_color(palette.login_subtle)
-                        .child(tr("加载中…", "Loading…")),
+                        .child(tr!(login::loading)),
                 )
             });
 
@@ -136,7 +135,7 @@ impl LoginView {
                 .child(message.to_string())
         } else if image.is_some() {
             let weak = cx.weak_entity();
-            hint.child(tr("小米手机扫码", "Scan with your Xiaomi phone"))
+            hint.child(tr!(login::scan_with_your_xiaomi_phone))
                 .child(
                     ui_icon_button(
                         "qr-refresh-btn",
@@ -144,7 +143,7 @@ impl LoginView {
                         palette.text_muted,
                         palette,
                     )
-                    .with_hint(tr("刷新二维码", "Refresh QR code"), palette)
+                    .with_hint(tr!(login::refresh_qr_code), palette)
                     .debug_selector(|| "qr-refresh-btn".into())
                     .rounded_full()
                     .focusable_control(

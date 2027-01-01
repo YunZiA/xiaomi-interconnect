@@ -1,7 +1,6 @@
 //! 远程目录查询与文件操作的异步任务。
 
 use super::*;
-use crate::i18n::{current_locale, tr, Locale};
 
 impl RemoteFilesView {
     pub(crate) fn select_remote_file_device(&mut self, device_id: String, cx: &mut Context<Self>) {
@@ -99,7 +98,7 @@ impl RemoteFilesView {
     pub(crate) fn connect_remote_file_device(&mut self, device_id: String, cx: &mut Context<Self>) {
         if device_id.trim().is_empty() {
             self.show_toast(
-                tr("暂无支持远程文件的设备", "No devices support remote files"),
+                tr!(remote_files::no_devices_support_remote_files),
                 cx,
             );
             return;
@@ -115,10 +114,7 @@ impl RemoteFilesView {
         let generation = self.begin_request(cx);
         let account_generation = self.runtime.read(cx).account_generation();
         self.show_toast(
-            tr(
-                "正在连接手机文件服务并同步目录索引…",
-                "Connecting to phone file service and syncing index…",
-            ),
+            tr!(remote_files::connecting_index),
             cx,
         );
         cx.spawn(async move |this, cx| {
@@ -170,15 +166,12 @@ impl RemoteFilesView {
                             .find(|s| s.device_id.eq_ignore_ascii_case(&device_id));
                         if target_state.is_some_and(|s| s.auth_status == "waiting_phone_confirm") {
                             this.show_toast(
-                                tr(
-                                    "请在手机上确认文件访问请求",
-                                    "Please confirm the file access request on your phone",
-                                ),
+                                tr!(remote_files::confirm_access),
                                 cx,
                             );
                         } else {
                             this.report_error(
-                                tr("连接远程文件", "Connect remote files"),
+                                tr!(remote_files::connect_remote_files),
                                 error,
                                 cx,
                             );
@@ -474,12 +467,9 @@ impl RemoteFilesView {
                     return;
                 }
                 match res {
-                    Ok(()) => this.show_toast(tr("已删除远程条目", "Remote item deleted"), cx),
+                    Ok(()) => this.show_toast(tr!(remote_files::remote_item_deleted), cx),
                     Err(e) => this.show_toast(
-                        match current_locale() {
-                            Locale::ZhCn => format!("删除失败：{e}"),
-                            Locale::EnUs => format!("Delete failed: {e}"),
-                        },
+                        tr!(remote_files::delete_failed, e),
                         cx,
                     ),
                 }
@@ -497,7 +487,7 @@ impl RemoteFilesView {
     ) {
         let client = self.client.clone();
         self.show_toast(
-            tr("正在从手机拉取文件…", "Downloading file from phone…"),
+            tr!(remote_files::downloading_file_from_phone),
             cx,
         );
         let revision = Arc::downgrade(&self.remote_revision);
@@ -518,19 +508,13 @@ impl RemoteFilesView {
                 match res {
                     Ok(saved) => {
                         this.show_toast(
-                            match current_locale() {
-                                Locale::ZhCn => format!("已下载至 {}", saved.display()),
-                                Locale::EnUs => format!("Downloaded to {}", saved.display()),
-                            },
+                            tr!(remote_files::downloaded, saved.display()),
                             cx,
                         );
                     }
                     Err(e) => {
                         this.show_toast(
-                            match current_locale() {
-                                Locale::ZhCn => format!("下载失败：{e}"),
-                                Locale::EnUs => format!("Download failed: {e}"),
-                            },
+                            tr!(remote_files::download_failed, e),
                             cx,
                         );
                     }
@@ -570,10 +554,11 @@ impl RemoteFilesView {
         if failures.is_empty() {
             self.last_upload_report = None;
             self.show_toast(
-                match current_locale() {
-                    Locale::ZhCn => format!("已上传 {succeeded} 个文件至 {remote_dir}"),
-                    Locale::EnUs => format!("Uploaded {succeeded} file(s) to {remote_dir}"),
-                },
+                tr!(
+                    remote_files::uploaded,
+                    succeeded = succeeded,
+                    remote_dir = remote_dir
+                ),
                 cx,
             );
         } else {
@@ -591,22 +576,21 @@ impl RemoteFilesView {
             });
             if succeeded == 0 {
                 self.show_toast(
-                    match current_locale() {
-                        Locale::ZhCn => format!("上传失败（共 {failed} 个文件）：{first_reason}"),
-                        Locale::EnUs => format!("Upload failed ({failed} file(s)): {first_reason}"),
-                    },
+                    tr!(
+                        remote_files::upload_failed,
+                        failed = failed,
+                        first_reason = first_reason
+                    ),
                     cx,
                 );
             } else {
                 self.show_toast(
-                    match current_locale() {
-                        Locale::ZhCn => {
-                            format!("已上传 {succeeded} 个文件，{failed} 个失败：{first_reason}")
-                        }
-                        Locale::EnUs => {
-                            format!("Uploaded {succeeded} file(s), {failed} failed: {first_reason}")
-                        }
-                    },
+                    tr!(
+                        remote_files::upload_partial,
+                        succeeded = succeeded,
+                        failed = failed,
+                        first_reason = first_reason,
+                    ),
                     cx,
                 );
             }
@@ -643,7 +627,7 @@ impl RemoteFilesView {
     ) {
         if device_id.trim().is_empty() {
             self.show_toast(
-                tr("暂无支持远程文件的设备", "No devices support remote files"),
+                tr!(remote_files::no_devices_support_remote_files),
                 cx,
             );
             return;
@@ -651,7 +635,7 @@ impl RemoteFilesView {
         let client = self.client.clone();
         let revision = Arc::downgrade(&self.remote_revision);
         self.set_busy_message(
-            Some(tr("正在连接并挂载手机存储…", "Connecting and mounting phone storage…").to_string()),
+            Some(tr!(remote_files::mounting).to_string()),
             cx,
         );
         cx.notify();
@@ -675,10 +659,7 @@ impl RemoteFilesView {
                 match res {
                     Ok(target) => {
                         this.show_toast(
-                            match current_locale() {
-                                Locale::ZhCn => format!("已在系统文件管理器中打开 ({target})"),
-                                Locale::EnUs => format!("Opened in file manager ({target})"),
-                            },
+                            tr!(remote_files::opened_in_file_manager, target),
                             cx,
                         );
                     }
@@ -711,14 +692,11 @@ impl RemoteFilesView {
                 }
                 match res {
                     Ok(_) => this.show_toast(
-                        tr("已将本地修改写回手机", "Saved local changes back to phone"),
+                        tr!(remote_files::saved_local_changes_back_to_phone),
                         cx,
                     ),
                     Err(e) => this.show_toast(
-                        match current_locale() {
-                            Locale::ZhCn => format!("写回手机失败：{e}"),
-                            Locale::EnUs => format!("Writeback to phone failed: {e}"),
-                        },
+                        tr!(remote_files::writeback_failed, e),
                         cx,
                     ),
                 }

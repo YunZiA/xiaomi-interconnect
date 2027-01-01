@@ -36,11 +36,11 @@ impl HistoryFilter {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::All => crate::i18n::tr("全部", "All"),
-            Self::Text => crate::i18n::tr("文字", "Text"),
-            Self::Image => crate::i18n::tr("图片", "Images"),
-            Self::File => crate::i18n::tr("文件", "Files"),
-            Self::Favorites => crate::i18n::tr("收藏", "Favorites"),
+            Self::All => tr!(common::all),
+            Self::Text => tr!(clipboard::text),
+            Self::Image => tr!(common::images),
+            Self::File => tr!(common::files),
+            Self::Favorites => tr!(clipboard::favorites),
         }
     }
 }
@@ -294,7 +294,7 @@ impl ClipboardItemView {
     /// 动态派生的紧凑来源标签（切语言时无需重读历史即可即时更新）。
     pub fn localized_source_short(&self) -> String {
         if !self.is_across_devices {
-            crate::i18n::tr("本机", "This PC").to_owned()
+            tr!(clipboard::this_pc).to_owned()
         } else {
             self.source_device_name
                 .as_deref()
@@ -309,7 +309,7 @@ impl ClipboardItemView {
             .file_name()
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| crate::i18n::tr("文件", "File"))
+            .unwrap_or_else(|| tr!(common::file))
             .to_owned()
     }
 
@@ -341,18 +341,15 @@ impl ClipboardItemView {
 
 fn source_label(across_devices: bool, name: Option<&str>, kind: Option<&str>) -> String {
     if !across_devices {
-        return crate::i18n::tr("本机", "This PC").into();
+        return tr!(clipboard::this_pc).into();
     }
     if let Some(name) = name.filter(|s| !s.is_empty()) {
-        return match crate::i18n::current_locale() {
-            crate::i18n::Locale::ZhCn => format!("来自 {name}"),
-            crate::i18n::Locale::EnUs => format!("From {name}"),
-        };
+        return tr!(common::from_device, name);
     }
     match kind {
-        Some("phone") => crate::i18n::tr("来自手机", "From Phone").into(),
-        Some("pad") => crate::i18n::tr("来自平板", "From Tablet").into(),
-        Some("pc") => crate::i18n::tr("来自电脑", "From PC").into(),
-        _ => crate::i18n::tr("来自其他设备", "From Another Device").into(),
+        Some("phone") => tr!(clipboard::from_phone).into(),
+        Some("pad") => tr!(clipboard::from_tablet).into(),
+        Some("pc") => tr!(clipboard::from_pc).into(),
+        _ => tr!(clipboard::from_another_device).into(),
     }
 }

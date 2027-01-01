@@ -122,7 +122,7 @@ impl ControlCenterModal {
                                 palette,
                             )
                             .with_hint(
-                                crate::i18n::tr("返回诊断", "Back to Diagnostics"),
+                                tr!(settings::back_to_diagnostics),
                                 palette,
                             )
                             .debug_selector(|| "diag-logs".into())
@@ -132,7 +132,7 @@ impl ControlCenterModal {
                             })),
                         )
                         .child(
-                            heading(crate::i18n::tr("运行日志", "Runtime Logs"), palette)
+                            heading(tr!(common::runtime_logs), palette)
                                 .debug_selector(|| "settings-title".into()),
                         ),
                 )
@@ -140,9 +140,9 @@ impl ControlCenterModal {
                     ui_button(
                         "diag-export",
                         if self.logs.exporting {
-                            crate::i18n::tr("导出中…", "Exporting…")
+                            tr!(common::exporting)
                         } else {
-                            crate::i18n::tr("导出诊断包", "Export Diagnostics")
+                            tr!(settings::export_diagnostics)
                         },
                         ButtonVariant::Ghost,
                         ButtonSize::Sm,
@@ -172,7 +172,7 @@ impl ControlCenterModal {
                     palette.text_secondary,
                     palette,
                 )
-                .with_hint(crate::i18n::tr("关闭设置", "Close Settings"), palette)
+                .with_hint(tr!(settings::close_settings), palette)
                 .debug_selector(|| "settings-close".into())
                 .rounded_full()
                 .on_click(cx.listener(|this, _, _, cx| this.close_control_modal(cx))),
@@ -220,7 +220,7 @@ impl ControlCenterModal {
 
         ui_modal_dialog(
             "control-center-modal-a11y",
-            crate::i18n::tr("设置", "Settings"),
+            tr!(common::settings),
             card,
         )
     }
@@ -240,7 +240,7 @@ impl ControlCenterModal {
             .px_2p5()
             .flex()
             .flex_col()
-            .child(heading(crate::i18n::tr("设置", "Settings"), palette).pl_3())
+            .child(heading(tr!(common::settings), palette).pl_3())
             .child(
                 div()
                     .flex()

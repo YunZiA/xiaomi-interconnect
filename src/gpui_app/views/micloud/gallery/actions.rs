@@ -2,7 +2,6 @@
 
 use super::CloudGalleryView;
 use crate::application_api::CloudMediaView;
-use crate::i18n::{current_locale, tr, Locale};
 use gpui::{Context, PathPromptOptions};
 use std::path::PathBuf;
 
@@ -22,7 +21,7 @@ impl CloudGalleryView {
     pub(crate) fn create_cloud_album(&mut self, cx: &mut Context<Self>) {
         let name = self.album_new_input.read(cx).text().trim().to_owned();
         if name.is_empty() {
-            self.show_toast(tr("请输入新相册名称", "Please enter an album name"), cx);
+            self.show_toast(tr!(gallery::please_enter_an_album_name), cx);
             return;
         }
         let client = self.cloud_session(cx);
@@ -42,14 +41,11 @@ impl CloudGalleryView {
                             snapshot.albums.push(album);
                         });
                         this.persist_cloud(cx);
-                        this.show_toast(tr("已创建云相册", "Album created"), cx);
+                        this.show_toast(tr!(gallery::album_created), cx);
                     }
                     Err(err) => {
                         this.show_toast(
-                            match current_locale() {
-                                Locale::ZhCn => format!("创建云相册失败：{err}"),
-                                Locale::EnUs => format!("Failed to create album: {err}"),
-                            },
+                            tr!(gallery::create_album_failed, err),
                             cx,
                         );
                     }
@@ -84,14 +80,11 @@ impl CloudGalleryView {
                             this.selected_album_id = None;
                         }
                         this.persist_cloud(cx);
-                        this.show_toast(tr("已删除云相册", "Album deleted"), cx);
+                        this.show_toast(tr!(gallery::album_deleted), cx);
                     }
                     Err(err) => {
                         this.show_toast(
-                            match current_locale() {
-                                Locale::ZhCn => format!("删除云相册失败：{err}"),
-                                Locale::EnUs => format!("Failed to delete album: {err}"),
-                            },
+                            tr!(gallery::delete_album_failed, err),
                             cx,
                         );
                     }
@@ -133,19 +126,13 @@ impl CloudGalleryView {
                         });
                         this.persist_cloud(cx);
                         this.show_toast(
-                            match current_locale() {
-                                Locale::ZhCn => format!("下载完成：{}", dest.display()),
-                                Locale::EnUs => format!("Downloaded: {}", dest.display()),
-                            },
+                            tr!(gallery::downloaded_to, dest.display()),
                             cx,
                         );
                     }
                     Err(err) => {
                         this.show_toast(
-                            match current_locale() {
-                                Locale::ZhCn => format!("下载失败：{err}"),
-                                Locale::EnUs => format!("Download failed: {err}"),
-                            },
+                            tr!(gallery::download_failed, err),
                             cx,
                         );
                     }
@@ -196,16 +183,13 @@ impl CloudGalleryView {
                         }
                         this.persist_cloud(cx);
                         this.show_toast(
-                            tr("删除成功，已移入「最近删除」", "Moved to Recently Deleted"),
+                            tr!(gallery::moved_to_recently_deleted),
                             cx,
                         );
                     }
                     Err(err) => {
                         this.show_toast(
-                            match current_locale() {
-                                Locale::ZhCn => format!("删除失败：{err}"),
-                                Locale::EnUs => format!("Delete failed: {err}"),
-                            },
+                            tr!(gallery::delete_failed, err),
                             cx,
                         );
                     }
@@ -245,14 +229,11 @@ impl CloudGalleryView {
                             }
                         });
                         this.persist_cloud(cx);
-                        this.show_toast(tr("恢复完成", "Restored"), cx);
+                        this.show_toast(tr!(gallery::restored), cx);
                     }
                     Err(err) => {
                         this.show_toast(
-                            match current_locale() {
-                                Locale::ZhCn => format!("恢复失败：{err}"),
-                                Locale::EnUs => format!("Restore failed: {err}"),
-                            },
+                            tr!(gallery::restore_failed, err),
                             cx,
                         );
                     }
@@ -289,14 +270,11 @@ impl CloudGalleryView {
                             this.lightbox_media_id = None;
                         }
                         this.persist_cloud(cx);
-                        this.show_toast(tr("已永久删除", "Permanently deleted"), cx);
+                        this.show_toast(tr!(common::permanently_deleted), cx);
                     }
                     Err(err) => {
                         this.show_toast(
-                            match current_locale() {
-                                Locale::ZhCn => format!("永久删除失败：{err}"),
-                                Locale::EnUs => format!("Permanent delete failed: {err}"),
-                            },
+                            tr!(gallery::permanent_delete_failed, err),
                             cx,
                         );
                     }
@@ -323,7 +301,7 @@ impl CloudGalleryView {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some(tr("上传到小米云相册", "Upload to Xiaomi Cloud Photos").into()),
+            prompt: Some(tr!(gallery::upload_to_xiaomi_cloud_photos).into()),
         });
         let group_id = self
             .selected_album_id
@@ -347,16 +325,7 @@ impl CloudGalleryView {
                     return false;
                 }
                 this.set_busy_message(
-                    Some(match current_locale() {
-                        Locale::ZhCn => format!(
-                            "开始上传 {} 个文件，可到「传输列表」查看进度…",
-                            paths.len()
-                        ),
-                        Locale::EnUs => format!(
-                            "Uploading {} file(s); check Transfers for progress…",
-                            paths.len()
-                        ),
-                    }),
+                    Some(tr!(gallery::upload_started, paths.len())),
                     cx,
                 );
                 cx.notify();
@@ -387,19 +356,13 @@ impl CloudGalleryView {
                         this.update_cloud(cx, false, |snapshot| snapshot.medias = medias);
                         this.persist_cloud(cx);
                         this.show_toast(
-                            match current_locale() {
-                                Locale::ZhCn => format!("上传完成 ({count} 个文件)"),
-                                Locale::EnUs => format!("Uploaded {count} file(s)"),
-                            },
+                            tr!(gallery::upload_complete, count),
                             cx,
                         );
                     }
                     Err(err) => {
                         this.show_toast(
-                            match current_locale() {
-                                Locale::ZhCn => format!("上传失败：{err}"),
-                                Locale::EnUs => format!("Upload failed: {err}"),
-                            },
+                            tr!(gallery::upload_failed, err),
                             cx,
                         );
                     }
