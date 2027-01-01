@@ -10,7 +10,6 @@ use crate::gpui_app::components::{
 };
 use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::mishare_window::AcceptOrOpenMiShare;
-use crate::i18n::tr;
 
 #[derive(Clone, Copy)]
 pub(super) enum Action {
@@ -138,11 +137,11 @@ impl MiShareConfirmWindow {
         let row = div().size_full().flex().items_center().gap_2p5();
         match &self.phase {
             ConfirmPhase::Confirming => {
-                let decline = format!("{} ({}s)", tr("拒绝", "Decline"), self.remaining_secs);
+                let decline = format!("{} ({}s)", tr!(receive::decline), self.remaining_secs);
                 let accept = if self.network_switch {
-                    tr("仅允许这一次", "Allow Once")
+                    tr!(receive::allow_once)
                 } else {
-                    tr("接受", "Accept")
+                    tr!(receive::accept)
                 };
                 row.child(button(
                     0,
@@ -163,14 +162,14 @@ impl MiShareConfirmWindow {
                 .child(button(
                     0,
                     "mishare-open-folder",
-                    tr("打开文件夹", "Open Folder").into(),
+                    tr!(receive::open_folder).into(),
                     Subtle,
                     Action::OpenFolder,
                 ))
                 .child(button(
                     1,
                     "mishare-open-file",
-                    tr("打开文件", "Open File").into(),
+                    tr!(receive::open_file).into(),
                     Primary,
                     Action::AcceptOrOpen,
                 )),
@@ -180,21 +179,21 @@ impl MiShareConfirmWindow {
                 .child(button(
                     0,
                     "mishare-failed-open-dir",
-                    tr("打开目录", "Folder").into(),
+                    tr!(receive::folder).into(),
                     Subtle,
                     Action::OpenFolder,
                 ))
                 .child(button(
                     1,
                     "mishare-failed-view-records",
-                    tr("查看记录", "History").into(),
+                    tr!(receive::history).into(),
                     Subtle,
                     Action::History,
                 ))
                 .child(button(
                     2,
                     "mishare-failed-close",
-                    tr("关闭", "Close").into(),
+                    tr!(receive::close).into(),
                     if saved_path.is_some() {
                         Subtle
                     } else {
@@ -206,7 +205,7 @@ impl MiShareConfirmWindow {
                     row.child(button(
                         3,
                         "mishare-failed-retry-open",
-                        tr("重试打开", "Retry").into(),
+                        tr!(receive::retry).into(),
                         Primary,
                         Action::AcceptOrOpen,
                     ))

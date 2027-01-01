@@ -5,7 +5,6 @@ use crate::application_api::RemoteDeviceFileState;
 use crate::gpui_app::components::{
     ui_icon_button, ui_popover_surface, IconButtonExt, FONT_MD, RADIUS_CARD, RADIUS_MD,
 };
-use crate::i18n::tr;
 use gpui::{div, prelude::*, px, svg, Context, Div, Role, Stateful};
 
 mod devices;
@@ -47,12 +46,9 @@ impl RemoteFilesView {
             "rf-add",
             "icons/plus.svg",
             if can_upload {
-                tr("上传文件或新建文件夹", "Upload files or create folder")
+                tr!(remote_files::upload_files_or_create_folder)
             } else {
-                tr(
-                    "暂无可用设备，无法上传或新建",
-                    "No available device to upload or create folder",
-                )
+                tr!(remote_files::no_target)
             },
             active,
         )
@@ -66,7 +62,7 @@ impl RemoteFilesView {
         let refresh = button(
             "rf-refresh",
             "icons/refresh.svg",
-            tr("刷新文件列表", "Refresh file list"),
+            tr!(remote_files::refresh_file_list),
             self.remote_file_loading,
         )
         .on_click(cx.listener(|this, _, _, cx| this.reload_current_query(cx)));
@@ -127,7 +123,7 @@ impl RemoteFilesView {
         };
         let upload_device = selected.to_owned();
         let revision = std::sync::Arc::downgrade(&self.remote_revision);
-        let upload = item("rf-upload", "icons/upload.svg", tr("上传文件", "Upload Files"))
+        let upload = item("rf-upload", "icons/upload.svg", tr!(remote_files::upload_files))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if !this.remote_callback_current(&revision, cx) {
                     return;
@@ -138,12 +134,12 @@ impl RemoteFilesView {
         let device = selected.to_owned();
         let creating = matches!(self.name_edit, Some(NameEdit::Create { .. }));
         let folder = if creating {
-            item("rf-mkdir", "icons/close.svg", tr("取消新建", "Cancel"))
+            item("rf-mkdir", "icons/close.svg", tr!(remote_files::cancel))
         } else {
             item(
                 "rf-mkdir",
                 "icons/folder_plus.svg",
-                tr("新建文件夹", "New Folder"),
+                tr!(remote_files::new_folder),
             )
         }
         .on_click(cx.listener(move |this, _, window, cx| {

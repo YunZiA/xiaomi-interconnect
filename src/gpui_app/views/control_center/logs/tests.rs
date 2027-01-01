@@ -1,4 +1,5 @@
 use super::*;
+use crate::i18n::Locale;
 use crate::gpui_app::store::{test_support::TestBackend, ViewServices};
 use gpui::{TestAppContext, VisualTestContext};
 

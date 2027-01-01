@@ -55,6 +55,7 @@ serde = { version = "1", features = ["derive"] }  # 结构体序列化
 serde_json = "1"  # JSON 配置与云 API
 
 # 工具
+localnx = "0.1"  # 编译期校验中英文文案和格式参数
 uuid = { version = "1", features = ["v4"] }  # 设备/临时文件 ID
 tempfile = "3"  # 互传在下载目录创建独占临时文件，提交时禁止覆盖同名文件
 chrono = { version = "0.4", features = ["serde"] }  # 时间戳与本地时间格式化

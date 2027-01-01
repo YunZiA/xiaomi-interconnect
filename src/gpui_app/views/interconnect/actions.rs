@@ -3,7 +3,6 @@
 use super::*;
 use crate::application_api::{events::Domain, Business, DeviceCapabilities, DeviceInfo, SessionId};
 use crate::gpui_app::views::page::available_owner;
-use crate::i18n::{current_locale, tr, Locale};
 
 /// 入口同时检查对端能力与本机业务归属。副身份未就绪时保留设置，暂停向该身份发起新请求。
 pub(super) fn action_capabilities(snapshot: &AppSnapshot, device: &DeviceInfo) -> DeviceCapabilities {
@@ -60,27 +59,13 @@ impl InterconnectView {
             };
             let _ = this.update(cx, |this, cx| {
                 if let Err(error) = result {
-                    this.report_error(tr("响铃操作", "Ring device"), error, cx);
+                    this.report_error(tr!(devices::ring_device), error, cx);
                 } else {
                     this.show_toast(
                         if next_ring {
-                            match current_locale() {
-                                Locale::ZhCn => {
-                                    format!("已向「{dev_name_toast}」发起响铃查找（再按一次停止）")
-                                }
-                                Locale::EnUs => {
-                                    format!("Ringing {dev_name_toast} (click again to stop)")
-                                }
-                            }
+                            tr!(devices::ring_requested, dev_name_toast)
                         } else {
-                            match current_locale() {
-                                Locale::ZhCn => {
-                                    format!("已请求停止「{dev_name_toast}」响铃查找，等待设备确认")
-                                }
-                                Locale::EnUs => format!(
-                                    "Requested {dev_name_toast} to stop ringing; awaiting confirmation"
-                                ),
-                            }
+                            tr!(devices::stop_ring_requested, dev_name_toast)
                         },
                         cx,
                     );
@@ -125,27 +110,15 @@ impl InterconnectView {
                     Ok(()) => {
                         this.show_toast(
                             if next_mirror {
-                                match current_locale() {
-                                    Locale::ZhCn => {
-                                        format!("已向「{dev_name_toast}」发起镜像投屏请求")
-                                    }
-                                    Locale::EnUs => {
-                                        format!("Requested screen mirroring for {dev_name_toast}")
-                                    }
-                                }
+                                tr!(devices::mirror_requested, dev_name_toast)
                             } else {
-                                match current_locale() {
-                                    Locale::ZhCn => format!("已请求停止「{dev_name_toast}」投屏"),
-                                    Locale::EnUs => {
-                                        format!("Requested to stop mirroring {dev_name_toast}")
-                                    }
-                                }
+                                tr!(devices::stop_mirror_requested, dev_name_toast)
                             },
                             cx,
                         );
                     }
                     Err(err) => {
-                        this.report_error(tr("投屏操作", "Screen mirroring"), err, cx);
+                        this.report_error(tr!(devices::screen_mirroring), err, cx);
                     }
                 }
                 cx.notify();
@@ -159,7 +132,7 @@ impl InterconnectView {
         cx.spawn(async move |this, cx| {
             if let Err(error) = client.mirror().close_session(id).await {
                 let _ = this.update(cx, |this, cx| {
-                    this.report_error(tr("关闭投屏窗口", "Close mirror window"), error, cx)
+                    this.report_error(tr!(devices::close_mirror_window), error, cx)
                 });
             }
         })
@@ -178,10 +151,7 @@ impl InterconnectView {
             let res = client.mirror().navigate(id, command).await;
             let _ = this.update(cx, |this, cx| {
                 if let Err(err) = res {
-                    let action = match current_locale() {
-                        Locale::ZhCn => format!("发送「{label}」指令"),
-                        Locale::EnUs => format!("Send \"{label}\" command"),
-                    };
+                    let action = tr!(devices::send_command, label);
                     this.report_error(&action, err, cx);
                 }
                 cx.notify();
@@ -197,9 +167,9 @@ impl InterconnectView {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(()) => {
-                        this.show_toast(tr("已请求刷新此窗口画面", "Requested frame refresh"), cx)
+                        this.show_toast(tr!(devices::requested_frame_refresh), cx)
                     }
-                    Err(err) => this.report_error(tr("请求关键帧", "Request keyframe"), err, cx),
+                    Err(err) => this.report_error(tr!(devices::request_keyframe), err, cx),
                 }
                 cx.notify();
             });
@@ -227,7 +197,7 @@ impl InterconnectView {
             drop(command);
             let _ = this.update(cx, |this, cx| {
                 if let Err(err) = res {
-                    this.report_error(tr("切换窗口声音", "Toggle window audio"), err, cx);
+                    this.report_error(tr!(devices::toggle_window_audio), err, cx);
                 }
                 cx.notify();
             });
@@ -260,29 +230,15 @@ impl InterconnectView {
                     Ok(()) => {
                         this.show_toast(
                             if next_open {
-                                match current_locale() {
-                                    Locale::ZhCn => {
-                                        format!("已向「{dev_name_toast}」请求开启手机热点")
-                                    }
-                                    Locale::EnUs => {
-                                        format!("Requested {dev_name_toast} to enable hotspot")
-                                    }
-                                }
+                                tr!(devices::hotspot_requested, dev_name_toast)
                             } else {
-                                match current_locale() {
-                                    Locale::ZhCn => {
-                                        format!("已向「{dev_name_toast}」请求关闭手机热点")
-                                    }
-                                    Locale::EnUs => {
-                                        format!("Requested {dev_name_toast} to disable hotspot")
-                                    }
-                                }
+                                tr!(devices::stop_hotspot_requested, dev_name_toast)
                             },
                             cx,
                         );
                     }
                     Err(err) => {
-                        this.report_error(tr("手机热点操作", "Phone hotspot"), err, cx);
+                        this.report_error(tr!(devices::phone_hotspot), err, cx);
                     }
                 }
                 cx.notify();
@@ -308,15 +264,12 @@ impl InterconnectView {
                 match res {
                     Ok(()) => {
                         this.show_toast(
-                            match current_locale() {
-                                Locale::ZhCn => format!("正在连接「{device_name}」的热点 Wi-Fi…"),
-                                Locale::EnUs => format!("Connecting to {device_name}'s hotspot Wi-Fi…"),
-                            },
+                            tr!(devices::connecting_hotspot, device_name),
                             cx,
                         );
                     }
                     Err(err) => {
-                        this.report_error(tr("连接手机热点 Wi-Fi", "Connect to hotspot Wi-Fi"), err, cx);
+                        this.report_error(tr!(devices::connect_to_hotspot_wifi), err, cx);
                     }
                 }
                 cx.notify();
@@ -341,20 +294,12 @@ impl InterconnectView {
                 match res {
                     Ok(()) => {
                         this.show_toast(
-                            match current_locale() {
-                                Locale::ZhCn => format!("已请求在独立窗口打开「{app_label}」"),
-                                Locale::EnUs => {
-                                    format!("Requested to open {app_label} in a standalone window")
-                                }
-                            },
+                            tr!(devices::open_window_requested, app_label),
                             cx,
                         );
                     }
                     Err(err) => {
-                        let action = match current_locale() {
-                            Locale::ZhCn => format!("打开「{app_label}」"),
-                            Locale::EnUs => format!("Open {app_label}"),
-                        };
+                        let action = tr!(devices::open_app, app_label);
                         this.report_error(&action, err, cx);
                     }
                 }
@@ -374,19 +319,13 @@ impl InterconnectView {
         let key = device_id.trim().to_ascii_uppercase();
         if !self.unlocking_devices.insert(key.clone()) {
             self.show_toast(
-                tr(
-                    "该设备已有解锁请求正在处理",
-                    "An unlock request is already in progress",
-                ),
+                tr!(devices::unlock_in_progress),
                 cx,
             );
             return;
         }
         self.show_toast(
-            match current_locale() {
-                Locale::ZhCn => format!("正在请求解锁「{device_name}」，请在设备上确认…"),
-                Locale::EnUs => format!("Requesting unlock for {device_name}…"),
-            },
+            tr!(devices::unlock_requested, device_name),
             cx,
         );
         cx.notify();
@@ -398,17 +337,11 @@ impl InterconnectView {
                 this.refresh_now(Domain::Mirror, cx);
                 match result {
                     Ok(()) => this.show_toast(
-                        match current_locale() {
-                            Locale::ZhCn => format!("已解锁「{device_name}」"),
-                            Locale::EnUs => format!("{device_name} unlocked"),
-                        },
+                        tr!(devices::unlocked, device_name),
                         cx,
                     ),
                     Err(error) => {
-                        let action = match current_locale() {
-                            Locale::ZhCn => format!("解锁「{device_name}」"),
-                            Locale::EnUs => format!("Unlock {device_name}"),
-                        };
+                        let action = tr!(devices::unlock_device, device_name);
                         this.report_error(&action, error, cx);
                     }
                 }
@@ -424,7 +357,7 @@ impl InterconnectView {
             return;
         }
         self.device_refresh_in_flight = true;
-        self.show_toast(tr("正在强制刷新设备状态…", "Refreshing device status…"), cx);
+        self.show_toast(tr!(devices::force_refreshing_status), cx);
         let client = self.client.clone();
         cx.spawn(async move |this, cx| {
             let result = client.device().refresh().await;
@@ -435,21 +368,15 @@ impl InterconnectView {
                     Ok(_) => {
                         let snapshot = this.snapshot(cx);
                         let toast = if snapshot.ble.radio_on == Some(false) {
-                            tr(
-                                "蓝牙未开启，请在系统设置中开启蓝牙后重试",
-                                "Bluetooth is off. Turn on Bluetooth in system settings and try again.",
-                            )
+                            tr!(devices::bluetooth_required)
                         } else if !snapshot.device_profile.identity_ready {
-                            tr(
-                                "本机互联证书未就绪，请在设备互联设置中检查证书",
-                                "Device certificate is not ready. Check it in Interconnect settings.",
-                            )
+                            tr!(devices::certificate_required)
                         } else {
-                            tr("已请求刷新设备状态", "Device refresh requested")
+                            tr!(devices::device_refresh_requested)
                         };
                         this.show_toast(toast, cx);
                     }
-                    Err(error) => this.report_error(tr("强制刷新", "Refresh devices"), error, cx),
+                    Err(error) => this.report_error(tr!(devices::refresh_devices), error, cx),
                 }
                 cx.notify();
             });

@@ -190,12 +190,7 @@ impl MiShareConfirmWindow {
         cx: &mut Context<Self>,
     ) {
         if !target.exists() {
-            let reason = match crate::i18n::current_locale() {
-                crate::i18n::Locale::ZhCn => format!("目标路径不存在：{}", target.display()),
-                crate::i18n::Locale::EnUs => {
-                    format!("Target path does not exist: {}", target.display())
-                }
-            };
+            let reason = tr!(receive::path_missing, target.display());
             self.enter_failed(reason, saved_path, save_dir, cx);
             return;
         }
@@ -211,10 +206,7 @@ impl MiShareConfirmWindow {
                     path = %target.display(),
                     "failed to open received MiShare path"
                 );
-                let reason = match crate::i18n::current_locale() {
-                    crate::i18n::Locale::ZhCn => format!("无法打开目标路径：{err}"),
-                    crate::i18n::Locale::EnUs => format!("Failed to open path: {err}"),
-                };
+                let reason = tr!(receive::open_path_failed, err);
                 self.enter_failed(reason, saved_path, save_dir, cx);
             }
         }
@@ -409,14 +401,7 @@ impl MiShareConfirmWindow {
                                     .as_ref()
                                     .map(|err| err.to_string())
                                     .filter(|msg| !msg.trim().is_empty())
-                                    .unwrap_or_else(|| match crate::i18n::current_locale() {
-                                        crate::i18n::Locale::ZhCn => {
-                                            format!("文件接收失败（{}）", tr.phase_label())
-                                        }
-                                        crate::i18n::Locale::EnUs => {
-                                            format!("File receive failed ({})", tr.phase_label())
-                                        }
-                                    });
+                                    .unwrap_or_else(|| tr!(receive::receive_failed_detail, tr.phase_label()));
                                 this.enter_failed(reason, None, dl_dir.clone(), cx);
                                 return;
                             }
@@ -456,10 +441,7 @@ impl MiShareConfirmWindow {
                         }
                         if !finished && last_progress_at.elapsed() >= PROGRESS_IDLE_TIMEOUT {
                             finished = true;
-                            let reason = crate::i18n::tr(
-                                "接收进度已连续 60 秒无更新，可能已中断，请检查设备连接或接收目录",
-                                "No transfer progress for 60 seconds. Check your device connection or receive folder.",
-                            )
+                            let reason = tr!(receive::stalled_warning)
                             .to_string();
                             this.enter_failed(reason, None, dl_dir.clone(), cx);
                         }

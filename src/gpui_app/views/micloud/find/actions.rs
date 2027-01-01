@@ -2,7 +2,6 @@
 
 use super::CloudFindView;
 use crate::application_api::{CloudFindDeviceView, FindCommand};
-use crate::i18n::{current_locale, Locale};
 use gpui::Context;
 
 impl CloudFindView {
@@ -25,21 +24,13 @@ impl CloudFindView {
                 match res {
                     Ok(()) => {
                         this.show_toast(
-                            match current_locale() {
-                                Locale::ZhCn => format!("已向「{name}」发送{label}指令"),
-                                Locale::EnUs => format!("Sent \"{label}\" command to {name}"),
-                            },
+                            tr!(find_device::command_sent, name = name, label = label),
                             cx,
                         );
                     }
                     Err(err) => {
                         this.show_toast(
-                            match current_locale() {
-                                Locale::ZhCn => format!("发送{label}指令失败：{err}"),
-                                Locale::EnUs => {
-                                    format!("Failed to send \"{label}\" command: {err}")
-                                }
-                            },
+                            tr!(find_device::command_failed, label = label, err = err),
                             cx,
                         );
                     }
@@ -82,19 +73,13 @@ impl CloudFindView {
                             this.sync_find_map_markers(true, cx);
                         }
                         this.show_toast(
-                            match current_locale() {
-                                Locale::ZhCn => format!("已刷新「{name}」定位与电量状态"),
-                                Locale::EnUs => format!("Refreshed location and battery for {name}"),
-                            },
+                            tr!(find_device::location_refreshed, name),
                             cx,
                         );
                     }
                     Err(err) => {
                         this.show_toast(
-                            match current_locale() {
-                                Locale::ZhCn => format!("刷新「{name}」状态失败：{err}"),
-                                Locale::EnUs => format!("Failed to refresh {name}: {err}"),
-                            },
+                            tr!(find_device::refresh_failed, name = name, err = err),
                             cx,
                         );
                     }

@@ -18,7 +18,6 @@ use crate::gpui_app::components::{
 use crate::gpui_app::components::{ui_input_frame, InputFrameStyle};
 use crate::gpui_app::store::Confirmable;
 use crate::gpui_app::theme::ThemePalette;
-use crate::i18n::{current_locale, tr, Locale};
 use gpui::{
     div, img, prelude::*, px, Context, Focusable, InteractiveElement, IntoElement, MouseButton,
     ParentElement, StatefulInteractiveElement, Styled, StyledImage,
@@ -54,11 +53,11 @@ impl CloudGalleryView {
         }
         if self.index.rows.is_empty() {
             let title = if self.cloud_syncing(cx) {
-                tr("正在同步云相册…", "Syncing cloud photos…")
+                tr!(gallery::syncing_cloud_photos)
             } else if self.gallery_subtab == CloudGalleryTab::Videos {
-                tr("暂无视频", "No videos")
+                tr!(gallery::no_videos)
             } else {
-                tr("暂无照片", "No photos")
+                tr!(gallery::no_photos)
             };
             return div()
                 .w_full()
@@ -73,15 +72,10 @@ impl CloudGalleryView {
             div().w_full().px(layout.inset).pb(px(gap_px)).flex().flex_col()
                 .when_some(row.group_count, |col, count| {
                     let day = format_official_date_group(media(row.items.start).date_taken);
-                    let count_text = match current_locale() {
-                        Locale::ZhCn => format!("{count} 项"),
-                        Locale::EnUs => {
-                            if count == 1 {
-                                "1 item".into()
-                            } else {
-                                format!("{count} items")
-                            }
-                        }
+                    let count_text = if count == 1 {
+                        tr!(gallery::one_item).to_owned()
+                    } else {
+                        tr!(gallery::items, count)
                     };
                     col.child(
                         div().w_full().h(px(38.0)).flex().items_center().gap_2()
@@ -222,7 +216,7 @@ impl CloudGalleryView {
                         .child(
                             ui_button(
                                 "gal-wall-create-album-btn",
-                                tr("创建", "Create"),
+                                tr!(gallery::create),
                                 ButtonVariant::Primary,
                                 ButtonSize::Sm,
                                 palette,
@@ -234,7 +228,7 @@ impl CloudGalleryView {
                         .child(
                             ui_button(
                                 "gal-wall-cancel-album-btn",
-                                tr("取消", "Cancel"),
+                                tr!(common::cancel),
                                 ButtonVariant::Ghost,
                                 ButtonSize::Sm,
                                 palette,
@@ -248,9 +242,9 @@ impl CloudGalleryView {
             })
             .when(snapshot.albums.is_empty(), |col| {
                 let title = if self.cloud_syncing(cx) {
-                    tr("正在同步云相册…", "Syncing cloud photos…")
+                    tr!(gallery::syncing_cloud_photos)
                 } else {
-                    tr("暂无相册", "No albums")
+                    tr!(gallery::no_albums)
                 };
                 col.child(div().w_full().px(layout.inset).child(ui_empty_state_card(
                     title, "", true, palette,
@@ -378,9 +372,9 @@ impl CloudGalleryView {
                                                                 },
                                                             ))
                                                             .child(if confirming {
-                                                                tr("确认删除", "Confirm")
+                                                                tr!(gallery::confirm)
                                                             } else {
-                                                                tr("删除", "Delete")
+                                                                tr!(common::delete)
                                                             }),
                                                     )
                                                 }),
@@ -389,15 +383,10 @@ impl CloudGalleryView {
                                             div()
                                                 .text_size(px(FONT_CAPTION_COMPACT))
                                                 .text_color(palette.text_muted)
-                                                .child(match current_locale() {
-                                                    Locale::ZhCn => format!("{} 项", alb.count),
-                                                    Locale::EnUs => {
-                                                        if alb.count == 1 {
-                                                            "1 item".into()
-                                                        } else {
-                                                            format!("{} items", alb.count)
-                                                        }
-                                                    }
+                                                .child(if alb.count == 1 {
+                                                    tr!(gallery::one_item).to_owned()
+                                                } else {
+                                                    tr!(gallery::items, alb.count)
                                                 }),
                                         )
                                 });
@@ -439,11 +428,8 @@ impl CloudGalleryView {
         let panel = div().size_full().flex().flex_col().pb_3().gap_4();
         if count == 0 {
             return panel.px(layout.inset).child(ui_empty_state_card(
-                tr("暂无删除的内容", "No Deleted Items"),
-                tr(
-                    "最近删除的照片和视频将在此保留 30 天",
-                    "Deleted photos and videos are kept here for 30 days",
-                ),
+                tr!(gallery::no_deleted_items),
+                tr!(gallery::trash_description),
                 false,
                 palette,
             ));
@@ -517,10 +503,7 @@ impl CloudGalleryView {
                                                 .bg(palette.media_video_scrim)
                                                 .text_size(px(FONT_XS))
                                                 .text_color(gpui::white())
-                                                .child(match current_locale() {
-                                                    Locale::ZhCn => format!("还剩 {remain} 天"),
-                                                    Locale::EnUs => format!("{remain}d left"),
-                                                }),
+                                                .child(tr!(gallery::remaining_days, remain)),
                                         ),
                                 )
                                 .child(
@@ -533,7 +516,7 @@ impl CloudGalleryView {
                                         .child(
                                             ui_button(
                                                 ("gal-trash-recover", idx),
-                                                tr("还原", "Restore"),
+                                                tr!(gallery::restore),
                                                 ButtonVariant::AccentTint,
                                                 ButtonSize::Sm,
                                                 palette,
@@ -552,7 +535,7 @@ impl CloudGalleryView {
                                         .child(
                                             ui_button(
                                                 ("gal-trash-purge", idx),
-                                                tr("永久删除", "Delete"),
+                                                tr!(gallery::delete),
                                                 ButtonVariant::DangerTint,
                                                 ButtonSize::Sm,
                                                 palette,
@@ -591,10 +574,7 @@ impl CloudGalleryView {
                     .flex_shrink_0()
                     .text_size(px(FONT_BODY_SM))
                     .text_color(palette.text_muted)
-                    .child(tr(
-                        "最近删除内容最多保留 30 天，逾期将自动永久删除",
-                        "Recently deleted items are kept for up to 30 days before permanent removal",
-                    )),
+                    .child(tr!(gallery::trash_retention)),
             )
             .child(div().flex_1().min_h_0().w_full().child(list))
     }

@@ -34,7 +34,7 @@ impl ControlCenterModal {
                     .child(Self::theme_row(palette, cx))
                     .child(ui_switch_row(
                         "ctrl-autostart-switch",
-                        crate::i18n::tr("开机自启动", "Launch at Login"),
+                        tr!(general::launch_at_login),
                         None,
                         self.snapshot(cx).autostart_enabled,
                         true,
@@ -47,7 +47,7 @@ impl ControlCenterModal {
                                     client.settings().set_autostart(next).await
                                 },
                                 None,
-                                crate::i18n::tr("设置自启失败", "Failed to update launch at login"),
+                                tr!(general::failed_to_update_launch_at_login),
                                 cx,
                             );
                         }),
@@ -59,14 +59,14 @@ impl ControlCenterModal {
                     .flex()
                     .flex_col()
                     .child(ui_section_label(
-                        crate::i18n::tr("桌面提醒", "Desktop Alerts"),
+                        tr!(general::desktop_alerts),
                         palette,
                     ))
                     .child(
                         card(palette)
                             .child(ui_switch_row(
                                 "ctrl-notify-switch",
-                                crate::i18n::tr("系统桌面通知", "Desktop Notifications"),
+                                tr!(general::desktop_notifications),
                                 None,
                                 notifications.enabled,
                                 false,
@@ -79,10 +79,7 @@ impl ControlCenterModal {
                                             client.settings().set_notifications(next).await
                                         },
                                         None,
-                                        crate::i18n::tr(
-                                            "保存桌面通知设置失败",
-                                            "Failed to save notification setting",
-                                        ),
+                                        tr!(general::failed_to_save_notification_setting),
                                         cx,
                                     );
                                 }),
@@ -99,7 +96,7 @@ impl ControlCenterModal {
                             })
                             .child(ui_switch_row(
                                 "ctrl-flash-switch",
-                                crate::i18n::tr("状态栏图标闪烁", "Flash Tray Icon"),
+                                tr!(general::flash_tray_icon),
                                 None,
                                 self.snapshot(cx).tray_flash_enabled,
                                 true,
@@ -112,10 +109,7 @@ impl ControlCenterModal {
                                             client.settings().set_tray_flash(next).await
                                         },
                                         None,
-                                        crate::i18n::tr(
-                                            "保存图标闪烁设置失败",
-                                            "Failed to save tray flash setting",
-                                        ),
+                                        tr!(general::failed_to_save_tray_flash_setting),
                                         cx,
                                     );
                                 }),
@@ -128,7 +122,7 @@ impl ControlCenterModal {
                     .flex()
                     .flex_col()
                     .child(ui_section_label(
-                        crate::i18n::tr("剪贴板历史", "Clipboard History"),
+                        tr!(general::clipboard_history),
                         palette,
                     ))
                     .child(
@@ -136,11 +130,8 @@ impl ControlCenterModal {
                             .child(
                                 ui_switch_control_row(
                                     "ctrl-persist-switch",
-                                    crate::i18n::tr("保存剪贴板历史", "Save Clipboard History"),
-                                    Some(crate::i18n::tr(
-                                        "关闭后将清空本机保存的全部记录与收藏",
-                                        "Turning off deletes all saved history and favorites on this device",
-                                    )),
+                                    tr!(general::save_clipboard_history),
+                                    Some(tr!(general::clear_clipboard_warning)),
                                     self.snapshot(cx).history_persistence_enabled,
                                     true,
                                     false,
@@ -164,10 +155,7 @@ impl ControlCenterModal {
                                                     .await
                                             },
                                             None,
-                                            crate::i18n::tr(
-                                                "保存历史记录开关失败",
-                                                "Failed to save history setting",
-                                            ),
+                                            tr!(common::failed_to_save_history_setting),
                                             cx,
                                         );
                                     }),
@@ -192,18 +180,15 @@ impl ControlCenterModal {
             .flex()
             .flex_col()
             .child(ui_section_label(
-                crate::i18n::tr("资源管理器菜单", "Explorer Menu"),
+                tr!(general::explorer_menu),
                 palette,
             ))
             .child(
                 card(palette)
                     .child(ui_switch_row(
                         "ctrl-win-context-menu-switch",
-                        crate::i18n::tr("文件右键互传菜单", "File Context Menu"),
-                        Some(crate::i18n::tr(
-                            "在文件右键菜单中添加「使用小米互传发送」（Windows 11 位于「显示更多选项」）",
-                            "Add \"Send with Xiaomi MiShare\" to file context menu (under \"Show more options\" on Windows 11)",
-                        )),
+                        tr!(general::file_context_menu),
+                        Some(tr!(general::context_menu_hint)),
                         self.snapshot(cx).windows_context_menu_enabled,
                         false,
                         palette,
@@ -215,21 +200,15 @@ impl ControlCenterModal {
                                     client.settings().set_windows_context_menu(next).await
                                 },
                                 None,
-                                crate::i18n::tr(
-                                    "设置右键互传菜单失败",
-                                    "Failed to update file context menu",
-                                ),
+                                tr!(general::failed_to_update_file_context_menu),
                                 cx,
                             );
                         }),
                     ))
                     .child(ui_switch_row(
                         "ctrl-win-sendto-switch",
-                        crate::i18n::tr("「发送到」菜单", "\"Send to\" Menu"),
-                        Some(crate::i18n::tr(
-                            "在右键「发送到」子菜单中添加小米互传快捷入口，支持多选文件一次发送",
-                            "Add Xiaomi MiShare to the right-click \"Send to\" submenu for multi-file sending",
-                        )),
+                        tr!(general::send_to_menu),
+                        Some(tr!(general::send_to_hint)),
                         self.snapshot(cx).windows_sendto_enabled,
                         true,
                         palette,
@@ -241,10 +220,7 @@ impl ControlCenterModal {
                                     client.settings().set_windows_sendto(next).await
                                 },
                                 None,
-                                crate::i18n::tr(
-                                    "设置「发送到」菜单失败",
-                                    "Failed to update \"Send to\" menu",
-                                ),
+                                tr!(general::failed_to_update_send_to_menu),
                                 cx,
                             );
                         }),
@@ -259,40 +235,26 @@ impl ControlCenterModal {
         palette: ThemePalette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        use crate::i18n::tr;
-
         let (id, title, failure) = match category {
             NotificationCategory::Clipboard => (
                 "ctrl-clipboard-notification-switch",
-                tr("剪贴板", "Clipboard"),
-                tr(
-                    "保存剪贴板通知设置失败",
-                    "Failed to save clipboard notification setting",
-                ),
+                tr!(common::clipboard),
+                tr!(general::clipboard_notification_failed),
             ),
             NotificationCategory::MiShare => (
                 "ctrl-mishare-notification-switch",
-                tr("小米互传", "MiShare"),
-                tr(
-                    "保存小米互传通知设置失败",
-                    "Failed to save MiShare notification setting",
-                ),
+                tr!(common::mishare),
+                tr!(general::mishare_notification_failed),
             ),
             NotificationCategory::PhoneNotification => (
                 "ctrl-phone-notification-switch",
-                tr("通知流转", "Notifications"),
-                tr(
-                    "保存通知流转提醒设置失败",
-                    "Failed to save notification relay alert setting",
-                ),
+                tr!(common::notifications),
+                tr!(general::relay_notification_failed),
             ),
             NotificationCategory::RingFind => (
                 "ctrl-ringfind-notification-switch",
-                tr("设备查找", "Find Device"),
-                tr(
-                    "保存设备查找通知设置失败",
-                    "Failed to save find device notification setting",
-                ),
+                tr!(general::find_device),
+                tr!(general::find_notification_failed),
             ),
         };
         ui_switch_row(
@@ -345,7 +307,7 @@ impl ControlCenterModal {
                         |snapshot| snapshot.language = pref,
                         move |client| async move { client.settings().set_language(pref).await },
                         None,
-                        crate::i18n::tr("保存语言设置失败", "Failed to save language setting"),
+                        tr!(general::failed_to_save_language_setting),
                         cx,
                     );
                 })),
@@ -363,7 +325,7 @@ impl ControlCenterModal {
                 div()
                     .text_size(px(FONT_BODY_LG))
                     .text_color(palette.text_primary)
-                    .child(crate::i18n::tr("语言", "Language")),
+                    .child(tr!(general::language)),
             )
             .child(
                 ui_segmented_control(SegmentedSize::Md, false, palette, options)
@@ -402,7 +364,7 @@ impl ControlCenterModal {
                 div()
                     .text_size(px(FONT_BODY_LG))
                     .text_color(palette.text_primary)
-                    .child(crate::i18n::tr("外观", "Appearance")),
+                    .child(tr!(general::appearance)),
             )
             .child(
                 ui_segmented_control(SegmentedSize::Md, false, palette, options)
@@ -433,7 +395,7 @@ impl ControlCenterModal {
                 div()
                     .text_size(px(FONT_BODY_LG))
                     .text_color(palette.text_primary)
-                    .child(crate::i18n::tr("保留时长", "Retention")),
+                    .child(tr!(general::retention)),
             )
             .child(
                 div()
@@ -513,10 +475,7 @@ impl ControlCenterModal {
                                                                 .await
                                                         },
                                                         None,
-                                                        crate::i18n::tr(
-                                                            "设置保留时长失败",
-                                                            "Failed to update retention",
-                                                        ),
+                                                        tr!(general::failed_to_update_retention),
                                                         cx,
                                                     );
                                                 }),

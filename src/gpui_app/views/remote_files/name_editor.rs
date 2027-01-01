@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::gpui_app::components::record_surface;
-use crate::i18n::{current_locale, tr, Locale};
 
 #[derive(Clone)]
 pub(super) enum NameEdit {
@@ -20,32 +19,26 @@ impl NameEdit {
     fn destination(&self, input: &str) -> Result<String, &'static str> {
         let name = input.trim();
         if name.is_empty() || matches!(name, "." | "..") {
-            return Err(tr("请输入有效名称", "Please enter a valid name"));
+            return Err(tr!(remote_files::please_enter_a_valid_name));
         }
         if input
             .chars()
             .any(|c| c.is_control() || r#"/\:*?"<>|;"#.contains(c))
         {
-            return Err(tr(
-                "名称不能包含路径分隔符、控制字符或特殊符号",
-                "Name cannot contain path separators, control characters, or special symbols",
-            ));
+            return Err(tr!(remote_files::invalid_filename));
         }
         let parent = match self {
             Self::Create { parent, .. } => parent.clone(),
             Self::Rename { source, .. } => {
                 if source.contains('\\') || source.trim_end() != source {
-                    return Err(tr(
-                        "原文件路径包含无法安全处理的字符",
-                        "Original file path contains unsupported characters",
-                    ));
+                    return Err(tr!(remote_files::unsafe_source_name));
                 }
                 crate::application_api::parent_remote_path(source)
             }
         };
         let path = format!("{parent}/{name}");
         if matches!(self, Self::Rename { source, .. } if source == &path) {
-            return Err(tr("请输入不同的名称", "Please enter a different name"));
+            return Err(tr!(remote_files::please_enter_a_different_name));
         }
         Ok(path)
     }
@@ -60,7 +53,7 @@ impl RemoteFilesView {
     ) {
         if edit.device().is_empty() || self.remote_file_device_id.as_deref() != Some(edit.device())
         {
-            self.show_toast(tr("请先选择设备", "Please select a device first"), cx);
+            self.show_toast(tr!(remote_files::please_select_a_device_first), cx);
             return;
         }
         self.confirm.clear();
@@ -82,8 +75,8 @@ impl RemoteFilesView {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let label = match edit {
-            NameEdit::Create { .. } => tr("创建文件夹", "Create Folder"),
-            NameEdit::Rename { .. } => tr("确认重命名", "Rename"),
+            NameEdit::Create { .. } => tr!(remote_files::create_folder),
+            NameEdit::Rename { .. } => tr!(remote_files::confirm_rename),
         };
         record_surface(palette).px_4().py_2().child(
             div()
@@ -106,7 +99,7 @@ impl RemoteFilesView {
                 .child(
                     ui_button(
                         "rf-name-cancel",
-                        tr("取消", "Cancel"),
+                        tr!(common::cancel),
                         ButtonVariant::Ghost,
                         ButtonSize::Sm,
                         palette,
@@ -144,14 +137,14 @@ impl RemoteFilesView {
             .any(|e| e.path == destination)
         {
             self.show_toast(
-                tr("目标已存在，请换一个名称", "Target already exists; choose another name"),
+                tr!(remote_files::name_exists),
                 cx,
             );
             return;
         }
         let action = match edit {
-            NameEdit::Create { .. } => tr("创建文件夹", "Create folder"),
-            NameEdit::Rename { .. } => tr("重命名", "Rename"),
+            NameEdit::Create { .. } => tr!(remote_files::create_folder_action),
+            NameEdit::Rename { .. } => tr!(remote_files::rename),
         };
         let edit = edit.clone();
         let generation = self.begin_request(cx);
@@ -178,10 +171,7 @@ impl RemoteFilesView {
                 match result {
                     Ok(()) => {
                         this.show_toast(
-                            match current_locale() {
-                                Locale::ZhCn => format!("{action}成功"),
-                                Locale::EnUs => format!("{action} succeeded"),
-                            },
+                            tr!(remote_files::succeeded, action),
                             cx,
                         );
                         this.refresh_if_current(device, cx);

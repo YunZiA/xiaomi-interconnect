@@ -3,7 +3,6 @@
 use super::CloudStore;
 use crate::application_api::CloudAuthorization;
 use crate::gpui_app::text_input::{TextInput, TextInputEvent};
-use crate::i18n::{current_locale, tr, Locale};
 use gpui::{App, AppContext, Context, Entity, FocusHandle, Focusable};
 
 #[derive(Default)]
@@ -19,11 +18,7 @@ impl CloudStore {
     #[cfg(all(test, debug_assertions))]
     pub(crate) fn seed_auth_notice_for_test(&mut self, cx: &mut Context<Self>) {
         self.error = Some(super::CloudSyncNotice {
-            message: tr(
-                "云服务已开启端到端加密。请使用可信手机收到的验证码授权本次登录，继续同步笔记。",
-                "End-to-end encryption is on. Enter the code sent to your trusted phone to sync Notes.",
-            )
-            .to_owned(),
+            message: tr!(cloud::verify_encryption).to_owned(),
             can_retry: false,
             needs_authorization: true,
             toast: String::new(),
@@ -84,7 +79,7 @@ impl CloudStore {
 
     pub(super) fn show_code_input(&mut self, cx: &mut Context<Self>) {
         let input = cx.new(|cx| {
-            TextInput::new_localized(cx, || tr("6 位数字验证码", "6-digit code"), true)
+            TextInput::new_localized(cx, || tr!(cloud::verification_code_hint), true)
                 .with_tab_index(1)
         });
         cx.subscribe(&input, |store, _, event: &TextInputEvent, cx| {
@@ -118,7 +113,7 @@ impl CloudStore {
             if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
                 self.feedback.update(cx, |bus, cx| {
                     bus.toast(
-                        tr("请输入六位数字验证码", "Enter the 6-digit code.").into(),
+                        tr!(cloud::enter_the_6_digit_code).into(),
                         cx,
                     )
                 });
@@ -147,30 +142,13 @@ impl CloudStore {
                 let show_input = verify || result.is_ok();
                 let is_error = result.is_err();
                 let hint = match (verify, result) {
-                    (false, Ok(models)) if !models.is_empty() => match current_locale() {
-                        Locale::ZhCn => {
-                            format!("验证码已发送，请查看 {} 上的通知。", models.join("、"))
-                        }
-                        Locale::EnUs => format!(
-                            "Check the notification on {} for your code.",
-                            models.join(", ")
-                        ),
-                    },
-                    (false, Ok(_)) => tr(
-                        "验证码已发送，请查看可信设备上的通知。",
-                        "Check your trusted device for the verification code.",
-                    )
-                    .into(),
-                    (false, Err(_)) => tr(
-                        "发送失败，请确认可信设备在线，稍后重试。",
-                        "Could not send the code. Check that your trusted device is online and try again.",
-                    )
-                    .into(),
-                    (true, _) => tr(
-                        "验证未完成，请检查验证码和网络，或重新发送。",
-                        "Check your code and connection or request a new code.",
-                    )
-                    .into(),
+                    (false, Ok(models)) if !models.is_empty() => tr!(
+                        cloud::code_sent_to_devices,
+                        models.join(tr!(common::list_separator))
+                    ),
+                    (false, Ok(_)) => tr!(cloud::code_sent).into(),
+                    (false, Err(_)) => tr!(cloud::send_code_failed).into(),
+                    (true, _) => tr!(cloud::verify_failed).into(),
                 };
                 store.auth.hint = Some((hint, is_error));
                 if show_input {

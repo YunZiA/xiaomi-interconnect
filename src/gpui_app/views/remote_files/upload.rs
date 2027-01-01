@@ -23,10 +23,7 @@ impl RemoteFilesView {
         let revision = *self.remote_revision;
         let active = Arc::downgrade(&self.remote_revision);
         self.set_busy_message(
-            Some(match current_locale() {
-                Locale::ZhCn => format!("正在上传 {} 个文件至手机目录…", files.len()),
-                Locale::EnUs => format!("Uploading {} file(s) to phone…", files.len()),
-            }),
+            Some(tr!(remote_files::uploading, files.len())),
             cx,
         );
         cx.notify();
@@ -76,10 +73,7 @@ impl RemoteFilesView {
             directories: false,
             multiple: true,
             prompt: Some(
-                tr(
-                    "选择要上传到当前手机目录的文件",
-                    "Choose files to upload to this phone folder",
-                )
+                tr!(remote_files::select_upload_files)
                 .into(),
             ),
         });

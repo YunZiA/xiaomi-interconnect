@@ -161,30 +161,18 @@ impl ClientPhase {
     /// 按当前界面语言返回通知流转客户端阶段说明。
     pub fn localized_description(self) -> &'static str {
         match self {
-            Self::Disconnected => crate::i18n::tr("等待手机连接", "Waiting for phone connection"),
-            Self::ExchangingKey => crate::i18n::tr(
-                "正在与手机协商通知密钥",
-                "Negotiating notification key with phone",
-            ),
+            Self::Disconnected => tr!(operations::waiting_for_phone_connection),
+            Self::ExchangingKey => tr!(operations::negotiating_key),
             Self::Subscribing => {
-                crate::i18n::tr("正在订阅手机应用通知", "Subscribing to phone notifications")
+                tr!(operations::subscribing_to_phone_notifications)
             }
-            Self::Ready => crate::i18n::tr("手机通知流转已就绪", "Notification relay is ready"),
-            Self::PermissionDenied => crate::i18n::tr(
-                "等待手机授予通知流转权限，授权后将继续协商",
-                "Waiting for notification permission on your phone",
-            ),
-            Self::SwitchOff => crate::i18n::tr(
-                "手机通知流转开关已关闭，请在手机上开启",
-                "Notification relay is turned off on your phone",
-            ),
+            Self::Ready => tr!(operations::notification_relay_is_ready),
+            Self::PermissionDenied => tr!(operations::waiting_permission),
+            Self::SwitchOff => tr!(operations::disabled_on_phone),
             Self::Failed => {
-                crate::i18n::tr("手机拒绝了通知流转请求", "Phone declined notification relay")
+                tr!(operations::phone_declined_notification_relay)
             }
-            Self::TimedOut => crate::i18n::tr(
-                "手机未回应通知流转请求，请检查手机权限后重新连接",
-                "Phone did not respond. Check permissions and reconnect.",
-            ),
+            Self::TimedOut => tr!(operations::phone_timeout),
         }
     }
 }

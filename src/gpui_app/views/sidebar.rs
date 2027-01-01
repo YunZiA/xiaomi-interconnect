@@ -108,7 +108,7 @@ impl InterconnectWorkspace {
                                     .text_size(px(FONT_CAPTION_COMPACT))
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(palette.text_muted)
-                                    .child(crate::i18n::tr("云服务", "Cloud")),
+                                    .child(tr!(common::cloud)),
                             )
                             .child(self.render_sidebar_item_row(
                                 "sb-cloud-gallery",
@@ -281,13 +281,13 @@ impl InterconnectWorkspace {
     ) -> impl IntoElement {
         let snapshot = self.snapshot(cx);
         let display_name = if !snapshot.logged_in {
-            crate::i18n::tr("未登录账号", "Sign In").to_owned()
+            tr!(navigation::sign_in).to_owned()
         } else if !snapshot.account_nickname.is_empty() {
             snapshot.account_nickname.clone()
         } else if !snapshot.account_user_id.is_empty() {
             snapshot.account_user_id.clone()
         } else {
-            crate::i18n::tr("小米账号", "Xiaomi Account").to_owned()
+            tr!(brand::account).to_owned()
         };
 
         let hover_bg: gpui::Hsla = palette.surface_hover;
@@ -393,7 +393,7 @@ impl InterconnectWorkspace {
                     palette.text_primary,
                     palette,
                 )
-                .with_hint(crate::i18n::tr("返回", "Back"), palette)
+                .with_hint(tr!(common::back), palette)
                 .debug_selector(|| "detail-back".into())
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(cx.listener(|this, _, _, cx| this.close_inline_detail(cx))),

@@ -73,7 +73,7 @@ async fn restore_default_does_not_require_the_missing_secondary_certificate(cx: 
         assert!(view.confirm.as_deref().is_none());
         assert_eq!(
             view.feedback.read(cx).message().as_deref(),
-            Some(crate::i18n::tr("已恢复默认身份方案", "Default identity settings restored")),
+            Some(tr!(identity::default_identity_settings_restored)),
         );
         // 隔离快照没有订阅后台，按生产路径取回命令后的配置再绘制。
         let saved = backend.client.settings().snapshot().device_profile;

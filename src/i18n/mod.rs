@@ -6,12 +6,24 @@
 //! - 持久化权威唯一归属 `AppConfig.language`（`config.json`），本模块仅维护进程内只读原子镜像；
 //! - 测试环境下通过线程局部覆盖隔离语言切换，避免 `cargo test` 并行用例互相污染。
 
+// 显式传入本进程解析出的语言，避免重复维护语言状态，并保留并行测试的线程隔离。
+// 参数按引用传给格式化器，与原生 format! 一样不消耗调用者的值。
+macro_rules! tr {
+    ($group:ident::$key:ident, $($name:ident = $value:expr),+ $(,)?) => {
+        $crate::text::$group::$key::get!($crate::i18n::current_locale(), $($name = &$value),+)
+    };
+    ($group:ident::$key:ident $(, $value:expr)? $(,)?) => {
+        $crate::text::$group::$key::get($crate::i18n::current_locale() $(, &$value)?)
+    };
+}
+
 pub mod common;
 pub mod device;
 pub mod errors;
 pub mod host;
 pub mod os_locale;
 
+pub use crate::Locale;
 use serde::{Deserialize, Serialize};
 
 #[cfg(not(test))]
@@ -72,7 +84,7 @@ impl LanguagePreference {
     /// 设置页分段按钮标签：语言自称固定原生文字，避免用户误切语言后找不到切回入口。
     pub fn option_label(self) -> &'static str {
         match self {
-            Self::System => tr("跟随系统", "System"),
+            Self::System => tr!(common::system),
             Self::ZhCn => "简体中文",
             Self::EnUs => "English",
         }
@@ -95,13 +107,6 @@ impl LanguagePreference {
             _ => Self::System,
         }
     }
-}
-
-/// 实际生效的界面语言（编译期穷举，杜绝遗漏翻译）。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Locale {
-    ZhCn,
-    EnUs,
 }
 
 impl Locale {
@@ -169,21 +174,6 @@ pub fn current_locale() -> Locale {
     current_language_preference().resolve(os_locale())
 }
 
-/// 按指定语言返回静态文案（编译期穷举且零堆分配）。
-#[inline]
-pub const fn tr_for(locale: Locale, zh: &'static str, en: &'static str) -> &'static str {
-    match locale {
-        Locale::ZhCn => zh,
-        Locale::EnUs => en,
-    }
-}
-
-/// 按当前生效语言返回静态文案（零堆分配，适用于 GPUI 高频渲染路径）。
-#[inline]
-pub fn tr(zh: &'static str, en: &'static str) -> &'static str {
-    tr_for(current_locale(), zh, en)
-}
-
 /// 测试辅助：在当前线程作用域内临时切换有效语言，退出或 panic 时自动恢复。
 #[cfg(test)]
 pub(crate) fn with_test_locale<R>(locale: Locale, f: impl FnOnce() -> R) -> R {
@@ -236,7 +226,10 @@ mod tests {
             serde_json::from_str::<LanguagePreference>("\"en\"").unwrap(),
             LanguagePreference::EnUs
         );
-        assert_eq!(LanguagePreference::from_code("unknown"), LanguagePreference::System);
+        assert_eq!(
+            LanguagePreference::from_code("unknown"),
+            LanguagePreference::System
+        );
     }
 
     #[test]
@@ -249,14 +242,35 @@ mod tests {
             LanguagePreference::System.resolve(Locale::EnUs),
             Locale::EnUs
         );
-        assert_eq!(
-            LanguagePreference::ZhCn.resolve(Locale::EnUs),
-            Locale::ZhCn
-        );
-        assert_eq!(
-            LanguagePreference::EnUs.resolve(Locale::ZhCn),
-            Locale::EnUs
-        );
+        assert_eq!(LanguagePreference::ZhCn.resolve(Locale::EnUs), Locale::ZhCn);
+        assert_eq!(LanguagePreference::EnUs.resolve(Locale::ZhCn), Locale::EnUs);
+    }
+
+    #[test]
+    fn localized_messages_follow_preference_and_keep_arguments_literal() {
+        with_test_preference(LanguagePreference::System, Locale::EnUs, || {
+            assert_eq!(common::relative_time(3600), "1 hr ago");
+            assert_eq!(common::relative_time(7200), "2 hrs ago");
+            assert_eq!(common::relative_time(86400), "1 day ago");
+            assert_eq!(common::relative_time(172800), "2 days ago");
+            assert_eq!(host::notify_media_received("图片"), "Image Received");
+            assert_eq!(
+                host::notify_mishare_sent_body("{name}"),
+                "{name} sent successfully"
+            );
+            set_language_preference(LanguagePreference::ZhCn);
+            assert_eq!(common::relative_time(3599), "59 分钟前");
+            assert_eq!(common::relative_time(3600), "1 小时前");
+            assert_eq!(host::notify_media_received("图片"), "收到图片");
+            assert_eq!(
+                host::notify_mishare_sent_body("{name}"),
+                "{name} 已成功传输"
+            );
+            assert_eq!(
+                host::windows_sendto_shortcut_file_for(Locale::EnUs),
+                "Xiaomi MiShare.lnk"
+            );
+        });
     }
 
     #[test]
@@ -271,7 +285,7 @@ mod tests {
             assert_eq!(LanguagePreference::System.option_label(), "System");
             assert_eq!(LanguagePreference::ZhCn.option_label(), "简体中文");
             assert_eq!(LanguagePreference::EnUs.option_label(), "English");
-            assert_eq!(tr("中文", "English"), "English");
+            assert_eq!(common::app_name(), "Xiaomi Interconnect");
         });
 
         assert_eq!(current_locale(), Locale::ZhCn);

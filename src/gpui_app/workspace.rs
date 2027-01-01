@@ -162,10 +162,7 @@ impl InterconnectWorkspace {
                     if let crate::application_api::UpdaterPhase::Error { message, .. } =
                         &snapshot.updater.phase
                     {
-                        let toast = match crate::i18n::current_locale() {
-                            crate::i18n::Locale::ZhCn => format!("更新失败：{message}"),
-                            crate::i18n::Locale::EnUs => format!("Update failed: {message}"),
-                        };
+                        let toast = tr!(common::update_failed, message);
                         this.show_toast(toast, cx);
                     }
                 }
@@ -313,10 +310,7 @@ impl InterconnectWorkspace {
         self.announced_account = Some(key);
         self.close_login_view(cx);
         self.show_toast(
-            crate::i18n::tr(
-                "小米账号已连接并开启同步",
-                "Xiaomi Account connected and syncing",
-            ),
+            tr!(navigation::xiaomi_account_connected_and_syncing),
             cx,
         );
         self.sync_cloud_all(cx);
@@ -350,11 +344,11 @@ impl InterconnectWorkspace {
 
     pub(crate) fn current_view_title(&self) -> String {
         if self.route.login_open {
-            return crate::i18n::tr("连接小米账号", "Sign in to Xiaomi Account").into();
+            return tr!(navigation::sign_in_to_xiaomi_account).into();
         }
         match self.route.detail {
-            Some(InlineSubpage::DeviceDetail) => crate::i18n::tr("设备详情", "Device Details").into(),
-            Some(InlineSubpage::ItemDetail) => crate::i18n::tr("记录详情", "Item Details").into(),
+            Some(InlineSubpage::DeviceDetail) => tr!(navigation::device_details).into(),
+            Some(InlineSubpage::ItemDetail) => tr!(navigation::item_details).into(),
             None => self.route.nav.label().into(),
         }
     }
@@ -560,10 +554,7 @@ impl InterconnectWorkspace {
     ) {
         if !self.snapshot(cx).logged_in {
             self.show_toast(
-                crate::i18n::tr(
-                    "请先登录小米账号后再使用小米互传发送",
-                    "Please sign in to your Xiaomi Account before sending with MiShare",
-                ),
+                tr!(navigation::sign_in_required),
                 cx,
             );
             return;

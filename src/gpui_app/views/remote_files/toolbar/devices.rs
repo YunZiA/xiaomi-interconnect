@@ -8,7 +8,6 @@ use crate::gpui_app::components::{
     ui_fraction_bar, ToolHint, FONT_BODY_COMPACT, FONT_CAPTION, FONT_MD, PAGE_CONTROL_HEIGHT_PX,
     RADIUS_MD,
 };
-use crate::i18n::{current_locale, tr, Locale};
 use gpui::{
     div, prelude::*, px, svg, Context, Div, FontWeight, MouseButton, Role, SharedString, Stateful,
 };
@@ -20,18 +19,11 @@ fn storage_usage(state: &RemoteDeviceFileState) -> Option<(SharedString, f32)> {
         .first()
         .filter(|info| info.total_size > 0)?;
     let used = info.total_size.saturating_sub(info.available_size);
-    let label = match current_locale() {
-        Locale::ZhCn => format!(
-            "已用 {} / {}",
-            format_bytes(used),
-            format_bytes(info.total_size)
-        ),
-        Locale::EnUs => format!(
-            "Used {} / {}",
-            format_bytes(used),
-            format_bytes(info.total_size)
-        ),
-    };
+    let label = tr!(
+        remote_files::storage_usage,
+        used = format_bytes(used),
+        total = format_bytes(info.total_size)
+    );
     Some((label.into(), used as f32 / info.total_size as f32))
 }
 
@@ -125,10 +117,7 @@ impl RemoteFilesView {
                     .py_1p5()
                     .text_size(px(FONT_CAPTION))
                     .text_color(palette.text_muted)
-                    .child(tr(
-                        "暂无支持远程文件的设备",
-                        "No devices support remote files",
-                    )),
+                    .child(tr!(remote_files::no_devices_support_remote_files)),
             );
         }
         let options = devices.into_iter().enumerate().map(|(idx, (id, name))| {

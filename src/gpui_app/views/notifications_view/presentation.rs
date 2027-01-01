@@ -1,7 +1,6 @@
 //! 通知历史只在展示时拆分标题、归并日期，搜索和复制始终使用原文。
 
 use crate::application_api::{local_history_time, NotificationHistoryView};
-use crate::i18n::{current_locale, tr, Locale};
 use chrono::{Datelike, NaiveDate};
 
 /// 每条历史仍占一个虚拟列表项。日期标题属于组内第一项，续页不会改变之前各项的索引。
@@ -37,7 +36,7 @@ impl<'a> NotificationRow<'a> {
         let last_in_day = !items.get(idx + 1).is_some_and(same_day);
         let time_label = match local {
             Some(dt) => dt.format("%H:%M").to_string(),
-            None if item.time_label.trim().is_empty() => tr("刚刚", "Just now").into(),
+            None if item.time_label.trim().is_empty() => tr!(common::just_now).into(),
             None => item.time_label.trim().into(),
         };
         let raw = item.title.trim();
@@ -67,10 +66,10 @@ impl<'a> NotificationRow<'a> {
             device_label: (show_device_name && !device.is_empty()).then_some(device),
             time_label,
             badge_char: app.chars().chain(title.chars()).next().unwrap_or(
-                match current_locale() {
-                    Locale::ZhCn => '通',
-                    Locale::EnUs => 'N',
-                },
+                tr!(notifications::notification_initial)
+                    .chars()
+                    .next()
+                    .expect("图标占位字符不能为空"),
             ),
         }
     }
@@ -86,17 +85,11 @@ impl<'a> NotificationRow<'a> {
 
 fn day_label(day: Option<NaiveDate>, today: NaiveDate) -> String {
     match day {
-        None => tr("其他通知", "Other").into(),
-        Some(day) if day == today => tr("今天", "Today").into(),
-        Some(day) if Some(day) == today.pred_opt() => tr("昨天", "Yesterday").into(),
-        Some(day) if day.year() == today.year() => match current_locale() {
-            Locale::ZhCn => day.format("%-m月%-d日").to_string(),
-            Locale::EnUs => day.format("%b %-d").to_string(),
-        },
-        Some(day) => match current_locale() {
-            Locale::ZhCn => day.format("%Y年%-m月%-d日").to_string(),
-            Locale::EnUs => day.format("%b %-d, %Y").to_string(),
-        },
+        None => tr!(notifications::other).into(),
+        Some(day) if day == today => tr!(common::today).into(),
+        Some(day) if Some(day) == today.pred_opt() => tr!(common::yesterday).into(),
+        Some(day) if day.year() == today.year() => day.format(tr!(date::month_day)).to_string(),
+        Some(day) => day.format(tr!(date::full_date)).to_string(),
     }
 }
 

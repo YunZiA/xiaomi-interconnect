@@ -10,21 +10,14 @@ use crate::gpui_app::components::{
     RECORD_TITLE_OFFSET_PX,
 };
 use crate::gpui_app::theme::ThemePalette;
-use crate::i18n::{current_locale, tr, Locale};
 use gpui::{div, prelude::*, px, Context, Div, FontWeight};
 
 fn direction(item: &MiShareTransferView) -> String {
     match (item.is_inbound, item.peer_device_name.as_str()) {
-        (true, "") => tr("接收", "Received").into(),
-        (false, "") => tr("发送", "Sent").into(),
-        (true, name) => match current_locale() {
-            Locale::ZhCn => format!("来自 {name}"),
-            Locale::EnUs => format!("From {name}"),
-        },
-        (false, name) => match current_locale() {
-            Locale::ZhCn => format!("发往 {name}"),
-            Locale::EnUs => format!("To {name}"),
-        },
+        (true, "") => tr!(mishare::received).into(),
+        (false, "") => tr!(mishare::sent).into(),
+        (true, name) => tr!(common::from_device, name),
+        (false, name) => tr!(mishare::to_device, name),
     }
 }
 
@@ -172,7 +165,7 @@ impl MiShareView {
                     palette.text_secondary,
                     palette,
                 )
-                .with_hint(tr("取消传输", "Cancel transfer"), palette)
+                .with_hint(tr!(mishare::cancel_transfer), palette)
                 .rounded_full()
                 .bg(palette.subtle_btn_bg)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -198,7 +191,7 @@ impl MiShareView {
                 .child(
                     ui_button(
                         ("mishare-row-open-file", idx),
-                        tr("打开", "Open"),
+                        tr!(common::open),
                         ButtonVariant::Subtle,
                         ButtonSize::Sm,
                         palette,
@@ -208,7 +201,7 @@ impl MiShareView {
                     .rounded_full()
                     .px_4()
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.open_path(&file, tr("文件", "file"), cx);
+                        this.open_path(&file, tr!(mishare::file), cx);
                     })),
                 )
                 .when_some(parent, |row, dir| {
@@ -219,24 +212,24 @@ impl MiShareView {
                             palette.text_muted,
                             palette,
                         )
-                        .with_hint(tr("打开所在目录", "Show in folder"), palette)
+                        .with_hint(tr!(mishare::show_in_folder), palette)
                         .debug_selector(|| format!("mishare-directory-{idx}"))
                         .rounded_full()
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_path(&dir, tr("目录", "folder"), cx);
+                            this.open_path(&dir, tr!(mishare::folder), cx);
                         })),
                     )
                 })
         } else {
-            actions.child(status(tr("文件不可用", "Unavailable"), palette.text_secondary))
+            actions.child(status(tr!(mishare::unavailable), palette.text_secondary))
         };
         actions.child(
             record_delete_button(
                 ("mishare-row-delete", idx),
-                tr("删除记录", "Delete transfer"),
+                tr!(mishare::delete_transfer),
                 palette,
             )
-            .with_hint(tr("删除记录", "Delete transfer"), palette)
+            .with_hint(tr!(mishare::delete_transfer), palette)
             .debug_selector(|| format!("mishare-delete-{idx}"))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.run_action(TransferAction::Remove(id.clone()), cx);

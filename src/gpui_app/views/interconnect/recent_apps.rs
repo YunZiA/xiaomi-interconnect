@@ -5,7 +5,6 @@ use std::collections::HashSet;
 use super::InterconnectView;
 use crate::application_api::{events::Domain, Business};
 use crate::gpui_app::views::page::available_owner;
-use crate::i18n::{current_locale, tr, Locale};
 use gpui::Context;
 
 /// 账号代次、对端设备 ID、本机投屏身份。业务重新分配时不能复用原身份的在途请求。
@@ -92,14 +91,11 @@ impl InterconnectView {
                 if let Some(name) = manual_name {
                     match result {
                         Ok(()) => this.show_toast(
-                            match current_locale() {
-                                Locale::ZhCn => format!("已同步「{name}」最近应用列表"),
-                                Locale::EnUs => format!("Synced recent apps for {name}"),
-                            },
+                            tr!(devices::recent_apps_synced, name),
                             cx,
                         ),
                         Err(err) => {
-                            this.report_error(tr("同步最近应用", "Sync recent apps"), err, cx)
+                            this.report_error(tr!(devices::sync_recent_apps), err, cx)
                         }
                     }
                 }

@@ -202,24 +202,24 @@ fn confirm_window_traffic_light_position() -> Option<gpui::Point<gpui::Pixels>> 
 pub(crate) fn refresh_macos_app_menus(cx: &mut App) {
     let dev_attach = is_dev_attach_mode();
     let quit_label = if dev_attach {
-        crate::i18n::tr("关闭调试界面", "Close Debug UI")
+        tr!(common::close_debug_ui)
     } else {
-        crate::i18n::tr("退出小米互联", "Quit Xiaomi Interconnect")
+        tr!(common::quit_xiaomi_interconnect)
     };
     cx.set_menus(vec![gpui::Menu {
         name: crate::i18n::common::app_name().into(),
         items: vec![
             gpui::MenuItem::os_submenu(
-                crate::i18n::tr("服务", "Services"),
+                tr!(common::services),
                 gpui::SystemMenuType::Services,
             ),
             gpui::MenuItem::separator(),
             gpui::MenuItem::action(
-                crate::i18n::tr("隐藏小米互联", "Hide Xiaomi Interconnect"),
+                tr!(common::hide_xiaomi_interconnect),
                 MacHideApp,
             ),
-            gpui::MenuItem::action(crate::i18n::tr("隐藏其他", "Hide Others"), MacHideOthers),
-            gpui::MenuItem::action(crate::i18n::tr("全部显示", "Show All"), MacShowAll),
+            gpui::MenuItem::action(tr!(common::hide_others), MacHideOthers),
+            gpui::MenuItem::action(tr!(common::show_all), MacShowAll),
             gpui::MenuItem::separator(),
             gpui::MenuItem::action(quit_label, MacQuitApp),
         ],
@@ -269,11 +269,11 @@ fn open_mishare_confirm_window_in_app(
     let decision_sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(auto_accept));
     let decision_sent_close = std::sync::Arc::clone(&decision_sent);
     let init_title = if network_switch {
-        crate::i18n::tr("异网互传", "Cross-Network Transfer")
+        tr!(common::cross_network_transfer)
     } else if auto_accept {
-        crate::i18n::tr("正在接收", "Receiving")
+        tr!(common::receiving)
     } else {
-        crate::i18n::tr("接收文件", "Receive File")
+        tr!(common::receive_file)
     };
     let (initial_size, min_size) = mishare_window::window_sizes();
     let bounds = Bounds::centered(None, initial_size, cx);

@@ -10,7 +10,6 @@ use crate::gpui_app::components::{
 };
 use crate::gpui_app::components::{FocusScopeExt, FocusableControlExt, WindowDragExt};
 use crate::gpui_app::theme::{current_theme_mode, ThemePalette};
-use crate::i18n::tr;
 
 impl Render for LoginView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -85,7 +84,7 @@ impl LoginView {
                         .child(
                             ui_button(
                                 "compact-login-quit-daemon",
-                                tr("退出服务", "Quit"),
+                                tr!(login::quit),
                                 ButtonVariant::Ghost,
                                 ButtonSize::Sm,
                                 palette,
@@ -114,7 +113,7 @@ impl LoginView {
                                 palette.text_secondary,
                                 palette,
                             )
-                            .with_hint(tr("关闭窗口", "Close window"), palette)
+                            .with_hint(tr!(login::close_window), palette)
                             .on_click(cx.listener(|this, _, window, _| {
                                 this.cancel_qr_session();
                                 crate::gpui_app::hide_active_workspace_window(window);
@@ -135,19 +134,19 @@ impl LoginView {
             (LoginMode::Qr, _) => (
                 "login-mode-password",
                 None,
-                tr("密码登录", "Sign in with password"),
+                tr!(login::sign_in_with_password),
                 Some(LoginMode::Password),
             ),
             (LoginMode::Password, LoginStage::Credentials) => (
                 "login-mode-qr",
                 None,
-                tr("扫码登录", "Sign in with QR code"),
+                tr!(login::sign_in_with_qr_code),
                 Some(LoginMode::Qr),
             ),
             (LoginMode::Password, LoginStage::EnterCode(_)) => (
                 "login-back",
                 Some("icons/arrow_left.svg"),
-                tr("返回", "Back"),
+                tr!(common::back),
                 None,
             ),
         };

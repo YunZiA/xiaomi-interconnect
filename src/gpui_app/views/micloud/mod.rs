@@ -26,18 +26,17 @@ use crate::gpui_app::components::{
 };
 use crate::gpui_app::store::ViewServices;
 use crate::gpui_app::theme::ThemePalette;
-use crate::i18n::{current_locale, tr, Locale};
 
 pub(super) use crate::application_api::format_bytes;
 
 /// 将持久化的系统相册名称映射为当前语言的显示名称。
 pub(super) fn display_album_name(raw: &str) -> &str {
     match raw {
-        "相机" => tr("相机", "Camera"),
-        "截屏" => tr("截屏", "Screenshots"),
-        "所有视频" => tr("所有视频", "Videos"),
-        "最近删除" => tr("最近删除", "Recently Deleted"),
-        "默认相册" => tr("默认相册", "Default Album"),
+        "相机" => tr!(cloud::camera),
+        "截屏" => tr!(cloud::screenshots),
+        "所有视频" => tr!(cloud::videos),
+        "最近删除" => tr!(common::recently_deleted),
+        "默认相册" => tr!(cloud::default_album),
         other => other,
     }
 }
@@ -45,10 +44,10 @@ pub(super) fn display_album_name(raw: &str) -> &str {
 /// 将持久化的系统笔记文件夹名称映射为当前语言的显示名称。
 pub(super) fn display_note_folder_name(raw: &str) -> &str {
     match raw {
-        "全部笔记" => tr("全部笔记", "All Notes"),
-        "未分类" => tr("未分类", "Uncategorized"),
-        "默认文件夹" => tr("默认文件夹", "Default Folder"),
-        "最近删除" => tr("最近删除", "Recently Deleted"),
+        "全部笔记" => tr!(common::all_notes),
+        "未分类" => tr!(common::uncategorized),
+        "默认文件夹" => tr!(cloud::default_folder),
+        "最近删除" => tr!(common::recently_deleted),
         other => other,
     }
 }
@@ -78,56 +77,41 @@ pub(super) fn format_official_note_list_date(ts_ms: i64) -> String {
     if dt.year() == now.year() && dt.ordinal() == now.ordinal() {
         hhmm
     } else if dt.year() == now.year() && dt.ordinal() + 1 == now.ordinal() {
-        match current_locale() {
-            Locale::ZhCn => format!("昨天 {hhmm}"),
-            Locale::EnUs => format!("Yesterday {hhmm}"),
-        }
+        tr!(cloud::yesterday, hhmm)
     } else if dt.year() == now.year() {
-        match current_locale() {
-            Locale::ZhCn => format!("{}月{}日", dt.month(), dt.day()),
-            Locale::EnUs => dt.format("%b %-d").to_string(),
-        }
+        dt.format(tr!(date::month_day)).to_string()
     } else {
-        match current_locale() {
-            Locale::ZhCn => format!("{}年{}月{}日", dt.year(), dt.month(), dt.day()),
-            Locale::EnUs => dt.format("%b %-d, %Y").to_string(),
-        }
+        dt.format(tr!(date::full_date)).to_string()
     }
 }
 
 pub(super) fn format_timestamp_ms(ts_ms: i64) -> String {
     if ts_ms <= 0 {
-        return tr("刚刚", "Just now").to_string();
+        return tr!(common::just_now).to_string();
     }
     if let Some(dt) = Local.timestamp_millis_opt(ts_ms).single() {
         dt.format("%Y-%m-%d %H:%M").to_string()
     } else {
-        tr("刚刚", "Just now").to_string()
+        tr!(common::just_now).to_string()
     }
 }
 
 pub(super) fn format_official_date_group(ts_ms: i64) -> String {
     if ts_ms <= 0 {
-        return tr("最近上传", "Recently Uploaded").to_string();
+        return tr!(cloud::recently_uploaded).to_string();
     }
     let Some(dt) = Local.timestamp_millis_opt(ts_ms).single() else {
-        return tr("最近上传", "Recently Uploaded").to_string();
+        return tr!(cloud::recently_uploaded).to_string();
     };
     let now = Local::now();
     if dt.year() == now.year() && dt.ordinal() == now.ordinal() {
-        tr("今天", "Today").to_string()
+        tr!(common::today).to_string()
     } else if dt.year() == now.year() && dt.ordinal() + 1 == now.ordinal() {
-        tr("昨天", "Yesterday").to_string()
+        tr!(common::yesterday).to_string()
     } else if dt.year() == now.year() {
-        match current_locale() {
-            Locale::ZhCn => format!("{}月{}日", dt.month(), dt.day()),
-            Locale::EnUs => dt.format("%b %-d").to_string(),
-        }
+        dt.format(tr!(date::month_day)).to_string()
     } else {
-        match current_locale() {
-            Locale::ZhCn => format!("{}年{}月{}日", dt.year(), dt.month(), dt.day()),
-            Locale::EnUs => dt.format("%b %-d, %Y").to_string(),
-        }
+        dt.format(tr!(date::full_date)).to_string()
     }
 }
 
@@ -196,7 +180,7 @@ pub(super) fn render_cloud_error_banner<T: 'static>(
                     .children(notice.needs_authorization.then(|| {
                         ui_button(
                             (id_prefix, 3usize),
-                            tr("立即验证", "Verify"),
+                            tr!(cloud::verify),
                             ButtonVariant::Primary,
                             ButtonSize::Sm,
                             palette,
@@ -211,9 +195,9 @@ pub(super) fn render_cloud_error_banner<T: 'static>(
                         ui_button(
                             (id_prefix, 1usize),
                             if services.cloud_syncing(cx) {
-                                tr("同步中…", "Syncing…")
+                                tr!(common::syncing)
                             } else {
-                                tr("重试", "Retry")
+                                tr!(common::retry)
                             },
                             ButtonVariant::Subtle,
                             ButtonSize::Sm,
@@ -228,7 +212,7 @@ pub(super) fn render_cloud_error_banner<T: 'static>(
                     .child(
                         ui_button(
                             (id_prefix, 2usize),
-                            tr("关闭", "Dismiss"),
+                            tr!(common::dismiss),
                             ButtonVariant::Ghost,
                             ButtonSize::Sm,
                             palette,
@@ -297,7 +281,7 @@ pub(crate) fn render_cloud_auth_modal(
                 .text_size(px(17.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(palette.text_primary)
-                .child(tr("可信设备安全验证", "Trusted Device Verification")),
+                .child(tr!(cloud::trusted_device_verification)),
         )
         .child(
             ui_icon_button(
@@ -307,7 +291,7 @@ pub(crate) fn render_cloud_auth_modal(
                 palette,
             )
             .debug_selector(|| "cloud-auth-close".into())
-            .with_hint(tr("关闭安全验证弹窗", "Close verification dialog"), palette)
+            .with_hint(tr!(cloud::close_verification_dialog), palette)
             .rounded_full()
             .on_click(move |_, _, cx| {
                 close_store.update(cx, |s, cx| s.close_auth_modal(cx));
@@ -375,7 +359,7 @@ pub(crate) fn render_cloud_auth_modal(
             row.child(
                 ui_button(
                     "cloud-auth-later",
-                    tr("稍后", "Later"),
+                    tr!(cloud::later),
                     ButtonVariant::Subtle,
                     ButtonSize::Lg,
                     palette,
@@ -388,9 +372,9 @@ pub(crate) fn render_cloud_auth_modal(
                 ui_button(
                     "cloud-auth-send",
                     if busy {
-                        tr("正在发送…", "Sending…")
+                        tr!(cloud::sending)
                     } else {
-                        tr("发送验证码", "Send Code")
+                        tr!(cloud::send_code)
                     },
                     ButtonVariant::Primary,
                     ButtonSize::Lg,
@@ -411,9 +395,9 @@ pub(crate) fn render_cloud_auth_modal(
                 ui_button(
                     "cloud-auth-send",
                     if busy {
-                        tr("处理中…", "Working…")
+                        tr!(cloud::working)
                     } else {
-                        tr("重新发送", "Resend Code")
+                        tr!(cloud::resend_code)
                     },
                     ButtonVariant::Subtle,
                     ButtonSize::Lg,
@@ -431,9 +415,9 @@ pub(crate) fn render_cloud_auth_modal(
                 ui_button(
                     "cloud-auth-verify",
                     if busy {
-                        tr("正在验证…", "Verifying…")
+                        tr!(cloud::verifying)
                     } else {
-                        tr("验证并同步", "Verify & Sync")
+                        tr!(cloud::verify_sync)
                     },
                     ButtonVariant::Primary,
                     ButtonSize::Lg,
@@ -474,7 +458,7 @@ pub(crate) fn render_cloud_auth_modal(
         .focus_trap_scope(40, &trap_focus, cx)
         .child(ui_modal_dialog(
             "cloud-auth-dialog",
-            tr("可信设备安全验证", "Trusted Device Verification"),
+            tr!(cloud::trusted_device_verification),
             dialog,
         )),
     )

@@ -164,10 +164,7 @@ impl ControlCenterModal {
                         }
                     }
                     Err(error) => {
-                        let msg = match crate::i18n::current_locale() {
-                            crate::i18n::Locale::ZhCn => format!("{failure}：{error}"),
-                            crate::i18n::Locale::EnUs => format!("{failure}: {error}"),
-                        };
+                        let msg = tr!(settings::failure_detail, failure = failure, error = error);
                         this.show_toast(msg, cx);
                     }
                 }
@@ -185,7 +182,7 @@ impl ControlCenterModal {
         let device_name_input = cx.new(|cx| {
             let mut input = TextInput::new_localized(
                 cx,
-                || crate::i18n::tr("请输入本机名称", "Enter device name"),
+                || tr!(settings::enter_device_name),
                 false,
             )
             .with_tab_index(4)
@@ -291,7 +288,7 @@ impl ControlCenterModal {
             |snapshot| snapshot.history_persistence_enabled = false,
             move |client| async move { client.settings().set_history_persistence(false).await },
             None,
-            crate::i18n::tr("保存历史记录开关失败", "Failed to save history setting"),
+            tr!(common::failed_to_save_history_setting),
             cx,
         );
         window.focus(&self.focus_handle, cx);
@@ -309,10 +306,7 @@ impl ControlCenterModal {
             directories: true,
             multiple: false,
             prompt: Some(
-                crate::i18n::tr(
-                    "选择小米互传接收文件保存位置",
-                    "Choose MiShare download folder",
-                )
+                tr!(settings::choose_mishare_download_folder)
                 .into(),
             ),
         });
@@ -326,11 +320,8 @@ impl ControlCenterModal {
                             move |client| async move {
                                 client.settings().set_mishare_save_dir(dir).await
                             },
-                            Some(crate::i18n::tr(
-                                "已更新小米互传保存位置",
-                                "MiShare download folder updated",
-                            )),
-                            crate::i18n::tr("设置保存目录失败", "Failed to update download folder"),
+                            Some(tr!(settings::mishare_download_folder_updated)),
+                            tr!(settings::failed_to_update_download_folder),
                             cx,
                         );
                     });
@@ -501,16 +492,13 @@ impl Render for ControlCenterModal {
                         trap_focus: self.disable_history_focus.clone(),
                         cancel_focus: self.disable_history_cancel_focus.clone(),
                         confirm_focus: self.disable_history_confirm_focus.clone(),
-                        title: crate::i18n::tr("关闭剪贴板历史？", "Turn Off Clipboard History?")
+                        title: tr!(settings::turn_off_clipboard_history)
                             .into(),
                         preview: None,
-                        body: crate::i18n::tr(
-                            "将删除本机保存的所有剪贴板记录，包含收藏内容。此操作无法撤销。",
-                            "This will delete all clipboard items saved on this device, including favorites. This action cannot be undone.",
-                        )
+                        body: tr!(settings::clear_history_confirm)
                         .into(),
-                        cancel_label: crate::i18n::tr("取消", "Cancel").into(),
-                        confirm_label: crate::i18n::tr("关闭并删除", "Turn Off and Delete").into(),
+                        cancel_label: tr!(common::cancel).into(),
+                        confirm_label: tr!(settings::turn_off_and_delete).into(),
                         destructive: true,
                         palette,
                     },

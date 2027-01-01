@@ -9,7 +9,7 @@ use crate::gpui_app::{
     },
     theme::ThemePalette,
 };
-use crate::i18n::{current_locale, tr, Locale};
+use crate::i18n::{current_locale, Locale};
 use gpui::{div, prelude::*, px, Context, Div, FontWeight};
 
 const PAGE: usize = 25;
@@ -34,20 +34,20 @@ const BUSINESSES: &[&str] = &[
 
 pub(super) fn business_label(key: &'static str) -> &'static str {
     match key {
-        "全部" => tr("全部", "All"),
-        "设备" => tr("设备", "Devices"),
-        "蓝牙" => tr("蓝牙", "Bluetooth"),
-        "账号" => tr("账号", "Account"),
-        "剪贴板" => tr("剪贴板", "Clipboard"),
-        "互传" => tr("互传", "MiShare"),
-        "投屏" => tr("投屏", "Mirroring"),
-        "文件" => tr("文件", "Files"),
-        "通知" => tr("通知", "Notifications"),
-        "响铃" => tr("响铃", "Ring"),
-        "热点" => tr("热点", "Hotspot"),
-        "云服务" => tr("云服务", "Cloud"),
-        "更新" => tr("更新", "Updates"),
-        "系统" => tr("系统", "System"),
+        "全部" => tr!(common::all),
+        "设备" => tr!(logs::devices),
+        "蓝牙" => tr!(common::bluetooth),
+        "账号" => tr!(logs::account),
+        "剪贴板" => tr!(common::clipboard),
+        "互传" => tr!(logs::mishare),
+        "投屏" => tr!(logs::mirroring),
+        "文件" => tr!(common::files),
+        "通知" => tr!(logs::notifications),
+        "响铃" => tr!(common::ring),
+        "热点" => tr!(logs::hotspot),
+        "云服务" => tr!(common::cloud),
+        "更新" => tr!(logs::updates),
+        "系统" => tr!(logs::system),
         other => other,
     }
 }
@@ -102,7 +102,7 @@ impl ControlCenterModal {
 
     fn options(&self, picker: Picker, p: ThemePalette, cx: &Context<Self>) -> Div {
         let logs = &self.logs;
-        let all_label = tr("全部", "All");
+        let all_label = tr!(common::all);
         let options: Vec<(String, bool)> = match picker {
             Picker::Role => ROLES
                 .iter()
@@ -144,15 +144,10 @@ impl ControlCenterModal {
                 .iter()
                 .map(|&n| {
                     (
-                        match current_locale() {
-                            Locale::ZhCn => format!("{n} 份"),
-                            Locale::EnUs => {
-                                if n == 1 {
-                                    "1 copy".into()
-                                } else {
-                                    format!("{n} copies")
-                                }
-                            }
+                        if n == 1 {
+                            tr!(logs::one_copy).to_owned()
+                        } else {
+                            tr!(logs::copies, n)
                         },
                         n == logs.report.settings.backups,
                     )
@@ -170,14 +165,8 @@ impl ControlCenterModal {
             .text_size(px(FONT_CAPTION))
             .text_color(p.text_secondary);
         let note = match picker {
-            Picker::Logging => Some(tr(
-                "写入等级对所有进程生效。自动沿用 RUST_LOG，默认 INFO。",
-                "Write level applies to all processes. Auto follows RUST_LOG (default: INFO).",
-            )),
-            Picker::Retention => Some(tr(
-                "每个文件满 32 MiB 轮转。减少份数会删除较早的备份。",
-                "Rotates at 32 MiB per file. Reducing copies deletes older backups.",
-            )),
+            Picker::Logging => Some(tr!(logs::log_level_hint)),
+            Picker::Retention => Some(tr!(logs::rotation_hint)),
             _ => None,
         };
         if let Some(note) = note {
@@ -241,7 +230,7 @@ impl ControlCenterModal {
         let settings = logs.report.settings;
         let confirming = self.confirm.is_confirming("clear-logs");
         let severity = if logs.severity == LogLevel::Auto {
-            tr("全部", "All")
+            tr!(common::all)
         } else {
             logs.severity.label()
         };
@@ -267,9 +256,9 @@ impl ControlCenterModal {
                         action(
                             "logs-pause",
                             if logs.paused {
-                                tr("继续", "Resume")
+                                tr!(logs::resume)
                             } else {
-                                tr("暂停", "Pause")
+                                tr!(logs::pause)
                             },
                             ButtonVariant::Subtle,
                             p,
@@ -286,11 +275,8 @@ impl ControlCenterModal {
                         Picker::Business,
                         "logs-business",
                         logs.business.map_or_else(
-                            || tr("业务", "Module").to_owned(),
-                            |b| match current_locale() {
-                                Locale::ZhCn => format!("业务：{}", business_label(b)),
-                                Locale::EnUs => format!("Module: {}", business_label(b)),
-                            },
+                            || tr!(logs::module).to_owned(),
+                            |b| tr!(logs::module_filter, business_label(b)),
                         ),
                         p,
                         cx,
@@ -299,11 +285,8 @@ impl ControlCenterModal {
                         Picker::Role,
                         "logs-role",
                         logs.role.map_or_else(
-                            || tr("进程", "Process").to_owned(),
-                            |r| match current_locale() {
-                                Locale::ZhCn => format!("进程：{}", r.label()),
-                                Locale::EnUs => format!("Process: {}", r.label()),
-                            },
+                            || tr!(logs::process).to_owned(),
+                            |r| tr!(logs::process_filter, r.label()),
                         ),
                         p,
                         cx,
@@ -312,12 +295,9 @@ impl ControlCenterModal {
                         Picker::Severity,
                         "logs-level",
                         if logs.severity == LogLevel::Auto {
-                            tr("级别", "Level").to_owned()
+                            tr!(logs::level).to_owned()
                         } else {
-                            match current_locale() {
-                                Locale::ZhCn => format!("级别：{severity}"),
-                                Locale::EnUs => format!("Level: {severity}"),
-                            }
+                            tr!(logs::level_filter, severity)
                         },
                         p,
                         cx,
@@ -329,20 +309,14 @@ impl ControlCenterModal {
                     .child(self.picker_button(
                         Picker::Logging,
                         "logs-writing",
-                        match current_locale() {
-                            Locale::ZhCn => format!("写入：{}", settings.level.label()),
-                            Locale::EnUs => format!("Write: {}", settings.level.label()),
-                        },
+                        tr!(logs::write_level, settings.level.label()),
                         p,
                         cx,
                     ))
                     .child(self.picker_button(
                         Picker::Retention,
                         "logs-copies",
-                        match current_locale() {
-                            Locale::ZhCn => format!("备份：{} 份", settings.backups),
-                            Locale::EnUs => format!("Backups: {}", settings.backups),
-                        },
+                        tr!(logs::backup_count, settings.backups),
                         p,
                         cx,
                     ))
@@ -351,9 +325,9 @@ impl ControlCenterModal {
                         action(
                             "logs-clear",
                             if confirming {
-                                tr("确认清空", "Confirm Clear")
+                                tr!(logs::confirm_clear)
                             } else {
-                                tr("清理日志", "Clear Logs")
+                                tr!(logs::clear_logs)
                             },
                             if confirming {
                                 ButtonVariant::DangerTint
@@ -371,16 +345,14 @@ impl ControlCenterModal {
             panel = panel.child(self.options(picker, p, cx));
         }
         if logs.report.config_invalid {
-            panel = panel.child(div().text_color(p.danger).child(tr(
-                "日志配置无效，请重新选择写入等级或备份份数。",
-                "Invalid log configuration. Please re-select the write level or backup count.",
-            )));
+            panel = panel.child(
+                div()
+                    .text_color(p.danger)
+                    .child(tr!(logs::invalid_settings)),
+            );
         }
         if confirming {
-            panel = panel.child(div().text_color(p.danger).child(tr(
-                "清空所有进程的当前日志、崩溃记录和轮转备份？",
-                "Clear current logs, crash records, and rotated backups for all processes?",
-            )));
+            panel = panel.child(div().text_color(p.danger).child(tr!(logs::clear_confirm)));
         }
         let info = format!("{:.1} MiB", logs.report.bytes as f64 / 1048576.);
         panel = panel.child(
@@ -397,29 +369,21 @@ impl ControlCenterModal {
         if logs.report.skipped > 0 || logs.report.truncated {
             let mut hint = String::new();
             if logs.report.truncated {
-                hint.push_str(tr(
-                    "仅显示近期记录，导出包含所有可校验的日志。",
-                    "Showing recent entries only. Exports include all verified logs.",
-                ));
+                hint.push_str(tr!(logs::recent_only));
             }
             if logs.report.skipped > 0 {
                 if !hint.is_empty() && current_locale() == Locale::EnUs {
                     hint.push(' ');
                 }
-                hint.push_str(&match current_locale() {
-                    Locale::ZhCn => format!("已跳过 {} 条旧版或无效记录。", logs.report.skipped),
-                    Locale::EnUs => {
-                        format!("Skipped {} legacy or invalid entries.", logs.report.skipped)
-                    }
-                });
+                hint.push_str(&tr!(logs::skipped_entries, logs.report.skipped));
             }
             panel = panel.child(div().text_color(p.text_muted).child(hint));
         }
         if count == 0 && !logs.loading && !logs.failed {
             panel = panel.child(div().py_5().text_center().child(if logs.lines.is_empty() {
-                tr("暂无日志", "No logs yet")
+                tr!(logs::no_logs_yet)
             } else {
-                tr("没有符合条件的日志", "No matching logs")
+                tr!(logs::no_matching_logs)
             }));
         } else {
             panel = panel.child(
@@ -439,7 +403,7 @@ impl ControlCenterModal {
                     .justify_center()
                     .when(page > 0, |bar| {
                         bar.child(
-                            action("logs-prev", tr("上一页", "Previous"), ButtonVariant::Subtle, p)
+                            action("logs-prev", tr!(logs::previous), ButtonVariant::Subtle, p)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.logs.page = page - 1;
                                     reset_scroll("control-center-scroll");
@@ -450,7 +414,7 @@ impl ControlCenterModal {
                     .child(format!("{} / {pages}", page + 1))
                     .when(page + 1 < pages, |bar| {
                         bar.child(
-                            action("logs-next", tr("下一页", "Next"), ButtonVariant::Subtle, p)
+                            action("logs-next", tr!(logs::next), ButtonVariant::Subtle, p)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.pause_logs(true, cx);
                                     this.logs.page = page + 1;
@@ -513,7 +477,7 @@ impl ControlCenterModal {
                             div()
                                 .id(("logs-trace", index))
                                 .text_color(p.accent)
-                                .child(tr("追踪", "Trace"))
+                                .child(tr!(logs::trace))
                                 .debug_selector(move || format!("logs-trace-{index}").into())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
@@ -531,12 +495,12 @@ impl ControlCenterModal {
                         div()
                             .id(("logs-copy", index))
                             .text_color(p.accent)
-                            .child(tr("复制", "Copy"))
+                            .child(tr!(common::copy))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.services.copy_text_with_toast(
                                     full.clone(),
-                                    tr("已复制日志详情", "Log details copied"),
+                                    tr!(logs::log_details_copied),
                                     cx,
                                 );
                             })),

@@ -16,15 +16,15 @@ pub enum SidebarNavItem {
 impl SidebarNavItem {
     pub fn label(self) -> &'static str {
         match self {
-            Self::FindDevice => crate::i18n::tr("设备互联", "Interconnect"),
-            Self::Clipboard => crate::i18n::tr("剪贴板", "Clipboard"),
-            Self::MiShare => crate::i18n::tr("小米互传", "MiShare"),
-            Self::Notifications => crate::i18n::tr("通知流转", "Notifications"),
-            Self::RemoteFiles => crate::i18n::tr("文件管理", "Files"),
-            Self::CloudNotes => crate::i18n::tr("笔记", "Notes"),
-            Self::CloudTodos => crate::i18n::tr("待办", "Tasks"),
-            Self::CloudGallery => crate::i18n::tr("相册", "Photos"),
-            Self::CloudFind => crate::i18n::tr("查找设备", "Find Device"),
+            Self::FindDevice => tr!(navigation::interconnect),
+            Self::Clipboard => tr!(common::clipboard),
+            Self::MiShare => tr!(common::mishare),
+            Self::Notifications => tr!(common::notifications),
+            Self::RemoteFiles => tr!(common::file_manager),
+            Self::CloudNotes => tr!(common::notes),
+            Self::CloudTodos => tr!(common::tasks),
+            Self::CloudGallery => tr!(navigation::photos),
+            Self::CloudFind => tr!(navigation::find_device),
         }
     }
 
@@ -57,11 +57,11 @@ pub enum ControlTab {
 impl ControlTab {
     pub fn title(self) -> &'static str {
         match self {
-            Self::Account => crate::i18n::tr("我的账号", "Account"),
-            Self::General => crate::i18n::tr("通用", "General"),
-            Self::Interconnect => crate::i18n::tr("设备互联", "Interconnect"),
-            Self::Diagnostics => crate::i18n::tr("诊断", "Diagnostics"),
-            Self::About => crate::i18n::tr("关于", "About"),
+            Self::Account => tr!(navigation::account),
+            Self::General => tr!(navigation::general),
+            Self::Interconnect => tr!(navigation::interconnect),
+            Self::Diagnostics => tr!(navigation::diagnostics),
+            Self::About => tr!(navigation::about),
         }
     }
 }

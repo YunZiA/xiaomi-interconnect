@@ -146,10 +146,7 @@ impl ControlCenterModal {
                         if view.join_code.revision == revision {
                             view.join_code.hide();
                             view.show_toast(
-                                crate::i18n::tr(
-                                    "组网信息已变化，请重新生成二维码",
-                                    "Network info changed; please generate a new QR code",
-                                ),
+                                tr!(join_code::regenerate_code),
                                 cx,
                             );
                             cx.notify();
@@ -184,22 +181,19 @@ impl ControlCenterModal {
                         div()
                             .text_color(palette.text_primary)
                             .text_size(px(FONT_BODY_LG))
-                            .child(crate::i18n::tr("扫码添加设备", "Add Device via QR Code")),
+                            .child(tr!(join_code::add_device_via_qr_code)),
                     )
                     .child(
                         div()
                             .text_color(palette.text_secondary)
                             .text_size(px(FONT_CAPTION))
-                            .child(crate::i18n::tr(
-                                "请用同一账号、同一局域网的 HyperOS 3 或更新机型扫码",
-                                "Scan with a HyperOS 3+ device on the same account and LAN",
-                            )),
+                            .child(tr!(join_code::scan_requirements)),
                     ),
             )
             .child(
                 ui_button(
                     "join-toggle",
-                    crate::i18n::tr("显示二维码", "Show QR Code"),
+                    tr!(join_code::show_qr_code),
                     ButtonVariant::Subtle,
                     ButtonSize::Sm,
                     palette,
@@ -258,7 +252,7 @@ impl ControlCenterModal {
                 .text_center()
                 .text_size(px(FONT_BODY_SM))
                 .text_color(palette.text_secondary)
-                .child(crate::i18n::tr("正在生成二维码…", "Generating QR code…"))
+                .child(tr!(join_code::generating_qr_code))
         };
 
         let header = div()
@@ -277,7 +271,7 @@ impl ControlCenterModal {
                     .text_size(px(17.0))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette.text_primary)
-                    .child(crate::i18n::tr("扫码添加设备", "Add Device via QR Code")),
+                    .child(tr!(join_code::add_device_via_qr_code)),
             )
             .child(
                 ui_icon_button(
@@ -287,7 +281,7 @@ impl ControlCenterModal {
                     palette,
                 )
                 .with_hint(
-                    crate::i18n::tr("关闭二维码弹窗", "Close QR code dialog"),
+                    tr!(join_code::close_qr_code_dialog),
                     palette,
                 )
                 .debug_selector(|| "settings-join-close".into())
@@ -311,10 +305,7 @@ impl ControlCenterModal {
                     .text_center()
                     .text_size(px(FONT_CAPTION))
                     .text_color(palette.text_secondary)
-                    .child(crate::i18n::tr(
-                        "请用同一账号、同一局域网的 HyperOS 3 或更新机型扫码",
-                        "Scan with a HyperOS 3+ device on the same account and LAN",
-                    )),
+                    .child(tr!(join_code::scan_requirements)),
             )
             .child(qr_box)
             .child(
@@ -324,10 +315,7 @@ impl ControlCenterModal {
                     .text_center()
                     .text_size(px(FONT_CAPTION))
                     .text_color(palette.text_secondary)
-                    .child(crate::i18n::tr(
-                        "使用系统相机扫码，按手机提示确认。含本机网络地址，60 秒后隐藏。",
-                        "Scan with your phone camera and confirm. Contains local IP and hides after 60s.",
-                    )),
+                    .child(tr!(join_code::scan_instructions)),
             );
 
         let footer = div()
@@ -343,9 +331,9 @@ impl ControlCenterModal {
                 ui_button(
                     "join-refresh",
                     if loading {
-                        crate::i18n::tr("正在生成…", "Generating…")
+                        tr!(join_code::generating)
                     } else {
-                        crate::i18n::tr("刷新二维码", "Refresh QR Code")
+                        tr!(join_code::refresh_qr_code)
                     },
                     ButtonVariant::Subtle,
                     ButtonSize::Lg,
@@ -387,7 +375,7 @@ impl ControlCenterModal {
         .justify_center()
         .child(ui_modal_dialog(
             "settings-join-modal-a11y",
-            crate::i18n::tr("扫码添加设备", "Add Device via QR Code"),
+            tr!(join_code::add_device_via_qr_code),
             dialog,
         ))
     }

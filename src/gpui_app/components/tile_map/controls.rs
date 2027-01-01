@@ -36,14 +36,14 @@ impl TileMap {
         let options = [
             (
                 "map-layer-std",
-                crate::i18n::tr("标准", "Standard"),
-                crate::i18n::tr("标准地图", "Standard Map"),
+                tr!(tile_map::standard),
+                tr!(tile_map::standard_map),
                 MapLayerMode::Standard,
             ),
             (
                 "map-layer-sat",
-                crate::i18n::tr("卫星", "Satellite"),
-                crate::i18n::tr("卫星地图", "Satellite Map"),
+                tr!(tile_map::satellite),
+                tr!(tile_map::satellite_map),
                 MapLayerMode::Satellite,
             ),
         ];
@@ -118,7 +118,7 @@ impl TileMap {
                     map_panel("map-focus", palette).rounded_full().child(
                         button(
                             "map-focus-selected-btn",
-                            crate::i18n::tr("定位所选设备", "Center on Selected Device"),
+                            tr!(tile_map::center_on_selected_device),
                             "icons/map_focus.svg",
                             palette.accent,
                         )
@@ -132,7 +132,7 @@ impl TileMap {
                     .child(
                         button(
                             "map-zoom-in-btn",
-                            crate::i18n::tr("放大地图", "Zoom In"),
+                            tr!(tile_map::zoom_in),
                             "icons/plus.svg",
                             palette.text_primary,
                         )
@@ -142,7 +142,7 @@ impl TileMap {
                     .child(
                         button(
                             "map-zoom-out-btn",
-                            crate::i18n::tr("缩小地图", "Zoom Out"),
+                            tr!(tile_map::zoom_out),
                             "icons/minus.svg",
                             palette.text_primary,
                         )
@@ -167,25 +167,16 @@ impl TileMap {
                 map.tiles.retry();
                 cx.notify();
             }))
-            .child(crate::i18n::tr(
-                "底图加载失败，点击重试",
-                "Map failed to load, click to retry",
-            ))
+            .child(tr!(tile_map::map_failed_to_load_click_to_retry))
     }
 
     pub(super) fn scale_bar(&self, palette: ThemePalette) -> Div {
         let resolution = projection::meters_per_pixel(self.center_lat, self.zoom);
         let (meters, width) = scale_distance(resolution);
         let label = if meters >= 1000 {
-            match crate::i18n::current_locale() {
-                crate::i18n::Locale::ZhCn => format!("{} 公里", meters / 1000),
-                crate::i18n::Locale::EnUs => format!("{} km", meters / 1000),
-            }
+            tr!(tile_map::kilometers, meters / 1000)
         } else {
-            match crate::i18n::current_locale() {
-                crate::i18n::Locale::ZhCn => format!("{meters} 米"),
-                crate::i18n::Locale::EnUs => format!("{meters} m"),
-            }
+            tr!(tile_map::meters, meters)
         };
         div()
             .debug_selector(|| "map-scale".into())

@@ -634,7 +634,7 @@ pub fn resolve_mirror_device_title(context: &MirrorSessionContext, source_ip: &s
             return name;
         }
     }
-    crate::i18n::tr("镜像投屏", "Screen Mirroring").to_string()
+    tr!(common::screen_mirroring).to_string()
 }
 
 pub(super) fn close_session(backend: &MirrorWindowBackend, trimmed: &str, stop: &Arc<AtomicBool>) {

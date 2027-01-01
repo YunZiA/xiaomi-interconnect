@@ -11,24 +11,23 @@ use crate::gpui_app::components::{
 };
 use crate::gpui_app::theme::{current_theme_mode, ThemePalette};
 use crate::gpui_app::views::mishare_window::{AcceptOrOpenMiShare, CloseMiShareWindow};
-use crate::i18n::tr;
 
 impl Render for MiShareConfirmWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ThemePalette::resolve(current_theme_mode(), window.appearance());
         let title = match &self.phase {
-            ConfirmPhase::Confirming if self.network_switch => tr("网络切换", "Network Switch"),
-            ConfirmPhase::Confirming => tr("接收文件", "Receive File"),
-            ConfirmPhase::Receiving { .. } => tr("正在接收", "Receiving"),
-            ConfirmPhase::Completed { .. } => tr("接收完成", "Received"),
+            ConfirmPhase::Confirming if self.network_switch => tr!(receive::network_switch),
+            ConfirmPhase::Confirming => tr!(common::receive_file),
+            ConfirmPhase::Receiving { .. } => tr!(common::receiving),
+            ConfirmPhase::Completed { .. } => tr!(receive::receive_complete),
             ConfirmPhase::Failed {
                 saved_path: Some(_),
                 ..
-            } => tr("打开失败", "Open Failed"),
-            ConfirmPhase::Failed { .. } => tr("接收失败", "Receive Failed"),
+            } => tr!(receive::open_failed),
+            ConfirmPhase::Failed { .. } => tr!(receive::receive_failed),
         };
         let headline = if self.network_switch {
-            tr("允许临时切换 Wi-Fi？", "Switch Wi-Fi temporarily?")
+            tr!(receive::switch_wifi_temporarily)
         } else {
             &self.file_name
         };
@@ -138,7 +137,7 @@ impl MiShareConfirmWindow {
                 palette.text_secondary,
                 palette,
             )
-            .with_hint(tr("关闭", "Close"), palette)
+            .with_hint(tr!(receive::close), palette)
             .absolute()
             .top(px(5.0))
             .right_2()
@@ -222,10 +221,7 @@ impl MiShareConfirmWindow {
                     .text_size(px(FONT_CAPTION))
                     .line_height(px(16.0))
                     .text_color(palette.text_secondary)
-                    .child(tr(
-                        "上网可能中断，传输结束后将尝试恢复原网络。",
-                        "You may go offline. We’ll try to reconnect afterward.",
-                    )),
+                    .child(tr!(receive::connection_warning)),
             ),
             _ => details.child(self.metadata(palette)),
         };
@@ -272,7 +268,7 @@ impl MiShareConfirmWindow {
                         .debug_selector(|| "mishare-confirm-sender".into())
                         .min_w_0()
                         .truncate()
-                        .child(format!("{} {sender}", tr("来自", "From"))),
+                        .child(format!("{} {sender}", tr!(receive::from))),
                 )
             })
             .child(
@@ -302,7 +298,7 @@ fn progress(bytes: u64, pct: u32, palette: ThemePalette) -> Div {
                 .text_size(px(FONT_CAPTION))
                 .line_height(px(16.0))
                 .text_color(palette.text_secondary)
-                .child(format!("{} {received}", tr("已接收", "Received")))
+                .child(format!("{} {received}", tr!(receive::received)))
                 .child(
                     div()
                         .font_weight(FontWeight::MEDIUM)

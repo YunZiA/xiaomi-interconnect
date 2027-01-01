@@ -23,7 +23,6 @@ use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::page::{available_owner, impl_page_services, PageEvent, WorkspacePage};
 use crate::gpui_app::views::page_layout::PageLayout;
 use crate::gpui_app::workspace::{ControlTab, SidebarNavItem};
-use crate::i18n::{current_locale, tr, Locale};
 use scope::{resolve_empty_state_copy, NotificationDeviceScope, ScopeIndex};
 
 pub(crate) struct NotificationsView {
@@ -46,7 +45,7 @@ impl_page_services!(NotificationsView);
 impl NotificationsView {
     pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
         let notification_search_input = cx.new(|cx| {
-            TextInput::new_localized(cx, || tr("搜索通知…", "Search notifications…"), false)
+            TextInput::new_localized(cx, || tr!(notifications::search_notifications), false)
                 .with_tab_index(10)
         });
         cx.subscribe(
@@ -187,7 +186,7 @@ impl WorkspacePage for NotificationsView {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.refresh_now(Domain::Notification, cx);
         self.refresh_now(Domain::Relay, cx);
-        self.show_toast(tr("正在刷新状态", "Refreshing…"), cx);
+        self.show_toast(tr!(common::refreshing), cx);
     }
 }
 impl Render for NotificationsView {
@@ -229,27 +228,18 @@ impl NotificationsView {
         let clear_confirming = self.confirm.as_deref() == Some("clear_notifications");
         let banner_info: Option<(&'static str, &'static str)> = if !snap.cross_device_flow_enabled {
             Some((
-                tr("跨设备流转已关闭", "Cross-Device Continuity Is Off"),
-                tr(
-                    "在「设置 → 设备互联」中开启后即可同步手机通知",
-                    "Enable in Settings → Interconnect to sync phone notifications",
-                ),
+                tr!(common::cross_device_continuity_is_off),
+                tr!(notifications::enable_notifications_hint),
             ))
         } else if available_owner(snap.device_profile, Business::Notification).is_none() {
             Some((
-                tr("通知流转暂不可用", "Notification Relay Unavailable"),
-                tr(
-                    "在「设置 → 设备互联」中选择支持通知流转的身份，并检查其证书",
-                    "Choose a compatible identity in Settings → Interconnect and check its certificate.",
-                ),
+                tr!(notifications::notification_relay_unavailable),
+                tr!(notifications::notification_identity_hint),
             ))
         } else if !snap.notification_relay_enabled {
             Some((
-                tr("跨设备通知流转已关闭", "Notification Sync Is Off"),
-                tr(
-                    "在「设置 → 设备互联」中开启后即可同步手机通知",
-                    "Enable in Settings → Interconnect to sync phone notifications",
-                ),
+                tr!(notifications::notification_sync_is_off),
+                tr!(notifications::enable_notifications_hint),
             ))
         } else {
             None
@@ -284,7 +274,7 @@ impl NotificationsView {
                     let confirm_label = notifications_clear_confirm_label(total_count);
                     ui_clear_history_button_with_scope(
                         "notif-view-clear-btn",
-                        tr("清空全部通知历史", "Clear all notification history"),
+                        tr!(notifications::clear_all_notification_history),
                         confirm_label,
                         clear_confirming,
                         palette,
@@ -300,7 +290,7 @@ impl NotificationsView {
                             return;
                         }
                         let client = this.client.clone();
-                        let toast_msg = tr("已清空通知历史", "Notification history cleared");
+                        let toast_msg = tr!(notifications::notification_history_cleared);
                         this.expanded_ids.clear();
                         this.list_dirty = true;
                         this.update_snapshot(Domain::Notification, cx, |snapshot| {
@@ -317,12 +307,7 @@ impl NotificationsView {
                                 match result {
                                     Ok(()) => this.show_toast(toast_msg, cx),
                                     Err(err) => this.show_toast(
-                                        match current_locale() {
-                                            Locale::ZhCn => format!("清理通知失败：{err}"),
-                                            Locale::EnUs => {
-                                                format!("Failed to clear notifications: {err}")
-                                            }
-                                        },
+                                        tr!(notifications::clear_failed, err),
                                         cx,
                                     ),
                                 }
@@ -358,7 +343,7 @@ impl NotificationsView {
                     }
                     let load_more = ui_button(
                         "notif-load-more",
-                        tr("加载更多通知", "Load More"),
+                        tr!(notifications::load_more),
                         ButtonVariant::Subtle,
                         ButtonSize::Sm,
                         palette,
@@ -415,16 +400,9 @@ impl NotificationsView {
                                         .min_w_0()
                                         .text_size(px(FONT_CAPTION))
                                         .text_color(palette.warning)
-                                        .child(match current_locale() {
-                                            Locale::ZhCn => {
-                                                format!("{title}，不再接收新的手机通知")
-                                            }
-                                            Locale::EnUs => {
-                                                format!("{title}. New phone notifications are paused.")
-                                            }
-                                        }),
+                                        .child(tr!(notifications::paused, title)),
                                 )
-                                .child(settings(tr("设置", "Settings"), ButtonVariant::Subtle)),
+                                .child(settings(tr!(common::settings), ButtonVariant::Subtle)),
                         )
                     })
                     .when(notifications.is_empty(), |el| {
@@ -436,7 +414,7 @@ impl NotificationsView {
                                 palette,
                             )
                             .child(div().pt_3().child(settings(
-                                tr("前往开启", "Enable"),
+                                tr!(common::enable),
                                 ButtonVariant::AccentTint,
                             ))),
                             None => PageLayout::empty_state(
@@ -460,10 +438,7 @@ impl NotificationsView {
 
 /// 生成写明全部通知条数的清空确认文案。
 fn notifications_clear_confirm_label(total_count: usize) -> String {
-    match current_locale() {
-        Locale::ZhCn => format!("确认清空全部 {total_count} 条通知"),
-        Locale::EnUs => format!("Clear All {total_count} Notifications"),
-    }
+    tr!(notifications::clear_confirm, total_count)
 }
 
 #[cfg(test)]

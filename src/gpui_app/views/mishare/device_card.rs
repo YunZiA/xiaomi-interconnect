@@ -6,7 +6,6 @@ use crate::gpui_app::components::{
     record_surface, FONT_CAPTION, FONT_TITLE, RECORD_SIDE_PADDING_PX,
 };
 use crate::gpui_app::theme::ThemePalette;
-use crate::i18n::tr;
 use gpui::{div, prelude::*, px, svg, Div, ExternalPaths, FontWeight};
 
 pub(super) const CARD_HEIGHT_PX: f32 = 82.0;
@@ -175,9 +174,9 @@ fn ui_device_info(idx: usize, device: &DeviceInfo, connected: bool, palette: The
                 .min_w_0()
                 .truncate()
                 .child(if connected {
-                    tr("已连接", "Connected")
+                    tr!(common::connected)
                 } else {
-                    tr("未连接", "Disconnected")
+                    tr!(common::disconnected)
                 }),
         );
     div()
@@ -246,5 +245,5 @@ fn drop_prompt(idx: usize, palette: ThemePalette) -> Div {
                     palette.drop_tint
                 }),
         )
-        .child(tr("松开发送", "Drop to send"))
+        .child(tr!(mishare::drop_to_send))
 }

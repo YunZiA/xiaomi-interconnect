@@ -15,7 +15,6 @@ use crate::gpui_app::theme::ThemePalette;
 use crate::gpui_app::views::page::{impl_page_services, WorkspacePage};
 use crate::gpui_app::views::page_layout::PageLayout;
 use crate::gpui_app::workspace::SidebarNavItem;
-use crate::i18n::tr;
 
 mod actions;
 mod authorization;
@@ -65,22 +64,21 @@ impl_page_services!(CloudNotesView);
 impl CloudNotesView {
     pub(crate) fn new(services: ViewServices, cx: &mut Context<Self>) -> Self {
         let note_search_input = cx.new(|cx| {
-            TextInput::new_localized(cx, || tr("搜索笔记", "Search notes"), false).with_tab_index(10)
+            TextInput::new_localized(cx, || tr!(notes::search_notes), false).with_tab_index(10)
         });
         let note_title_input = cx.new(|cx| {
-            TextInput::new_localized(cx, || tr("未命名笔记", "Untitled Note"), false)
+            TextInput::new_localized(cx, || tr!(notes::untitled_note), false)
                 .with_tab_index(11)
                 .with_read_only(true)
         });
         let note_body_input = cx.new(|cx| {
-            TextInput::new_localized(cx, || tr("开始记录…", "Start writing…"), false)
+            TextInput::new_localized(cx, || tr!(notes::start_writing), false)
                 .with_multiline(true)
                 .with_tab_index(12)
                 .with_read_only(true)
         });
         let note_folder_input = cx.new(|cx| {
-            TextInput::new_localized(cx, || tr("请输入文件夹名称", "Folder name"), false)
-                .with_tab_index(13)
+            TextInput::new_localized(cx, || tr!(notes::folder_name), false).with_tab_index(13)
         });
         cx.subscribe(&note_search_input, |_, _, _: &TextInputEvent, cx| {
             reset_scroll("official-note-list-scroll");
@@ -265,20 +263,20 @@ impl CloudNotesView {
         });
 
         let scope_label = if in_trash {
-            tr("最近删除", "Recently Deleted").to_string()
+            tr!(common::recently_deleted).to_string()
         } else if let Some(fid) = selected_folder {
             if fid == "0" {
-                tr("未分类", "Uncategorized").to_string()
+                tr!(common::uncategorized).to_string()
             } else {
                 snapshot
                     .note_folders
                     .iter()
                     .find(|f| f.sync_id == fid)
                     .map(|f| display_note_folder_name(&f.name).to_string())
-                    .unwrap_or_else(|| tr("文件夹", "Folder").to_string())
+                    .unwrap_or_else(|| tr!(common::folder).to_string())
             }
         } else {
-            tr("全部笔记", "All Notes").to_string()
+            tr!(common::all_notes).to_string()
         };
 
         let title = editor::heading(
@@ -330,7 +328,7 @@ impl CloudNotesView {
         PageLayout::menu("note-scope-popover", palette)
             .child(render_popover_menu_row(
                 "pop-scope-all",
-                tr("全部笔记", "All Notes"),
+                tr!(common::all_notes),
                 !self.note_trash_mode && self.selected_note_folder_id.is_none(),
                 palette,
                 cx.listener(|this, _, _, cx| {
@@ -351,7 +349,7 @@ impl CloudNotesView {
             ))
             .child(render_popover_menu_row(
                 "pop-scope-uncat",
-                tr("未分类", "Uncategorized"),
+                tr!(common::uncategorized),
                 !self.note_trash_mode && self.selected_note_folder_id.as_deref() == Some("0"),
                 palette,
                 cx.listener(|this, _, _, cx| {
@@ -379,7 +377,7 @@ impl CloudNotesView {
                     .text_size(px(FONT_CAPTION))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .text_color(palette.text_muted)
-                    .child(tr("我的文件夹", "My Folders")),
+                    .child(tr!(notes::my_folders)),
             )
             .when(self.cloud_snapshot(cx).note_folders.is_empty(), |pop| {
                 pop.child(
@@ -388,7 +386,7 @@ impl CloudNotesView {
                         .py_1()
                         .text_size(px(FONT_BODY_SM))
                         .text_color(palette.text_muted)
-                        .child(tr("暂无自定义文件夹", "No custom folders")),
+                        .child(tr!(notes::no_custom_folders)),
                 )
             })
             .children(self.cloud_snapshot(cx).note_folders.iter().enumerate().map(
@@ -448,9 +446,9 @@ impl CloudNotesView {
                                     }
                                 }))
                                 .child(if confirming {
-                                    tr("确认", "Confirm")
+                                    tr!(common::confirm)
                                 } else {
-                                    tr("删除", "Delete")
+                                    tr!(common::delete)
                                 }),
                         )
                 },
@@ -472,7 +470,7 @@ impl CloudNotesView {
                     .child(
                         ui_button(
                             "pop-add-folder-btn",
-                            tr("新建", "Create"),
+                            tr!(notes::create),
                             ButtonVariant::Subtle,
                             ButtonSize::Sm,
                             palette,
@@ -485,7 +483,7 @@ impl CloudNotesView {
             )
             .child(render_popover_menu_row(
                 "pop-scope-trash",
-                tr("最近删除", "Recently Deleted"),
+                tr!(common::recently_deleted),
                 self.note_trash_mode,
                 palette,
                 cx.listener(|this, _, _, cx| {

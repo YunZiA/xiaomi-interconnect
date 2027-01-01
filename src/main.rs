@@ -8,6 +8,14 @@
 //! 根据启动参数在 `main()` 最早阶段分流角色，确保常驻后台守护进程（`--daemon`/`--hidden`/默认启动）
 //! 永不触碰 GPUI 或 GPU 图形上下文，主界面（`--ui`）与弹窗按需作为独立子进程拉起并在关窗时彻底退出。
 
+localnx::define_locales! {
+    default: "en-US",
+    supported: ["zh-CN", "en-US"],
+}
+catalog! { path: "src/i18n/locales" }
+
+#[macro_use]
+pub(crate) mod i18n;
 mod application_api;
 pub(crate) mod application_events;
 mod bootstrap;
@@ -15,7 +23,6 @@ mod continuity;
 mod daemon;
 mod gpui_app;
 mod host;
-pub(crate) mod i18n;
 mod ipc;
 mod note_document;
 mod paths;

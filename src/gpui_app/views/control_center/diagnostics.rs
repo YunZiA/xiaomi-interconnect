@@ -13,7 +13,6 @@ use crate::gpui_app::components::{
 };
 use crate::gpui_app::theme::ThemePalette;
 use crate::host::device_profile::ActiveDiagnosticPath;
-use crate::i18n::{current_locale, tr, Locale};
 
 impl ControlCenterModal {
     pub(super) fn copy_all_button(
@@ -24,7 +23,7 @@ impl ControlCenterModal {
         let summary = self.client.diagnostics().summary(&self.snapshot(cx));
         ui_button(
             "diag-copy-all-btn",
-            tr("复制全部", "Copy All"),
+            tr!(diagnostics::copy_all),
             ButtonVariant::Ghost,
             ButtonSize::Sm,
             palette,
@@ -34,7 +33,7 @@ impl ControlCenterModal {
         .on_click(cx.listener(move |this, _, _, cx| {
             this.services.copy_text_with_toast(
                 summary.clone(),
-                tr("已复制诊断信息", "Diagnostics copied"),
+                tr!(diagnostics::diagnostics_copied),
                 cx,
             );
         }))
@@ -61,10 +60,7 @@ impl ControlCenterModal {
     fn configure_firewall(&mut self, cx: &mut Context<Self>) {
         let client = self.client.clone();
         self.show_toast(
-            tr(
-                "正在请求管理员权限配置 Windows 防火墙…",
-                "Requesting administrator privileges to configure Windows Firewall…",
-            ),
+            tr!(common::firewall_requesting),
             cx,
         );
         cx.spawn(async move |this, cx| {
@@ -79,18 +75,12 @@ impl ControlCenterModal {
                     this.refresh_now(Domain::Device, cx);
                     if still_needs {
                         this.show_toast(
-                            match current_locale() {
-                                Locale::ZhCn => format!("防火墙规则已提交：{summary}"),
-                                Locale::EnUs => format!("Firewall rule submitted: {summary}"),
-                            },
+                            tr!(common::firewall_submitted, summary),
                             cx,
                         );
                     } else {
                         this.show_toast(
-                            tr(
-                                "已放行 Windows 防火墙入站规则",
-                                "Windows Firewall inbound rules allowed",
-                            ),
+                            tr!(common::firewall_allowed),
                             cx,
                         );
                     }
@@ -98,19 +88,13 @@ impl ControlCenterModal {
                 }
                 Err(AppError::Cancelled) => {
                     this.show_toast(
-                        tr(
-                            "已取消管理员授权，未修改 Windows 防火墙规则",
-                            "Administrator prompt cancelled; Windows Firewall rules unchanged",
-                        ),
+                        tr!(common::firewall_cancelled),
                         cx,
                     );
                 }
                 Err(err) => {
                     this.show_toast(
-                        match current_locale() {
-                            Locale::ZhCn => format!("配置 Windows 防火墙失败：{err}"),
-                            Locale::EnUs => format!("Failed to configure Windows Firewall: {err}"),
-                        },
+                        tr!(common::firewall_failed, err),
                         cx,
                     );
                 }
@@ -128,80 +112,68 @@ impl ControlCenterModal {
 
         let (conclusion_text, conclusion_color) = if !snapshot.logged_in {
             (
-                tr("尚未登录小米账号", "Not signed in to Xiaomi Account"),
+                tr!(diagnostics::not_signed_in_to_xiaomi_account),
                 palette.warning_fg,
             )
         } else if !snapshot.cross_device_flow_enabled {
             (
-                tr("跨设备流转已暂停", "Cross-device flow is paused"),
+                tr!(diagnostics::cross_device_flow_is_paused),
                 palette.text_secondary,
             )
         } else if !snapshot.device_profile.identity_ready {
             (
-                tr(
-                    "设备身份证书未就绪",
-                    "Device identity certificate is not ready",
-                ),
+                tr!(diagnostics::certificate_missing),
                 palette.warning_fg,
             )
         } else if snapshot.firewall.needs_remediation() {
             (
-                tr(
-                    "Windows 防火墙正在阻拦入站连接",
-                    "Windows Firewall is blocking inbound connections",
-                ),
+                tr!(diagnostics::firewall_blocked),
                 palette.warning_fg,
             )
         } else if ble.radio_on == Some(false) {
             (
-                tr(
-                    "本机蓝牙已关闭，附近设备发现受限",
-                    "Bluetooth is off; nearby discovery is limited",
-                ),
+                tr!(diagnostics::bluetooth_disabled),
                 palette.warning_fg,
             )
         } else if ble.state == "failed" {
             (
-                tr("蓝牙服务启动失败", "Bluetooth service failed to start"),
+                tr!(diagnostics::bluetooth_service_failed_to_start),
                 palette.danger,
             )
         } else if !snapshot.service_running {
             (
-                tr("后台服务未运行", "Background service is not running"),
+                tr!(diagnostics::background_service_is_not_running),
                 palette.warning_fg,
             )
         } else if !snapshot.transport_ready {
             (
-                tr("后台服务正在启动", "Background service is starting"),
+                tr!(diagnostics::background_service_is_starting),
                 palette.accent,
             )
         } else if snapshot.connected_device_count > 0 {
             (
-                tr("互联服务运行正常", "Interconnect service is working normally"),
+                tr!(diagnostics::service_running),
                 palette.connected,
             )
         } else {
             (
-                tr(
-                    "服务已就绪，暂未发现附近设备",
-                    "Service is ready; no nearby devices found yet",
-                ),
+                tr!(diagnostics::discovery_ready),
                 palette.text_primary,
             )
         };
 
         let (service_text, service_color) = if !snapshot.logged_in {
-            (tr("未登录", "Signed Out"), palette.warning_fg)
+            (tr!(common::signed_out), palette.warning_fg)
         } else if !snapshot.cross_device_flow_enabled {
-            (tr("已暂停", "Paused"), muted)
+            (tr!(common::paused), muted)
         } else if !snapshot.device_profile.identity_ready {
-            (tr("证书未就绪", "Cert Pending"), palette.warning_fg)
+            (tr!(diagnostics::cert_pending), palette.warning_fg)
         } else if snapshot.service_running && snapshot.transport_ready {
-            (tr("运行中", "Running"), palette.connected)
+            (tr!(common::running), palette.connected)
         } else if snapshot.service_running {
-            (tr("启动中", "Starting"), palette.accent)
+            (tr!(diagnostics::starting), palette.accent)
         } else {
-            (tr("未运行", "Stopped"), muted)
+            (tr!(common::stopped), muted)
         };
 
         let peers_color = if snapshot.connected_device_count > 0 {
@@ -211,23 +183,20 @@ impl ControlCenterModal {
         };
 
         let (link_text, link_color) = if wlan_peers > 0 && ble_peers > 0 {
-            (tr("局域网 + 蓝牙", "LAN + Bluetooth"), palette.connected)
+            (tr!(diagnostics::lan_bluetooth), palette.connected)
         } else if wlan_peers > 0 {
-            (tr("局域网", "LAN"), palette.connected)
+            (tr!(common::lan), palette.connected)
         } else if ble_peers > 0 {
-            (tr("蓝牙", "Bluetooth"), palette.accent)
+            (tr!(common::bluetooth), palette.accent)
         } else if ble.radio_on == Some(false) {
-            (tr("蓝牙已关闭", "Bluetooth Off"), palette.warning_fg)
+            (tr!(diagnostics::bluetooth_off), palette.warning_fg)
         } else if ble.state == "running" {
-            (tr("空闲", "Idle"), palette.text_primary)
+            (tr!(common::idle), palette.text_primary)
         } else {
-            (tr("未就绪", "Not Ready"), muted)
+            (tr!(common::not_ready), muted)
         };
 
-        let peers_value = match current_locale() {
-            Locale::ZhCn => format!("{} 台", snapshot.connected_device_count),
-            Locale::EnUs => snapshot.connected_device_count.to_string(),
-        };
+        let peers_value = tr!(common::device_count, snapshot.connected_device_count);
 
         card(palette)
             .debug_selector(|| "diag-conclusion-card".into())
@@ -251,19 +220,19 @@ impl ControlCenterModal {
                     .items_start()
                     .gap_2()
                     .child(metric(
-                        tr("服务", "Service"),
+                        tr!(diagnostics::service),
                         service_text,
                         service_color,
                         palette,
                     ))
                     .child(metric(
-                        tr("在线设备", "Online Devices"),
+                        tr!(diagnostics::online_devices),
                         peers_value,
                         peers_color,
                         palette,
                     ))
                     .child(metric(
-                        tr("当前链路", "Active Link"),
+                        tr!(diagnostics::active_link),
                         link_text,
                         link_color,
                         palette,
@@ -279,28 +248,19 @@ impl ControlCenterModal {
 
         if !snapshot.logged_in {
             causes.push(
-                tr(
-                    "未登录小米账号，无法发现或连接同一账号下的设备。",
-                    "Not signed in to your Xiaomi Account, so devices on the same account cannot be discovered or connected.",
-                )
+                tr!(diagnostics::signed_out_hint)
                 .to_owned(),
             );
         }
         if !snapshot.cross_device_flow_enabled {
             causes.push(
-                tr(
-                    "跨设备流转总开关处于关闭状态，已暂停发现与互联。",
-                    "Cross-device flow is turned off, so discovery and interconnect are paused.",
-                )
+                tr!(diagnostics::continuity_paused)
                 .to_owned(),
             );
         }
         if snapshot.logged_in && !snapshot.device_profile.identity_ready {
             causes.push(
-                tr(
-                    "当前设备身份证书尚未就绪，可能影响手机识别或建立安全连接。",
-                    "The current device identity certificate is not ready, which may prevent phones from connecting securely.",
-                )
+                tr!(diagnostics::certificate_missing_hint)
                 .to_owned(),
             );
         }
@@ -308,44 +268,33 @@ impl ControlCenterModal {
             let detail = if snapshot.firewall.summary.is_empty() {
                 warning.to_owned()
             } else {
-                match current_locale() {
-                    Locale::ZhCn => format!("{}。{warning}", snapshot.firewall.summary),
-                    Locale::EnUs => format!("{}. {warning}", snapshot.firewall.summary),
-                }
+                tr!(
+                    diagnostics::firewall_warning,
+                    summary = snapshot.firewall.summary,
+                    warning = warning,
+                )
             };
             causes.push(detail);
         }
         if ble.radio_on == Some(false) {
             causes.push(
-                tr(
-                    "本机蓝牙开关已关闭，无法通过蓝牙发现附近设备。",
-                    "Bluetooth is turned off on this computer, so nearby devices cannot be discovered over Bluetooth.",
-                )
+                tr!(diagnostics::bluetooth_off_hint)
                 .to_owned(),
             );
         } else if ble.state == "failed" || !ble.reason.trim().is_empty() {
             let reason = ble.reason.trim();
             if reason.is_empty() {
                 causes.push(
-                    tr(
-                        "蓝牙服务启动失败，请检查系统蓝牙权限或驱动状态。",
-                        "Bluetooth service failed to start; check system Bluetooth permissions or adapter status.",
-                    )
+                    tr!(diagnostics::bluetooth_failed)
                     .to_owned(),
                 );
             } else {
-                causes.push(match current_locale() {
-                    Locale::ZhCn => format!("蓝牙服务异常：{}", clip(reason, 64)),
-                    Locale::EnUs => format!("Bluetooth issue: {}", clip(reason, 64)),
-                });
+                causes.push(tr!(diagnostics::bluetooth_issue, clip(reason, 64)));
             }
         }
         if p2p.state == "failed" {
             causes.push(
-                tr(
-                    "无线直连能力探测失败，文件互传可能回退到局域网或蓝牙。",
-                    "Direct Wi-Fi capability check failed; file transfers may fall back to LAN or Bluetooth.",
-                )
+                tr!(diagnostics::direct_probe_failed)
                 .to_owned(),
             );
         }
@@ -353,39 +302,21 @@ impl ControlCenterModal {
             let err = join.error.trim();
             if err.is_empty() {
                 causes.push(
-                    tr(
-                        "最近一次无线直连加入失败，可尝试改用同一局域网传输。",
-                        "The last direct Wi-Fi join failed; try transferring over the same LAN.",
-                    )
+                    tr!(diagnostics::direct_join_warning)
                     .to_owned(),
                 );
             } else {
-                causes.push(match current_locale() {
-                    Locale::ZhCn => format!("最近一次无线直连失败：{}", clip(err, 64)),
-                    Locale::EnUs => format!("Last direct Wi-Fi join failed: {}", clip(err, 64)),
-                });
+                causes.push(tr!(diagnostics::direct_join_failed, clip(err, 64)));
             }
         }
         if !p2p.protection_healthy || p2p.primary_interruptions > 0 {
             causes.push(
-                tr(
-                    "已触发主网保护降级策略，以避免直连影响当前上网连接。",
-                    "Primary network protection fallback is active to keep your current Wi-Fi stable.",
-                )
+                tr!(diagnostics::primary_protected)
                 .to_owned(),
             );
         }
         if ble.long_text_refusals > 0 {
-            causes.push(match current_locale() {
-                Locale::ZhCn => format!(
-                    "近期有 {} 次长文本剪贴板未能通过蓝牙完整取回，建议确保两台设备在同一局域网。",
-                    ble.long_text_refusals
-                ),
-                Locale::EnUs => format!(
-                    "{} long clipboard texts could not be fetched over Bluetooth recently; keep both devices on the same LAN.",
-                    ble.long_text_refusals
-                ),
-            });
+            causes.push(tr!(diagnostics::incomplete_clipboard, ble.long_text_refusals));
         }
 
         if causes.is_empty() {
@@ -433,7 +364,7 @@ impl ControlCenterModal {
                 .w_full()
                 .flex()
                 .flex_col()
-                .child(ui_section_label(tr("异常原因", "Issues Found"), palette))
+                .child(ui_section_label(tr!(diagnostics::issues_found), palette))
                 .child(causes_card),
         )
     }
@@ -446,7 +377,7 @@ impl ControlCenterModal {
         cx: &mut Context<Self>,
     ) -> Div {
         let export_status = if self.logs.exporting {
-            tr("导出中…", "Exporting…")
+            tr!(common::exporting)
         } else {
             ""
         };
@@ -461,8 +392,8 @@ impl ControlCenterModal {
                     "diag-configure-firewall-btn",
                     "diag-firewall-group",
                     "diag-configure-firewall",
-                    tr("一键放行防火墙", "Allow in Firewall"),
-                    tr("推荐修复", "Recommended"),
+                    tr!(common::allow_in_firewall),
+                    tr!(diagnostics::recommended),
                     false,
                     palette,
                     cx.listener(|this, _, _, cx| this.configure_firewall(cx)),
@@ -473,7 +404,7 @@ impl ControlCenterModal {
                     "diag-goto-interconnect",
                     "diag-goto-interconnect-group",
                     "diag-goto-interconnect",
-                    tr("前往设备互联设置", "Open Interconnect Settings"),
+                    tr!(diagnostics::open_interconnect_settings),
                     "",
                     false,
                     palette,
@@ -488,7 +419,7 @@ impl ControlCenterModal {
                 "diag-logs-entry",
                 "diag-logs-group",
                 "diag-logs",
-                tr("运行日志", "Runtime Logs"),
+                tr!(common::runtime_logs),
                 "",
                 false,
                 palette,
@@ -501,7 +432,7 @@ impl ControlCenterModal {
                 "diag-export-entry",
                 "diag-export-group",
                 "diag-export",
-                tr("导出诊断包", "Export Diagnostic Bundle"),
+                tr!(diagnostics::export_diagnostic_bundle),
                 export_status,
                 true,
                 palette,
@@ -512,7 +443,7 @@ impl ControlCenterModal {
             .w_full()
             .flex()
             .flex_col()
-            .child(ui_section_label(tr("可执行操作", "Actions"), palette))
+            .child(ui_section_label(tr!(diagnostics::actions), palette))
             .child(actions_card)
     }
 
@@ -524,11 +455,11 @@ impl ControlCenterModal {
         cx: &mut Context<Self>,
     ) -> Div {
         let open = self.diag_tech_details_open;
-        let toggle_label = tr("技术详情", "Technical Details");
+        let toggle_label = tr!(diagnostics::technical_details);
         let state_hint = if open {
-            tr("收起", "Hide")
+            tr!(common::hide)
         } else {
-            tr("展开", "Show")
+            tr!(common::show)
         };
 
         div()
@@ -617,71 +548,66 @@ impl ControlCenterModal {
             muted
         };
         let (clipboard_text, clipboard_color) = if ble.clipboard_ready {
-            (tr("已就绪", "Ready"), palette.connected)
+            (tr!(common::ready), palette.connected)
         } else if has_wlan_peer {
-            (tr("走局域网", "Via LAN"), palette.text_secondary)
+            (tr!(diagnostics::via_lan), palette.text_secondary)
         } else {
-            (tr("未就绪", "Not Ready"), muted)
+            (tr!(common::not_ready), muted)
         };
 
         let mut rows: Vec<(&'static str, String, Hsla)> =
-            vec![(tr("状态", "Status"), state_text, state_color)];
+            vec![(tr!(diagnostics::status), state_text, state_color)];
         if !ble.reason.trim().is_empty() {
             rows.push((
-                tr("失败原因", "Failure Reason"),
+                tr!(diagnostics::failure_reason),
                 clip(ble.reason.trim(), 48),
                 palette.danger,
             ));
         }
         rows.push((
-            tr("发现 / 认证", "Observed / Auth"),
-            match current_locale() {
-                Locale::ZhCn => format!("{} / {} 台", ble.observed_devices, ble.authenticated_peers),
-                Locale::EnUs => format!("{} / {}", ble.observed_devices, ble.authenticated_peers),
-            },
+            tr!(diagnostics::observed_auth),
+            tr!(
+                diagnostics::peer_counts,
+                observed = ble.observed_devices,
+                authenticated = ble.authenticated_peers,
+            ),
             peers_color,
         ));
         if !ble.observed.is_empty() {
-            let sep = tr("、", ", ");
+            let sep = tr!(common::list_separator);
             let observed = ble
                 .observed
                 .iter()
                 .map(|device| clip(&device.device_id, 16))
                 .collect::<Vec<_>>()
                 .join(sep);
-            rows.push((tr("观测设备", "Observed Devices"), observed, value_color));
+            rows.push((tr!(diagnostics::observed_devices), observed, value_color));
         }
         rows.push((
-            tr("剪贴板", "Clipboard"),
+            tr!(common::clipboard),
             clipboard_text.to_owned(),
             clipboard_color,
         ));
         if ble.long_text_refusals > 0 {
             rows.push((
-                tr("长文本未取回", "Long Text Refusals"),
-                match current_locale() {
-                    Locale::ZhCn => format!("{} 次", ble.long_text_refusals),
-                    Locale::EnUs => ble.long_text_refusals.to_string(),
-                },
+                tr!(diagnostics::long_text_refusals),
+                tr!(diagnostics::occurrence_count, ble.long_text_refusals),
                 palette.warning,
             ));
         }
-        rows.push((tr("角色", "Roles"), capability_summary(ble), muted));
+        rows.push((tr!(diagnostics::roles), capability_summary(ble), muted));
         if let Some(adapter) = ble
             .adapter
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            rows.push((tr("适配器", "Adapter"), adapter.to_owned(), muted));
+            rows.push((tr!(diagnostics::adapter), adapter.to_owned(), muted));
         }
         if let Some(mtu) = ble.mtu_hint {
             rows.push((
                 "MTU",
-                match current_locale() {
-                    Locale::ZhCn => format!("{mtu} 字节"),
-                    Locale::EnUs => format!("{mtu} bytes"),
-                },
+                tr!(diagnostics::mtu_bytes, mtu),
                 muted,
             ));
         }
@@ -691,14 +617,14 @@ impl ControlCenterModal {
             .flex()
             .flex_col()
             .child(section_header_with_copy(
-                tr("蓝牙", "Bluetooth"),
+                tr!(common::bluetooth),
                 "diag-copy-ble-btn",
                 "settings-copy-ble",
                 palette,
                 cx.listener(move |this, _, _, cx| {
                     this.services.copy_text_with_toast(
                         ble_line.clone(),
-                        tr("已复制蓝牙诊断信息", "Bluetooth diagnostics copied"),
+                        tr!(diagnostics::bluetooth_diagnostics_copied),
                         cx,
                     );
                 }),
@@ -719,70 +645,71 @@ impl ControlCenterModal {
         let wlan_peers = snapshot.devices.iter().filter(|d| d.has_wlan()).count();
 
         let (state_text, p2p_color) = match p2p.state.as_str() {
-            "ready" => (tr("可用", "Ready"), palette.connected),
-            "unsupported" => (tr("不支持", "Unsupported"), muted),
-            "failed" => (tr("探测失败", "Probe Failed"), palette.danger),
-            _ => (tr("未探测", "Not Probed"), muted),
+            "ready" => (tr!(diagnostics::ready), palette.connected),
+            "unsupported" => (tr!(diagnostics::unsupported), muted),
+            "failed" => (tr!(common::probe_failed), palette.danger),
+            _ => (tr!(common::not_probed), muted),
         };
         let (lan_text, lan_color) = if wlan_peers > 0 {
             (
-                match current_locale() {
-                    Locale::ZhCn => format!("{wlan_peers} 台"),
-                    Locale::EnUs => wlan_peers.to_string(),
-                },
+                tr!(common::device_count, wlan_peers),
                 palette.connected,
             )
         } else if p2p.lan_peer {
-            (tr("有", "Yes").to_owned(), palette.connected)
+            (tr!(diagnostics::yes).to_owned(), palette.connected)
         } else {
-            (tr("无", "None").to_owned(), muted)
+            (tr!(diagnostics::none).to_owned(), muted)
         };
 
         let mut rows: Vec<(&'static str, String, Hsla)> =
-            vec![(tr("状态", "Status"), state_text.to_owned(), p2p_color)];
+            vec![(tr!(diagnostics::status), state_text.to_owned(), p2p_color)];
         if let Some(vendor_bus) = p2p.vendor_bus_label() {
-            rows.push((tr("芯片与总线", "Chipset & Bus"), vendor_bus, palette.text_primary));
+            rows.push((
+                tr!(diagnostics::chipset_bus),
+                vendor_bus,
+                palette.text_primary,
+            ));
         }
         if !p2p.driver_version.trim().is_empty() {
             rows.push((
-                tr("驱动版本", "Driver Version"),
+                tr!(diagnostics::driver_version),
                 clip(p2p.driver_version.trim(), 40),
                 palette.text_secondary,
             ));
         }
         if let Some(backend) = p2p_backend_display(p2p) {
-            rows.push((tr("后端", "Backend"), backend, palette.text_secondary));
+            rows.push((tr!(diagnostics::backend), backend, palette.text_secondary));
         }
         if p2p.wifi_frequency >= 2400 {
             rows.push((
-                tr("当前频段与信道", "Band & Channel"),
+                tr!(diagnostics::band_channel),
                 p2p.channel_label(),
                 palette.text_secondary,
             ));
         }
-        rows.push((tr("局域网对端", "LAN Peers"), lan_text, lan_color));
+        rows.push((tr!(diagnostics::lan_peers), lan_text, lan_color));
         rows.push((
-            tr("STA + GO 并发", "STA + GO Concurrency"),
+            tr!(diagnostics::sta_go_concurrency),
             P2pView::capability_state_label(&p2p.sta_go_state).to_owned(),
             capability_state_color(&p2p.sta_go_state, palette),
         ));
         rows.push((
-            tr("STA + GC 并发", "STA + GC Concurrency"),
+            tr!(diagnostics::sta_gc_concurrency),
             P2pView::capability_state_label(&p2p.sta_gc_state).to_owned(),
             capability_state_color(&p2p.sta_gc_state, palette),
         ));
         rows.push((
-            tr("同信道并发", "Same-Channel Concurrency"),
+            tr!(diagnostics::same_channel_concurrency),
             P2pView::capability_state_label(&p2p.same_channel_state).to_owned(),
             capability_state_color(&p2p.same_channel_state, palette),
         ));
         rows.push((
-            tr("跨信道并发", "Multi-Channel Concurrency"),
+            tr!(diagnostics::multi_channel_concurrency),
             P2pView::capability_state_label(&p2p.multi_channel_state).to_owned(),
             capability_state_color(&p2p.multi_channel_state, palette),
         ));
         rows.push((
-            tr("直连模式", "Direct Mode"),
+            tr!(diagnostics::direct_mode),
             P2pView::direct_mode_label(p2p.wifi_direct_mode).to_owned(),
             palette.text_primary,
         ));
@@ -790,7 +717,7 @@ impl ControlCenterModal {
             ActiveDiagnosticPath::parse(&p2p.active_path).unwrap_or_default()
                 == ActiveDiagnosticPath::Idle;
         rows.push((
-            tr("当前路径", "Active Path"),
+            tr!(diagnostics::active_path),
             p2p.active_path_label().to_owned(),
             if is_active_path_idle {
                 muted
@@ -799,21 +726,18 @@ impl ControlCenterModal {
             },
         ));
         let (protection_text, protection_color) = if p2p.protection_healthy {
-            (tr("正常", "Healthy"), palette.connected)
+            (tr!(diagnostics::healthy), palette.connected)
         } else {
-            (tr("已触发降级保护", "Fallback Active"), palette.warning)
+            (tr!(diagnostics::fallback_active), palette.warning)
         };
         rows.push((
-            tr("主网保护", "Primary Network Guard"),
+            tr!(diagnostics::primary_network_guard),
             protection_text.to_owned(),
             protection_color,
         ));
         rows.push((
-            tr("主网中断次数", "Primary Interruptions"),
-            match current_locale() {
-                Locale::ZhCn => format!("{} 次", p2p.primary_interruptions),
-                Locale::EnUs => p2p.primary_interruptions.to_string(),
-            },
+            tr!(diagnostics::primary_interruptions),
+            tr!(diagnostics::occurrence_count, p2p.primary_interruptions),
             if p2p.primary_interruptions == 0 {
                 palette.connected
             } else {
@@ -822,13 +746,13 @@ impl ControlCenterModal {
         ));
         if p2p.scan_suppressed {
             rows.push((
-                tr("后台扫描", "Background Scan"),
-                tr("投屏期已抑制", "Suppressed during mirroring").to_owned(),
+                tr!(diagnostics::background_scan),
+                tr!(diagnostics::suppressed_during_mirroring).to_owned(),
                 palette.accent,
             ));
         }
         rows.push((
-            tr("介质广播", "Medium Broadcast"),
+            tr!(diagnostics::medium_broadcast),
             p2p.advertised_medium_label(),
             if p2p.advertised_medium {
                 palette.connected
@@ -850,7 +774,7 @@ impl ControlCenterModal {
             } else {
                 fw.summary.clone()
             };
-            rows.push((tr("Windows 防火墙", "Windows Firewall"), fw_text, fw_color));
+            rows.push((tr!(diagnostics::windows_firewall), fw_text, fw_color));
         }
         if let Some(join) = p2p.last_join.as_ref() {
             let join_color = if join.succeeded() {
@@ -858,11 +782,15 @@ impl ControlCenterModal {
             } else {
                 palette.danger
             };
-            rows.push((tr("最近入组", "Last Join"), p2p.last_join_label(), join_color));
+            rows.push((
+                tr!(diagnostics::last_join),
+                p2p.last_join_label(),
+                join_color,
+            ));
         }
         if p2p.joins > 0 {
             rows.push((
-                tr("入组统计", "Join Stats"),
+                tr!(diagnostics::join_stats),
                 p2p.join_stats_label(),
                 palette.text_secondary,
             ));
@@ -879,7 +807,7 @@ impl ControlCenterModal {
             });
         if let Some(error) = recent_error {
             rows.push((
-                tr("失败原因", "Failure Reason"),
+                tr!(diagnostics::failure_reason),
                 clip(error, 52),
                 palette.danger,
             ));
@@ -892,14 +820,14 @@ impl ControlCenterModal {
             .flex()
             .flex_col()
             .child(section_header_with_copy(
-                tr("无线网卡与 Wi-Fi Direct", "Wi-Fi Adapter & Wi-Fi Direct"),
+                tr!(diagnostics::wifi_adapter_wifi_direct),
                 "diag-copy-p2p-btn",
                 "settings-copy-wifi",
                 palette,
                 cx.listener(move |this, _, _, cx| {
                     this.services.copy_text_with_toast(
                         p2p_line.clone(),
-                        tr("已复制 Wi-Fi 诊断信息", "Wi-Fi diagnostics copied"),
+                        tr!(diagnostics::wifi_diagnostics_copied),
                         cx,
                     );
                 }),
@@ -947,14 +875,14 @@ impl ControlCenterModal {
             .flex()
             .flex_col()
             .child(section_header_with_copy(
-                tr("设备身份", "Device Identity"),
+                tr!(diagnostics::device_identity),
                 "diag-copy-identity-btn",
                 "settings-copy-identity",
                 palette,
                 cx.listener(move |this, _, _, cx| {
                     this.services.copy_text_with_toast(
                         identity_summary.clone(),
-                        tr("已复制设备身份信息", "Device identity copied"),
+                        tr!(diagnostics::device_identity_copied),
                         cx,
                     );
                 }),
@@ -965,13 +893,13 @@ impl ControlCenterModal {
 
 fn ble_status_display(ble: &BleView, palette: ThemePalette) -> (String, Hsla) {
     if ble.radio_on == Some(false) {
-        return (tr("已关闭", "Off").to_owned(), palette.warning);
+        return (tr!(common::off).to_owned(), palette.warning);
     }
     match ble.state.as_str() {
-        "running" => (tr("运行中", "Running").to_owned(), palette.connected),
-        "failed" => (tr("启动失败", "Start Failed").to_owned(), palette.danger),
-        "unsupported" => (tr("不支持", "Unsupported").to_owned(), palette.text_muted),
-        "not_started" => (tr("未启动", "Not Started").to_owned(), palette.text_muted),
+        "running" => (tr!(common::running).to_owned(), palette.connected),
+        "failed" => (tr!(diagnostics::start_failed).to_owned(), palette.danger),
+        "unsupported" => (tr!(diagnostics::unsupported).to_owned(), palette.text_muted),
+        "not_started" => (tr!(common::not_started).to_owned(), palette.text_muted),
         _ => (ble.state_label().to_owned(), palette.text_muted),
     }
 }
@@ -1098,7 +1026,7 @@ fn section_header_with_copy(
         .child(
             ui_button(
                 button_id,
-                tr("复制", "Copy"),
+                tr!(common::copy),
                 ButtonVariant::Ghost,
                 ButtonSize::Sm,
                 palette,
@@ -1122,18 +1050,18 @@ fn kv_card(rows: Vec<(&'static str, String, Hsla)>, palette: ThemePalette) -> Di
 fn capability_summary(ble: &BleView) -> String {
     let mut roles = Vec::with_capacity(3);
     if ble.observe {
-        roles.push(tr("扫描", "Scan"));
+        roles.push(tr!(diagnostics::scan));
     }
     if ble.connect {
-        roles.push(tr("中心", "Central"));
+        roles.push(tr!(diagnostics::central));
     }
     if ble.serve {
-        roles.push(tr("外设", "Peripheral"));
+        roles.push(tr!(diagnostics::peripheral));
     }
     if roles.is_empty() {
-        tr("不支持", "Unsupported").to_owned()
+        tr!(diagnostics::unsupported).to_owned()
     } else {
-        roles.join(tr("、", ", "))
+        roles.join(tr!(common::list_separator))
     }
 }
 

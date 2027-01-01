@@ -9,66 +9,59 @@ use crate::gpui_app::components::{
     FONT_CAPTION, RADIUS_CARD_SM, RADIUS_CONTROL, RADIUS_SM, WIN_CONTROLS_SAFE_RIGHT_PX,
 };
 use crate::gpui_app::store::Confirmable;
-use crate::i18n::tr;
 use crate::note_document::Format;
 
-type FormatEntry = (
-    Format,
-    &'static str,
-    &'static str,
-    &'static str,
-    &'static str,
-);
+type FormatEntry = (Format, &'static str, &'static str, fn() -> &'static str);
 
 /// 全部 18 项格式图标清单，保留给图标嵌入回归测试校验。
 #[cfg(test)]
 const FORMATS: [FormatEntry; 18] = [
-    (Format::Image, "note-image", "notes/image.svg", "插入图片", "Insert image"),
-    (Format::Highlight, "note-highlight", "notes/highlight.svg", "荧光笔", "Highlight"),
-    (Format::Heading(1), "note-h1", "notes/h1.svg", "一级标题", "Heading 1"),
-    (Format::Heading(2), "note-h2", "notes/h2.svg", "二级标题", "Heading 2"),
-    (Format::Heading(3), "note-h3", "notes/h3.svg", "三级标题", "Heading 3"),
-    (Format::Bold, "note-bold", "notes/bold.svg", "粗体", "Bold"),
-    (Format::Italic, "note-italic", "notes/italic.svg", "斜体", "Italic"),
-    (Format::Underline, "note-underline", "notes/underline.svg", "下划线", "Underline"),
-    (Format::Task, "note-task", "notes/task.svg", "任务清单", "Checklist"),
-    (Format::Strike, "note-strike", "notes/strike.svg", "删除线", "Strikethrough"),
-    (Format::Bullet, "note-bullet", "notes/bullet.svg", "无序列表", "Bulleted list"),
-    (Format::Number, "note-number", "notes/number.svg", "有序列表", "Numbered list"),
-    (Format::Rule, "note-rule", "notes/rule.svg", "分隔线", "Divider"),
-    (Format::Quote, "note-quote", "notes/quote.svg", "引用", "Quote"),
-    (Format::Center, "note-center", "notes/center.svg", "居中对齐", "Align center"),
-    (Format::Right, "note-right", "notes/right.svg", "右对齐", "Align right"),
-    (Format::Indent, "note-indent", "notes/indent.svg", "增加缩进", "Increase indent"),
-    (Format::Outdent, "note-outdent", "notes/outdent.svg", "减少缩进", "Decrease indent"),
+    (Format::Image, "note-image", "notes/image.svg", || tr!(note_format::insert_image)),
+    (Format::Highlight, "note-highlight", "notes/highlight.svg", || tr!(note_format::highlight)),
+    (Format::Heading(1), "note-h1", "notes/h1.svg", || tr!(note_format::heading_1)),
+    (Format::Heading(2), "note-h2", "notes/h2.svg", || tr!(note_format::heading_2)),
+    (Format::Heading(3), "note-h3", "notes/h3.svg", || tr!(note_format::heading_3)),
+    (Format::Bold, "note-bold", "notes/bold.svg", || tr!(note_format::bold)),
+    (Format::Italic, "note-italic", "notes/italic.svg", || tr!(note_format::italic)),
+    (Format::Underline, "note-underline", "notes/underline.svg", || tr!(note_format::underline)),
+    (Format::Task, "note-task", "notes/task.svg", || tr!(note_format::checklist)),
+    (Format::Strike, "note-strike", "notes/strike.svg", || tr!(note_format::strikethrough)),
+    (Format::Bullet, "note-bullet", "notes/bullet.svg", || tr!(note_format::bulleted_list)),
+    (Format::Number, "note-number", "notes/number.svg", || tr!(note_format::numbered_list)),
+    (Format::Rule, "note-rule", "notes/rule.svg", || tr!(note_format::divider)),
+    (Format::Quote, "note-quote", "notes/quote.svg", || tr!(note_format::quote)),
+    (Format::Center, "note-center", "notes/center.svg", || tr!(note_format::align_center)),
+    (Format::Right, "note-right", "notes/right.svg", || tr!(note_format::align_right)),
+    (Format::Indent, "note-indent", "notes/indent.svg", || tr!(note_format::increase_indent)),
+    (Format::Outdent, "note-outdent", "notes/outdent.svg", || tr!(note_format::decrease_indent)),
 ];
 
 const INLINE_FORMATS: [FormatEntry; 3] = [
-    (Format::Bold, "note-bold", "notes/bold.svg", "粗体", "Bold"),
-    (Format::Italic, "note-italic", "notes/italic.svg", "斜体", "Italic"),
-    (Format::Underline, "note-underline", "notes/underline.svg", "下划线", "Underline"),
+    (Format::Bold, "note-bold", "notes/bold.svg", || tr!(note_format::bold)),
+    (Format::Italic, "note-italic", "notes/italic.svg", || tr!(note_format::italic)),
+    (Format::Underline, "note-underline", "notes/underline.svg", || tr!(note_format::underline)),
 ];
 
 const HEADING_ITEMS: [FormatEntry; 3] = [
-    (Format::Heading(1), "note-h1", "notes/h1.svg", "一级标题", "Heading 1"),
-    (Format::Heading(2), "note-h2", "notes/h2.svg", "二级标题", "Heading 2"),
-    (Format::Heading(3), "note-h3", "notes/h3.svg", "三级标题", "Heading 3"),
+    (Format::Heading(1), "note-h1", "notes/h1.svg", || tr!(note_format::heading_1)),
+    (Format::Heading(2), "note-h2", "notes/h2.svg", || tr!(note_format::heading_2)),
+    (Format::Heading(3), "note-h3", "notes/h3.svg", || tr!(note_format::heading_3)),
 ];
 
 const LIST_ITEMS: [FormatEntry; 2] = [
-    (Format::Bullet, "note-bullet", "notes/bullet.svg", "无序列表", "Bulleted list"),
-    (Format::Number, "note-number", "notes/number.svg", "有序列表", "Numbered list"),
+    (Format::Bullet, "note-bullet", "notes/bullet.svg", || tr!(note_format::bulleted_list)),
+    (Format::Number, "note-number", "notes/number.svg", || tr!(note_format::numbered_list)),
 ];
 
 const MORE_FORMATS: [FormatEntry; 8] = [
-    (Format::Highlight, "note-highlight", "notes/highlight.svg", "荧光笔", "Highlight"),
-    (Format::Strike, "note-strike", "notes/strike.svg", "删除线", "Strikethrough"),
-    (Format::Quote, "note-quote", "notes/quote.svg", "引用", "Quote"),
-    (Format::Rule, "note-rule", "notes/rule.svg", "分隔线", "Divider"),
-    (Format::Center, "note-center", "notes/center.svg", "居中对齐", "Align center"),
-    (Format::Right, "note-right", "notes/right.svg", "右对齐", "Align right"),
-    (Format::Indent, "note-indent", "notes/indent.svg", "增加缩进", "Increase indent"),
-    (Format::Outdent, "note-outdent", "notes/outdent.svg", "减少缩进", "Decrease indent"),
+    (Format::Highlight, "note-highlight", "notes/highlight.svg", || tr!(note_format::highlight)),
+    (Format::Strike, "note-strike", "notes/strike.svg", || tr!(note_format::strikethrough)),
+    (Format::Quote, "note-quote", "notes/quote.svg", || tr!(note_format::quote)),
+    (Format::Rule, "note-rule", "notes/rule.svg", || tr!(note_format::divider)),
+    (Format::Center, "note-center", "notes/center.svg", || tr!(note_format::align_center)),
+    (Format::Right, "note-right", "notes/right.svg", || tr!(note_format::align_right)),
+    (Format::Indent, "note-indent", "notes/indent.svg", || tr!(note_format::increase_indent)),
+    (Format::Outdent, "note-outdent", "notes/outdent.svg", || tr!(note_format::decrease_indent)),
 ];
 
 /// 单行收敛工具栏在顶栏内联排布所需的最小宽度（逻辑像素）。
@@ -178,8 +171,7 @@ impl CloudNotesView {
                     Format::Image,
                     "note-image",
                     "notes/image.svg",
-                    "插入图片",
-                    "Insert image",
+                    || tr!(note_format::insert_image),
                 ),
                 enabled,
                 palette,
@@ -190,8 +182,7 @@ impl CloudNotesView {
                     Format::Task,
                     "note-task",
                     "notes/task.svg",
-                    "任务清单",
-                    "Checklist",
+                    || tr!(note_format::checklist),
                 ),
                 enabled,
                 palette,
@@ -203,7 +194,7 @@ impl CloudNotesView {
 
     fn format_icon_tool(
         &self,
-        (format, id, path, label_zh, label_en): FormatEntry,
+        (format, id, path, label): FormatEntry,
         enabled: bool,
         palette: ThemePalette,
         cx: &Context<Self>,
@@ -216,7 +207,7 @@ impl CloudNotesView {
         } else {
             palette.text_primary
         };
-        editor::tool(id, path, tr(label_zh, label_en), tint, palette)
+        editor::tool(id, path, label(), tint, palette)
             .w(px(26.0))
             .when(active, |b| b.bg(palette.accent_bg))
             .when(!can_apply, |b| b.opacity(0.38).cursor_default())
@@ -251,7 +242,7 @@ impl CloudNotesView {
             Some(1) => "H1",
             Some(2) => "H2",
             Some(3) => "H3",
-            _ => tr("正文", "Text"),
+            _ => tr!(notes::text),
         };
         let can_apply = enabled && input.can_format(Format::Heading(1));
         let open = !self.note_scope_menu_open
@@ -262,7 +253,7 @@ impl CloudNotesView {
         } else {
             palette.text_primary
         };
-        let hint = tr("标题样式", "Heading style");
+        let hint = tr!(notes::heading_style);
 
         let trigger = div()
             .id("note-heading-btn")
@@ -338,7 +329,7 @@ impl CloudNotesView {
         cx: &Context<Self>,
     ) -> gpui::Stateful<Div> {
         let active = active_level.is_none();
-        let label = tr("正文", "Text");
+        let label = tr!(notes::text);
         div()
             .id("note-heading-body")
             .debug_selector(|| "note-heading-body".into())
@@ -428,7 +419,7 @@ impl CloudNotesView {
         } else {
             "notes/bullet.svg"
         };
-        let hint = tr("列表样式", "List style");
+        let hint = tr!(notes::list_style);
 
         let trigger = div()
             .id("note-list-btn")
@@ -508,7 +499,7 @@ impl CloudNotesView {
         } else {
             palette.text_primary
         };
-        let hint = tr("更多格式", "More formats");
+        let hint = tr!(notes::more_formats);
 
         let trigger = div()
             .id("note-more-formats")
@@ -563,7 +554,7 @@ impl CloudNotesView {
 
     fn format_menu_row(
         &self,
-        (format, id, path, label_zh, label_en): FormatEntry,
+        (format, id, path, label): FormatEntry,
         enabled: bool,
         palette: ThemePalette,
         cx: &Context<Self>,
@@ -571,7 +562,7 @@ impl CloudNotesView {
         let input = self.note_body_input.read(cx);
         let can_apply = enabled && input.can_format(format);
         let active = input.format_active(format);
-        let label = tr(label_zh, label_en);
+        let label = label();
         let fg = if active {
             palette.accent
         } else {
@@ -631,11 +622,11 @@ impl CloudNotesView {
     ) -> Div {
         let dirty = self.is_dirty(cx);
         let save_status = if self.note_saving {
-            tr("保存中…", "Saving…")
+            tr!(notes::saving)
         } else if dirty {
-            tr("未保存", "Unsaved")
+            tr!(notes::unsaved)
         } else {
-            tr("已保存", "Saved")
+            tr!(notes::saved)
         };
         let mut bar = PageLayout::actions()
             .ml_auto()
@@ -657,9 +648,9 @@ impl CloudNotesView {
                     "ntb-save-icon",
                     "notes/save.svg",
                     if self.note_saving {
-                        tr("保存中…", "Saving…")
+                        tr!(notes::saving)
                     } else {
-                        tr("保存笔记", "Save note")
+                        tr!(notes::save_note)
                     },
                     if dirty {
                         palette.accent
@@ -683,7 +674,7 @@ impl CloudNotesView {
             let reload = if discard {
                 ui_button(
                     "ntb-reload",
-                    tr("确认放弃草稿", "Discard Draft"),
+                    tr!(notes::discard_draft),
                     ButtonVariant::DangerTint,
                     ButtonSize::Sm,
                     palette,
@@ -692,7 +683,7 @@ impl CloudNotesView {
                 editor::tool(
                     "ntb-reload",
                     "notes/reload.svg",
-                    tr("重新加载这篇笔记", "Reload note"),
+                    tr!(notes::reload_note),
                     palette.text_primary,
                     palette,
                 )
@@ -706,7 +697,7 @@ impl CloudNotesView {
                     editor::tool(
                         "ntb-delete-icon",
                         "notes/trash.svg",
-                        tr("移入最近删除", "Move to Recently Deleted"),
+                        tr!(notes::move_to_recently_deleted),
                         palette.text_primary,
                         palette,
                     )
@@ -734,7 +725,7 @@ impl CloudNotesView {
             .child(
                 ui_button(
                     "ntb-restore-btn",
-                    tr("恢复", "Restore"),
+                    tr!(notes::restore),
                     ButtonVariant::AccentTint,
                     ButtonSize::Sm,
                     palette,
@@ -747,9 +738,9 @@ impl CloudNotesView {
                 ui_button(
                     "ntb-purge-btn",
                     if confirming {
-                        tr("确认永久删除", "Confirm Permanent Delete")
+                        tr!(notes::confirm_permanent_delete)
                     } else {
-                        tr("永久删除", "Delete Permanently")
+                        tr!(common::delete_permanently)
                     },
                     ButtonVariant::DangerTint,
                     ButtonSize::Sm,

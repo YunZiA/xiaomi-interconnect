@@ -13,7 +13,6 @@ use crate::gpui_app::components::{
 };
 use crate::gpui_app::views::page::PageEvent;
 use crate::gpui_app::workspace::SidebarNavItem;
-use crate::i18n::{current_locale, tr, Locale};
 
 pub(super) const APP_PREVIEW_LIMIT: usize = 4;
 
@@ -38,7 +37,7 @@ impl DeviceDetail<'_> {
             .id(key)
             .debug_selector(|| key.into())
             .role(Role::Button)
-            .aria_label(tr("刷新最近应用", "Refresh recent apps"))
+            .aria_label(tr!(device_detail::refresh_recent_apps))
             .h(px(28.0))
             .px_1p5()
             .flex()
@@ -46,9 +45,9 @@ impl DeviceDetail<'_> {
             .rounded(px(RADIUS_MD))
             .text_color(palette.text_secondary)
             .child(if loading {
-                tr("同步中…", "Syncing…")
+                tr!(common::syncing)
             } else {
-                tr("刷新", "Refresh")
+                tr!(common::refresh)
             })
             .ml_auto()
             .when(count > 0 && !expanded, |button| {
@@ -83,9 +82,9 @@ impl DeviceDetail<'_> {
                 palette.text_muted
             })
             .child(if count == 0 && !loading {
-                tr("暂无最近应用", "No recent apps")
+                tr!(device_detail::no_recent_apps)
             } else {
-                tr("最近应用", "Recent Apps")
+                tr!(device_detail::recent_apps)
             });
         let grid = if expanded {
             Some(
@@ -113,9 +112,9 @@ impl DeviceDetail<'_> {
                         .role(Role::Button)
                         .aria_expanded(expanded)
                         .aria_label(if expanded {
-                            tr("收起最近应用", "Collapse recent apps")
+                            tr!(device_detail::collapse_recent_apps)
                         } else {
-                            tr("查看全部最近应用", "View all recent apps")
+                            tr!(device_detail::view_all_recent_apps)
                         })
                         .when(sync.available(), |button| button.ml_2())
                         .when(!sync.available(), |button| button.ml_auto())
@@ -133,9 +132,9 @@ impl DeviceDetail<'_> {
                             cx.notify();
                         }))
                         .child(if expanded {
-                            tr("收起", "Less")
+                            tr!(device_detail::less)
                         } else {
-                            tr("查看全部", "View All")
+                            tr!(device_detail::view_all)
                         }),
                 )
             });
@@ -166,10 +165,7 @@ impl DeviceDetail<'_> {
         let initial = label
             .chars()
             .next()
-            .unwrap_or(match current_locale() {
-                Locale::ZhCn => '应',
-                Locale::EnUs => 'A',
-            });
+            .unwrap_or(tr!(device_detail::app_initial).chars().next().expect("图标占位字符不能为空"));
         let fallback = move || {
             div()
                 .size(px(22.0))
@@ -201,10 +197,7 @@ impl DeviceDetail<'_> {
             .id(("dev-detail-open-recent-app-btn", index))
             .debug_selector(|| format!("dev-detail-app-{index}"))
             .role(Role::Button)
-            .aria_label(match current_locale() {
-                Locale::ZhCn => format!("在独立窗口打开{label}"),
-                Locale::EnUs => format!("Open {label} in a standalone window"),
-            })
+            .aria_label(tr!(device_detail::open_in_window, label))
             .w(px(if expanded { 128.0 } else { 38.0 }))
             .h(px(if expanded { 38.0 } else { 34.0 }))
             .rounded(px(RADIUS_MD))
@@ -250,7 +243,7 @@ impl DeviceDetail<'_> {
                     .text_size(px(FONT_BODY_LG))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(palette.text_primary)
-                    .child(tr("最近剪贴板", "Recent Clipboard")),
+                    .child(tr!(device_detail::recent_clipboard)),
             )
             .when(more || count > visible_rows, |row| {
                 row.child(
@@ -258,7 +251,7 @@ impl DeviceDetail<'_> {
                         .id("dev-detail-all-clip-btn")
                         .debug_selector(|| "dev-detail-all-clip-btn".into())
                         .role(Role::Button)
-                        .aria_label(tr("查看全部剪贴板记录", "View all clipboard history"))
+                        .aria_label(tr!(device_detail::view_all_clipboard_history))
                         .px_1()
                         .h_full()
                         .flex()
@@ -270,7 +263,7 @@ impl DeviceDetail<'_> {
                         .on_click(cx.listener(|_, _, _, cx| {
                             cx.emit(PageEvent::Navigate(SidebarNavItem::Clipboard));
                         }))
-                        .child(tr("查看全部", "View All")),
+                        .child(tr!(device_detail::view_all)),
                 )
             });
         div()
@@ -291,7 +284,7 @@ impl DeviceDetail<'_> {
                         div()
                             .py_4()
                             .text_center()
-                            .child(tr("暂无剪贴板记录", "No clipboard history")),
+                            .child(tr!(common::no_clipboard_history)),
                     );
                 }
                 let height =

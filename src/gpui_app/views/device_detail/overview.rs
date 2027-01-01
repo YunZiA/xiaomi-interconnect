@@ -8,7 +8,6 @@ use crate::gpui_app::components::{
     ui_icon_button, IconButtonExt, FONT_BODY_SM, FONT_CAPTION, FONT_PAGE_TITLE,
 };
 use crate::gpui_app::views::page::PageEvent;
-use crate::i18n::{current_locale, tr, Locale};
 
 impl DeviceDetail<'_> {
     pub(super) fn overview(
@@ -20,7 +19,7 @@ impl DeviceDetail<'_> {
     ) -> Div {
         let device = self.device;
         let palette = self.palette;
-        let info_action = tr("查看设备信息", "View device info");
+        let info_action = tr!(device_detail::view_device_info);
         let info = ui_icon_button(
             "dev-detail-toggle-info",
             "icons/info.svg",
@@ -103,31 +102,28 @@ impl DeviceDetail<'_> {
         let bluetooth = connected && device.has_ble();
         let battery = device.battery.filter(|v| (connected || device.battery_from_cloud) && *v <= 100);
         let label = if connected {
-            tr("已连接", "Connected")
+            tr!(common::connected)
         } else {
-            tr("未连接", "Disconnected")
+            tr!(common::disconnected)
         };
         let mut summary = if wifi || bluetooth {
-            format!("{} · {}", tr("已连接", "Connected"), device.channel_label())
+            format!("{} · {}", tr!(common::connected), device.channel_label())
         } else {
             label.into()
         };
         if let Some(level) = battery {
-            summary.push_str(&match current_locale() {
-                Locale::ZhCn => format!(" · 电量 {level}%"),
-                Locale::EnUs => format!(" · Battery {level}%"),
-            });
+            summary.push_str(&tr!(device_detail::battery_suffix, level));
             if let Some(charging) = device.battery_charging {
                 summary.push_str(if charging {
-                    tr(" · 充电中", " · Charging")
+                    tr!(device_detail::charging_suffix)
                 } else {
-                    tr(" · 未充电", " · Not charging")
+                    tr!(device_detail::not_charging)
                 });
             }
             summary.push_str(if device.battery_from_cloud {
-                tr(" · 云端上报", " · Cloud")
+                tr!(device_detail::cloud_suffix)
             } else {
-                tr(" · 本地同步", " · Local")
+                tr!(device_detail::local_suffix)
             });
             if let Some(time) = device.battery_updated_ms {
                 summary.push_str(&format!(
@@ -169,10 +165,10 @@ impl DeviceDetail<'_> {
             .when(!wifi && !bluetooth, |row| row.child(label))
             .when_some(battery, |row, level| row.child(self.battery(level).ml_1()))
             .when(battery.is_some() && device.battery_charging == Some(true), |row| {
-                row.child(tr("充电中", "Charging"))
+                row.child(tr!(device_detail::charging))
             })
             .when(battery.is_some() && device.battery_from_cloud, |row| {
-                row.child(tr("云端", "Cloud"))
+                row.child(tr!(device_detail::cloud))
             })
     }
 
@@ -239,10 +235,11 @@ impl DeviceDetail<'_> {
                 .group("device-quick-action")
                 .debug_selector(|| key.into())
                 .role(Role::Button)
-                .aria_label(match current_locale() {
-                    Locale::ZhCn => format!("{label}，{dev_name}"),
-                    Locale::EnUs => format!("{label}, {dev_name}"),
-                })
+                .aria_label(tr!(
+                    device_detail::device_action,
+                    label = label,
+                    dev_name = dev_name
+                ))
                 .w(px(80.0))
                 .flex()
                 .flex_col()
@@ -282,9 +279,9 @@ impl DeviceDetail<'_> {
                         button(
                             "dev-detail-mirror-btn",
                             if self.mirroring {
-                                tr("停止投屏", "Stop")
+                                tr!(common::stop)
                             } else {
-                                tr("投屏", "Mirror")
+                                tr!(common::mirror)
                             },
                             "icons/screen_cast.svg",
                             if self.mirroring {
@@ -303,7 +300,7 @@ impl DeviceDetail<'_> {
                     row.child(
                         button(
                             "dev-detail-send-file-btn",
-                            tr("传文件", "Send Files"),
+                            tr!(device_detail::send_files),
                             "icons/file_send.svg",
                             normal,
                         )
@@ -317,7 +314,7 @@ impl DeviceDetail<'_> {
                     row.child(
                         button(
                             "dev-detail-remote-files-btn",
-                            tr("文件管理", "Files"),
+                            tr!(common::file_manager),
                             "icons/nav_files.svg",
                             normal,
                         )
@@ -330,9 +327,9 @@ impl DeviceDetail<'_> {
                     let id = device.id.clone();
                     let name = device.name.clone();
                     let label = if hotspot {
-                        tr("关闭热点", "Stop Hotspot")
+                        tr!(device_detail::stop_hotspot)
                     } else {
-                        tr("开启热点", "Hotspot")
+                        tr!(device_detail::hotspot)
                     };
                     row.child(
                         button(
@@ -350,9 +347,9 @@ impl DeviceDetail<'_> {
                     let id = device.id.clone();
                     let name = device.name.clone();
                     let label = if self.ringing {
-                        tr("停止响铃", "Stop Ring")
+                        tr!(common::stop_ring)
                     } else {
-                        tr("响铃查找", "Ring")
+                        tr!(device_detail::ring)
                     };
                     row.child(
                         button(
@@ -372,7 +369,7 @@ impl DeviceDetail<'_> {
                     row.child(
                         button(
                             "dev-detail-unlock-btn",
-                            tr("解锁手机", "Unlock Phone"),
+                            tr!(device_detail::unlock_phone),
                             "icons/eye_open.svg",
                             (palette.accent, palette.accent_bg),
                         )
