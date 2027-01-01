@@ -245,10 +245,10 @@ impl super::P2pPolicy {
         &self,
         service: &str,
         peer_on_lan: bool,
-        config: &P2pHostConfig,
+        peer_freq_mhz: Option<u32>,
         stop: &StopToken,
     ) -> anyhow::Result<P2pHostedGroup> {
-        self.host_for_service_for_wire(service, peer_on_lan, false, config, stop)
+        self.host_for_service_for_wire(service, peer_on_lan, false, peer_freq_mhz, stop)
     }
 
     /// 按完整 WLAN 线路执行本机 Autonomous GO 建组。
@@ -257,7 +257,7 @@ impl super::P2pPolicy {
         service: &str,
         peer_on_lan: bool,
         p2p_required_on_lan: bool,
-        config: &P2pHostConfig,
+        peer_freq_mhz: Option<u32>,
         stop: &StopToken,
     ) -> anyhow::Result<P2pHostedGroup> {
         let action = P2pAction::HostAutonomousGo;
@@ -284,8 +284,22 @@ impl super::P2pPolicy {
 
         let mut protection = self.begin_network_protection();
         self.require_lan_baseline(&protection)?;
-        let mut hosted = match self.driver().host_group(config, stop.clone()) {
-            Ok(hosted) => hosted,
+        let mut plan = self
+            .plan_go_channel_for_baseline(peer_freq_mhz, &protection)
+            .map_err(|reason| anyhow::anyhow!("本地 Autonomous GO 信道规划被拒绝: {reason:?}"))?;
+        let config = P2pHostConfig {
+            preferred_frequency_mhz: plan.preferred_frequency_mhz.unwrap_or(0),
+            readiness_timeout: self.effective_readiness_timeout(),
+            ..Default::default()
+        };
+        stop.check()?;
+        anyhow::ensure!(allowed(), "Wi-Fi Direct 建组许可已撤销");
+        let (mut hosted, current) = match self.driver().host_group_with_baseline(
+            &config,
+            stop.clone(),
+            protection.baseline(),
+        ) {
+            Ok(result) => result,
             Err(err) => {
                 self.record_driver_error_anomaly(action, &err, Some(&mut protection));
                 return Err(err);
@@ -298,7 +312,7 @@ impl super::P2pPolicy {
             anomaly,
             mark_unstable,
             ..
-        } = self.poll_network_protection(&mut protection)
+        } = self.evaluate_network_protection(&mut protection, current.as_ref())
         {
             drop(hosted);
             if mark_unstable {
@@ -307,6 +321,8 @@ impl super::P2pPolicy {
             anyhow::bail!("本地虚拟 GO 建组触发主网络异常（{}），已自动止损释放", anomaly.as_str());
         }
 
+        let observed_freq = (hosted.channel_or_freq >= 2400).then_some(hosted.channel_or_freq);
+        self.finalize_go_channel(&mut plan, observed_freq);
         hosted.guard = self.track_association_for_action(action, hosted.guard);
         Ok(hosted)
     }
@@ -651,7 +667,7 @@ pub(super) mod tests {
         let res = policy.host_for_service(
             "pcmanager:miLyraShareTransfer",
             true,
-            &P2pHostConfig::default(),
+            None,
             &StopToken::default(),
         );
         assert!(res.is_err());
@@ -998,7 +1014,7 @@ pub(super) mod tests {
             .host_for_service(
                 "pcmanager:miLyraShareTransfer",
                 true,
-                &P2pHostConfig::default(),
+                None,
                 &StopToken::default(),
             )
             .is_err());

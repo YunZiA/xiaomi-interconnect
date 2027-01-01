@@ -672,11 +672,18 @@ impl P2pPolicy {
         &self,
         peer_freq_mhz: Option<u32>,
     ) -> Result<WifiChannelPlan, ChannelPlanRejectReason> {
+        self.plan_go_channel_for_baseline(peer_freq_mhz, &self.begin_network_protection())
+    }
+
+    pub(super) fn plan_go_channel_for_baseline(
+        &self,
+        peer_freq_mhz: Option<u32>,
+        protection: &NetworkProtectionGuard,
+    ) -> Result<WifiChannelPlan, ChannelPlanRejectReason> {
         let caps = self.effective_concurrency_capabilities();
         let compat = self.compatibility_policy_for(&caps);
-        let primary_freq = self
-            .driver
-            .snapshot_primary_network()
+        let primary_freq = protection
+            .baseline()
             .and_then(|snap| snap.frequency_mhz)
             .or_else(|| {
                 let f = self.local_wifi_info().frequency_mhz;
@@ -772,6 +779,15 @@ impl P2pPolicy {
         &self,
         guard: &mut NetworkProtectionGuard,
     ) -> ProtectionVerdict {
+        let current = self.driver.snapshot_primary_network();
+        self.evaluate_network_protection(guard, current.as_ref())
+    }
+
+    pub(super) fn evaluate_network_protection(
+        &self,
+        guard: &mut NetworkProtectionGuard,
+        current: Option<&crate::driver_api::wifi_p2p::PrimaryNetworkSnapshot>,
+    ) -> ProtectionVerdict {
         if self
             .host
             .as_ref()
@@ -779,8 +795,7 @@ impl P2pPolicy {
         {
             guard.revoke_permission();
         }
-        let current = self.driver.snapshot_primary_network();
-        let verdict = guard.evaluate(current.as_ref(), Instant::now());
+        let verdict = guard.evaluate(current, Instant::now());
         if let ProtectionVerdict::ThrottleTransfer { factor_pct } = verdict {
             self.rate_coordinator
                 .notify_primary_quality_degraded(factor_pct);

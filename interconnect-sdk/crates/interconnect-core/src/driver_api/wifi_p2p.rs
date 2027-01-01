@@ -293,6 +293,18 @@ pub trait WifiP2pDriver: Send + Sync + 'static {
     ) -> anyhow::Result<P2pHostedGroup> {
         anyhow::bail!("当前平台 Wi-Fi Direct 驱动不支持本地 Autonomous GO 建组")
     }
+
+    /// 使用本次授权后的主网基线建组，返回建组后的观测值供策略复核。
+    /// 驱动已执行主网检查时可直接返回该次观测，避免再次查询系统。
+    fn host_group_with_baseline(
+        &self,
+        config: &P2pHostConfig,
+        stop: StopToken,
+        _baseline: Option<&PrimaryNetworkSnapshot>,
+    ) -> anyhow::Result<(P2pHostedGroup, Option<PrimaryNetworkSnapshot>)> {
+        let hosted = self.host_group(config, stop)?;
+        Ok((hosted, self.snapshot_primary_network()))
+    }
 }
 
 /// 无无线网卡或未装配驱动时使用，保持 WLAN 等其他介质仍可用。

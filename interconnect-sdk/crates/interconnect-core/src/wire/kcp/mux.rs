@@ -339,11 +339,24 @@ impl Drop for ListenerDemuxHandle {
 
 fn run_demux_loop(shared: Arc<DemuxShared>) {
     let mut buf = vec![0u8; super::UDP_DATAGRAM_BUFFER_LEN];
+    let started = Instant::now();
+    let mut first = true;
+    let mut accepted = false;
+    tracing::debug!("KCP 分用：开始监听 UDP");
     loop {
         loop {
             match shared.socket.recv_from(&mut buf) {
                 Ok((len, peer)) => {
                     let payload = &buf[..len];
+                    let initial = first;
+                    if initial {
+                        first = false;
+                        tracing::debug!(
+                            bytes = len as u64,
+                            elapsed_ms = started.elapsed().as_millis() as u64,
+                            "KCP 分用：监听端口收到首个 UDP 数据报"
+                        );
+                    }
                     let existing_inbox = {
                         let Ok(mut state) = shared.state.lock() else {
                             tracing::error!("KCP 分用器状态锁已毒化，分用线程退出");
@@ -365,6 +378,20 @@ fn run_demux_loop(shared: Arc<DemuxShared>) {
                                 });
                                 drop(state);
                                 shared.accept_ready.notify_one();
+                                if !accepted {
+                                    accepted = true;
+                                    tracing::debug!(
+                                        bytes = len as u64,
+                                        elapsed_ms = started.elapsed().as_millis() as u64,
+                                        "KCP 分用：首个有效 PUSH 已入接入队列"
+                                    );
+                                }
+                            } else if initial {
+                                drop(state);
+                                tracing::debug!(
+                                    bytes = len as u64,
+                                    "KCP 分用：首个 UDP 数据报未通过接入条件"
+                                );
                             }
                             None
                         }
@@ -377,6 +404,7 @@ fn run_demux_loop(shared: Arc<DemuxShared>) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
                 Err(error) if is_ignorable_udp_recv_error(&error) => continue,
                 Err(error) => {
+                    tracing::warn!(status = error.raw_os_error(), "KCP 分用：UDP 接收失败");
                     let kind = error.kind();
                     let message = error.to_string();
                     let active_inboxes: Vec<Arc<PeerInbox>> = {

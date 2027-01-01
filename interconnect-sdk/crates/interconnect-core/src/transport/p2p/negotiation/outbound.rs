@@ -312,6 +312,6 @@ mod tests {
         driver.unsafe_action.store(false, Ordering::Release);
         driver.lost_snapshot.store(true, Ordering::Release);
         assert!(base.concurrent_before_lan(SERVICE).is_none());
-        assert!(attempt.host_for_service(SERVICE, false, &P2pHostConfig::default(), &StopToken::default()).is_err());
+        assert!(attempt.host_for_service(SERVICE, false, None, &StopToken::default()).is_err());
     }
 }

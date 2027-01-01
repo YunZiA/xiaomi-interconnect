@@ -211,6 +211,7 @@ mod winrt {
     };
     use crate::wifi_p2p::{native, snapshot};
     use anyhow::{anyhow, bail};
+    use interconnect_core::driver_api::wifi_p2p::PrimaryNetworkSnapshot;
     use interconnect_core::driver_api::wifi_p2p::{
         NetworkInterfaceId, P2pHostConfig, P2pHostedGroup, P2pJoinGuard, P2pSessionToken,
     };
@@ -308,16 +309,32 @@ mod winrt {
     pub(crate) fn host_autonomous_go(
         config: &P2pHostConfig,
         stop: StopToken,
-    ) -> anyhow::Result<P2pHostedGroup> {
+        baseline: Option<&PrimaryNetworkSnapshot>,
+    ) -> anyhow::Result<(P2pHostedGroup, Option<PrimaryNetworkSnapshot>)> {
         stop.check()?;
+        let go_started = Instant::now();
         crate::com::ensure_com_initialized();
+        tracing::info!(
+            elapsed_ms = go_started.elapsed().as_millis() as u64,
+            "虚拟 GO 阶段：COM 初始化完成"
+        );
 
+        let lease_started = Instant::now();
         let session = P2pSessionToken::acquire()?;
-        // 步骤 1：建组前采集主网络快照，供就绪后复核主 Wi-Fi 与默认路由未被破坏。
-        let primary_before = snapshot::snapshot_primary_network();
+        tracing::info!(
+            elapsed_ms = lease_started.elapsed().as_millis() as u64,
+            "虚拟 GO 阶段：物理网卡会话锁获取完成"
+        );
+        // 步骤 1：持锁后复核基线是否可用。
+        let snapshot_started = Instant::now();
+        let primary_before = snapshot::baseline_for_go(baseline, snapshot::snapshot_primary_network);
 
         // 步骤 2：资源与子网冲突预检（拦截非虚拟适配器占用的 192.168.137.0/24 冲突）。
         let initial_candidates = snapshot_adapter_candidates().unwrap_or_default();
+        tracing::info!(
+            elapsed_ms = snapshot_started.elapsed().as_millis() as u64,
+            "虚拟 GO 阶段：主网基线与适配器预检完成"
+        );
         if has_non_virtual_ics_subnet_conflict(&initial_candidates) {
             warn!("Detected non-virtual adapter occupying 192.168.137.0/24; aborting virtual GO");
             bail!(
@@ -333,6 +350,7 @@ mod winrt {
         let (ssid, passphrase) =
             generate_go_credentials(&config.preferred_ssid, &config.preferred_passphrase);
 
+        let winrt_cfg_started = Instant::now();
         let publisher = WiFiDirectAdvertisementPublisher::new()
             .map_err(|err| anyhow!("创建 WiFiDirectAdvertisementPublisher 失败: {err}"))?;
         let adv = publisher
@@ -363,7 +381,12 @@ mod winrt {
         legacy
             .SetPassphrase(&cred)
             .map_err(|err| anyhow!("设置 LegacySettings Passphrase 失败: {err}"))?;
+        tracing::info!(
+            elapsed_ms = winrt_cfg_started.elapsed().as_millis() as u64,
+            "虚拟 GO 阶段：Publisher 与 LegacySettings 配置完成"
+        );
 
+        let cb_started = Instant::now();
         let listener = WiFiDirectConnectionListener::new()
             .map_err(|err| anyhow!("创建 WiFiDirectConnectionListener 失败: {err}"))?;
         let connected_devices: Arc<Mutex<Vec<WiFiDirectDevice>>> =
@@ -373,13 +396,16 @@ mod winrt {
             WiFiDirectConnectionListener,
             WiFiDirectConnectionRequestedEventArgs,
         >::new(move |_sender, args| {
+            let requested_at = Instant::now();
+            info!("GO 客户端：收到 Windows ConnectionRequested 回调");
             let Some(args) = args.as_ref() else {
+                warn!("GO 客户端：连接请求事件参数为空");
                 return Ok(());
             };
             let request = match args.GetConnectionRequest() {
                 Ok(req) => req,
                 Err(err) => {
-                    warn!(error = %err, "WiFiDirectConnectionListener: GetConnectionRequest failed");
+                    warn!(status = err.code().0, "GO 客户端：读取连接请求失败");
                     return Ok(());
                 }
             };
@@ -389,25 +415,36 @@ mod winrt {
                 .ok();
             let _ = request.Close();
             let Some(device_id) = device_id else {
+                warn!("GO 客户端：连接请求缺少设备标识");
                 return Ok(());
             };
             let devices = Arc::clone(&devices_for_cb);
-            let _ = std::thread::Builder::new()
+            let worker = std::thread::Builder::new()
                 .name("xiaomi-p2p-go-accept".to_owned())
                 .spawn(move || {
                     crate::com::ensure_com_initialized();
                     match WiFiDirectDevice::FromIdAsync(&device_id).and_then(|op| op.join()) {
                         Ok(device) => {
-                            debug!("Accepted incoming Wi-Fi Direct P2P peer connection");
+                            info!(
+                                elapsed_ms = requested_at.elapsed().as_millis() as u64,
+                                "GO 客户端：Windows 已接受 Wi-Fi Direct 连接"
+                            );
                             if let Ok(mut list) = devices.lock() {
                                 list.push(device);
                             }
                         }
                         Err(err) => {
-                            warn!(error = %err, "Failed to accept incoming Wi-Fi Direct peer");
+                            warn!(
+                                status = err.code().0,
+                                elapsed_ms = requested_at.elapsed().as_millis() as u64,
+                                "GO 客户端：Windows 接受连接失败"
+                            );
                         }
                     }
                 });
+            if let Err(error) = worker {
+                warn!(status = error.raw_os_error(), "GO 客户端：接入线程启动失败");
+            }
             Ok(())
         });
         let connection_token = listener
@@ -426,6 +463,7 @@ mod winrt {
                 return Ok(());
             };
             if let Ok(status) = args.Status() {
+                debug!(status = status.0, "GO 广播：Windows Publisher 状态变化");
                 if status == WiFiDirectAdvertisementPublisherStatus::Aborted {
                     let err_text = args
                         .Error()
@@ -457,11 +495,20 @@ mod winrt {
             connected_devices,
             _session: session,
         };
+        tracing::info!(
+            elapsed_ms = cb_started.elapsed().as_millis() as u64,
+            "虚拟 GO 阶段：连接监听器与状态回调注册完成"
+        );
 
         info!(%ssid, "Starting Windows Wi-Fi Direct Autonomous GO virtual adapter");
+        let start_call_started = Instant::now();
         publisher
             .Start()
             .map_err(|err| anyhow!("启动 WiFiDirectAdvertisementPublisher 失败: {err}"))?;
+        info!(
+            elapsed_ms = start_call_started.elapsed().as_millis() as u64,
+            "虚拟 GO 阶段：publisher.Start 调用返回"
+        );
 
         let readiness_timeout = config.readiness_timeout.unwrap_or(VIRTUAL_GO_READY_TIMEOUT);
         let deadline = Instant::now() + readiness_timeout;
@@ -514,7 +561,7 @@ mod winrt {
                         actual_frequency_mhz,
                         "Windows Wi-Fi Direct Autonomous GO virtual adapter ready"
                     );
-                    return Ok(P2pHostedGroup {
+                    let hosted = P2pHostedGroup {
                         ssid,
                         passphrase,
                         local_addr,
@@ -522,7 +569,8 @@ mod winrt {
                         channel_or_freq: actual_frequency_mhz,
                         mac_addr,
                         guard: Box::new(guard),
-                    });
+                    };
+                    return Ok((hosted, primary_after));
                 }
             }
 

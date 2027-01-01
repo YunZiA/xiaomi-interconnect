@@ -1004,7 +1004,10 @@ mod native_config_tests {
         struct DummyGuard;
         impl P2pJoinGuard for DummyGuard {}
 
-        struct GoOnlyWindowsLikeDriver;
+        #[derive(Default)]
+        struct GoOnlyWindowsLikeDriver {
+            snapshots: std::sync::atomic::AtomicUsize,
+        }
         impl WifiP2pDriver for GoOnlyWindowsLikeDriver {
             fn capabilities(&self) -> P2pCapabilities {
                 P2pCapabilities {
@@ -1036,6 +1039,7 @@ mod native_config_tests {
                 })
             }
             fn snapshot_primary_network(&self) -> Option<PrimaryNetworkSnapshot> {
+                self.snapshots.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 Some(PrimaryNetworkSnapshot {
                     connected: true,
                     interface: NetworkInterfaceId("wlan0".into()),
@@ -1086,7 +1090,8 @@ mod native_config_tests {
             }
         }
 
-        let policy = P2pPolicy::new(Arc::new(GoOnlyWindowsLikeDriver), P2pPreference::Auto)
+        let driver = Arc::new(GoOnlyWindowsLikeDriver::default());
+        let policy = P2pPolicy::new(driver.clone(), P2pPreference::Auto)
             .with_host(Arc::new(ConcurrentHost));
         let service = "com.miui.mishare.connectivity:miShareBasic";
         assert_eq!(policy.allowed_outbound_p2p_roles(service, false), (false, true));
@@ -1102,16 +1107,12 @@ mod native_config_tests {
         assert!(role.can_be_server);
 
         // MCC 建组触发限速后，释放 GO 守卫必须立即复位 MCC 限速，避免泄漏给后续局域网互传。
+        let before = driver.snapshots.load(std::sync::atomic::Ordering::Relaxed);
         let hosted = policy
-            .host_for_service(
-                service,
-                false,
-                &P2pHostConfig::default(),
-                &StopToken::default(),
-            )
+            .host_for_service(service, false, None, &StopToken::default())
             .unwrap();
-        let mut plan = policy.plan_go_channel(None).unwrap();
-        policy.finalize_go_channel(&mut plan, Some(2412));
+        assert_eq!(driver.snapshots.load(std::sync::atomic::Ordering::Relaxed) - before, 2);
+        assert_eq!(policy.last_channel_plan().unwrap().actual_go_frequency_mhz, Some(2412));
         assert!(policy.rate_coordinator().is_mcc_time_sliced());
         assert_eq!(policy.active_p2p_action(), Some(P2pAction::HostAutonomousGo));
         drop(hosted);

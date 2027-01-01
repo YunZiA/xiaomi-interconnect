@@ -247,8 +247,18 @@ impl WifiP2pDriver for WindowsWifiP2pDriver {
         config: &P2pHostConfig,
         stop: StopToken,
     ) -> anyhow::Result<P2pHostedGroup> {
+        self.host_group_with_baseline(config, stop, None)
+            .map(|(hosted, _)| hosted)
+    }
+
+    fn host_group_with_baseline(
+        &self,
+        config: &P2pHostConfig,
+        stop: StopToken,
+        baseline: Option<&PrimaryNetworkSnapshot>,
+    ) -> anyhow::Result<(P2pHostedGroup, Option<PrimaryNetworkSnapshot>)> {
         anyhow::ensure!(!self.disable_virtual_go, "已停用 Windows 本地建组");
-        virtual_go::host_autonomous_go(config, stop)
+        virtual_go::host_autonomous_go(config, stop, baseline)
     }
 
     fn local_wifi_info(&self) -> Option<WifiInterfaceInfo> {

@@ -86,7 +86,6 @@ impl PreparedOutboundLocalGo {
         local_device_type: u32,
         stop: &crate::driver_api::StopToken,
     ) -> anyhow::Result<Self> {
-        use crate::driver_api::wifi_p2p::P2pHostConfig;
         use std::net::{IpAddr, SocketAddr};
 
         stop.check()?;
@@ -112,19 +111,8 @@ impl PreparedOutboundLocalGo {
                     mpsc::Sender<()>,
                     mpsc::Receiver<()>,
                 )> {
-                    let mut plan = p2p.plan_go_channel(peer_freq).map_err(|reason| {
-                        anyhow::anyhow!("出站本地 Autonomous GO 信道规划被拒绝: {reason:?}")
-                    })?;
-                    let config = P2pHostConfig {
-                        preferred_frequency_mhz: plan.preferred_frequency_mhz.unwrap_or(0),
-                        readiness_timeout: p2p.effective_readiness_timeout(),
-                        ..Default::default()
-                    };
                     let hosted =
-                        p2p.host_for_service(&service, peer_on_lan, &config, &prep_stop)?;
-                    let observed_freq =
-                        (hosted.channel_or_freq >= 2400).then_some(hosted.channel_or_freq);
-                    p2p.finalize_go_channel(&mut plan, observed_freq);
+                        p2p.host_for_service(&service, peer_on_lan, peer_freq, &prep_stop)?;
                     anyhow::ensure!(
                         !hosted.local_addr.is_unspecified()
                             && !hosted.local_addr.is_link_local()
@@ -287,7 +275,18 @@ impl P2pServerSession {
                 .policy
                 .acquire_peer_link_lease(peer.short_id, peer_p2p_endpoint)
         });
-        self.complete_client_introduction(&mut session, &mut protection, &mut user_switched_wifi)?;
+        let handshake_started = Instant::now();
+        self.complete_client_introduction(&mut session, &mut protection, &mut user_switched_wifi)
+            .inspect_err(|_| {
+                tracing::warn!(
+                    elapsed_ms = handshake_started.elapsed().as_millis() as u64,
+                    "GO 握手：ClientIntroduction 阶段失败"
+                );
+            })?;
+        tracing::info!(
+            elapsed_ms = handshake_started.elapsed().as_millis() as u64,
+            "GO 握手：已回复 ClientIntroductionAck，开始业务会话"
+        );
         drop(handshake);
         let result = self.upgrade.serve_introduced_protected(
             &mut session,
@@ -321,27 +320,59 @@ impl P2pServerSession {
         user_switched_wifi: &mut bool,
     ) -> anyhow::Result<XiaomiKcpSession> {
         let stop = &self.upgrade.client.stop;
-        let deadline = Instant::now() + ACCEPT_TIMEOUT;
+        let started = Instant::now();
+        let deadline = started + ACCEPT_TIMEOUT;
+        let mut polls = 0u64;
+        let mut protection_time = Duration::ZERO;
+        tracing::info!("GO 接入：开始等待 KCP 控制连接");
         while Instant::now() < deadline {
-            stop.check()?;
+            stop.check().inspect_err(|_| tracing::warn!("GO 接入：等待期间收到取消信号"))?;
+            let poll_started = Instant::now();
             check_network_protection(
                 &self.upgrade.client.policy,
                 protection,
                 P2pAction::HostAutonomousGo,
                 user_switched_wifi,
-            )?;
+            )
+            .inspect_err(|_| tracing::warn!("GO 接入：主网保护检查失败"))?;
+            protection_time += poll_started.elapsed();
+            polls += 1;
+            tracing::debug!(
+                count = polls,
+                elapsed_ms = protection_time.as_millis() as u64,
+                "GO 接入：主网保护轮询次数与累计耗时"
+            );
             let slice = deadline
                 .saturating_duration_since(Instant::now())
                 .min(Duration::from_millis(250));
             match self.listener.accept_next(slice) {
-                Ok(session) => return Ok(session),
+                Ok(session) => {
+                    tracing::info!(
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        count = polls,
+                        "GO 接入：KCP 控制连接已接受"
+                    );
+                    return Ok(session);
+                }
                 Err(error)
                     if error
                         .downcast_ref::<std::io::Error>()
                         .is_some_and(|io| io.kind() == ErrorKind::TimedOut) => {}
-                Err(error) => return Err(error),
+                Err(error) => {
+                    tracing::warn!(
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        status = error.downcast_ref::<std::io::Error>().and_then(|io| io.raw_os_error()),
+                        "GO 接入：KCP 监听器返回非超时错误"
+                    );
+                    return Err(error);
+                }
             }
         }
+        tracing::warn!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            count = polls,
+            "GO 接入：等待 KCP 控制连接超时"
+        );
         anyhow::bail!("等待对端接入本地 Autonomous GO KCP 控制端口超时")
     }
 
@@ -352,7 +383,9 @@ impl P2pServerSession {
         user_switched_wifi: &mut bool,
     ) -> anyhow::Result<()> {
         let stop = &self.upgrade.client.stop;
-        let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+        let started = Instant::now();
+        let deadline = started + HANDSHAKE_TIMEOUT;
+        let mut received = 0u64;
         while Instant::now() < deadline {
             check_network_protection(
                 &self.upgrade.client.policy,
@@ -360,10 +393,20 @@ impl P2pServerSession {
                 P2pAction::HostAutonomousGo,
                 user_switched_wifi,
             )?;
-            let Some(msg) = receive(session, stop)? else {
+            let Some(msg) = receive(session, stop)
+                .inspect_err(|_| tracing::warn!("GO 握手：读取控制消息失败"))? else {
                 continue;
             };
+            received += 1;
+            if received == 1 {
+                tracing::debug!(
+                    bytes = msg.len() as u64,
+                    elapsed_ms = started.elapsed().as_millis() as u64,
+                    "GO 握手：收到首条 KCP 控制消息"
+                );
+            }
             let Ok(packet) = decode_trans_packet(&msg) else {
+                tracing::debug!("GO 握手：传输帧解码失败");
                 continue;
             };
             match packet.data_type {
@@ -373,7 +416,9 @@ impl P2pServerSession {
                         .and_then(|mc| mc.frame_v0?.phys_conn_frame?.frame);
                     match frame {
                         Some(phys_conn_frame::Frame::SyncDeviceInfoRequest(_)) => {
-                            self.send_physical_sync_response(session)?;
+                            self.send_physical_sync_response(session)
+                                .inspect_err(|_| tracing::warn!("GO 握手：设备同步应答发送失败"))?;
+                            tracing::debug!("GO 握手：已回复设备同步请求");
                         }
                         _ => {
                             anyhow::ensure!(
@@ -394,9 +439,14 @@ impl P2pServerSession {
                         if logical.logi_conn_id != self.upgrade.id {
                             continue;
                         }
-                        anyhow::ensure!(logical.encrypt, "拒绝未加密的 P2P ClientIntroduction 帧");
-                        let inner = decode_protocol_logical_frame(&logical, Some(&self.upgrade.keys))?;
+                        if !logical.encrypt {
+                            tracing::warn!("GO 握手：收到未加密的逻辑帧");
+                            anyhow::bail!("拒绝未加密的 P2P ClientIntroduction 帧");
+                        }
+                        let inner = decode_protocol_logical_frame(&logical, Some(&self.upgrade.keys))
+                            .inspect_err(|_| tracing::warn!("GO 握手：加密逻辑帧解码失败"))?;
                         if matches!(inner.frame, Some(Frame::Disconnect(_))) {
+                            tracing::warn!("GO 握手：对端主动断开逻辑路由");
                             anyhow::bail!("对端在 P2P 引入阶段主动断开逻辑路由");
                         }
                         let is_intro = inner
@@ -417,13 +467,20 @@ impl P2pServerSession {
                                 self.upgrade.peer_id = remote;
                             }
                         }
-                        self.send_client_introduction_ack(session)?;
+                        tracing::debug!("GO 握手：收到 ClientIntroduction");
+                        self.send_client_introduction_ack(session)
+                            .inspect_err(|_| tracing::warn!("GO 握手：ClientIntroductionAck 发送失败"))?;
                         return Ok(());
                     }
                 }
                 _ => {}
             }
         }
+        tracing::warn!(
+            count = received,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "GO 握手：等待 ClientIntroduction 超时"
+        );
         anyhow::bail!("等待对端 P2P ClientIntroduction 握手超时")
     }
 

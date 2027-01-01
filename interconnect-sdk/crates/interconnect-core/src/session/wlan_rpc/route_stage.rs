@@ -695,11 +695,25 @@ pub(super) fn poll_local_p2p_go_routes(
                 }
                 let outcome = match prep.rx.try_recv() {
                     Ok(Ok(prepared)) => Some(Ok(prepared)),
-                    Ok(Err(error)) => Some(Err(format!("{error:#}"))),
+                    Ok(Err(error)) => {
+                        tracing::warn!(
+                            elapsed_ms = prep.started_at.elapsed().as_millis() as u64,
+                            "GO 建组轮询：收到后台线程失败结果"
+                        );
+                        Some(Err(format!("{error:#}")))
+                    }
                     Err(TryRecvError::Disconnected) => {
+                        tracing::warn!(
+                            elapsed_ms = prep.started_at.elapsed().as_millis() as u64,
+                            "GO 建组轮询：后台建组线程意外断开"
+                        );
                         Some(Err("本地 Autonomous GO 建组线程意外退出".into()))
                     }
                     Err(TryRecvError::Empty) if prep.started_at.elapsed() >= prep_timeout => {
+                        tracing::warn!(
+                            elapsed_ms = prep.started_at.elapsed().as_millis() as u64,
+                            "GO 建组轮询：触发本地等待超时上限"
+                        );
                         Some(Err("本地 Autonomous GO 建组超时".into()))
                     }
                     Err(TryRecvError::Empty) => None,
@@ -722,7 +736,12 @@ pub(super) fn poll_local_p2p_go_routes(
                             id,
                             &route.keys,
                             Some(prepared.server_available.clone()),
-                        )?;
+                        )
+                        .inspect_err(|_| tracing::warn!("GO 协商：携带 ServerAvailable 的应答发送失败"))?;
+                        tracing::info!(
+                            elapsed_ms = prep.started_at.elapsed().as_millis() as u64,
+                            "GO 协商：已发送携带 ServerAvailable 的应答"
+                        );
                         let further_confirm = prep.request.further_confirm;
                         let handoff = WlanP2pServerUpgrade {
                             service_name: route.service.clone(),
@@ -856,6 +875,7 @@ pub(super) fn poll_local_p2p_go_routes(
             RouteStage::PreparingLocalGo(GoPhase::AwaitingAck(state)) => {
                 if state.sent_at.elapsed() >= LOCAL_P2P_GO_ACK_GRACE {
                     tracing::info!(
+                        elapsed_ms = state.sent_at.elapsed().as_millis() as u64,
                         service = %route.service,
                         wire_service = %route.wire_service,
                         logi_conn_id = id,
@@ -1084,6 +1104,14 @@ pub(super) fn transition_route_logical_frame(
             }
         }
         (RouteStage::PreparingLocalGo(GoPhase::AwaitingAck(state)), Frame::ResponseAck(ack)) => {
+            tracing::info!(
+                elapsed_ms = state.sent_at.elapsed().as_millis() as u64,
+                status = ack.status,
+                "GO 协商：收到 ResponseAck"
+            );
+            if !encrypted {
+                tracing::warn!("GO 协商：ResponseAck 未加密");
+            }
             ensure!(
                 encrypted && ack.status == 0,
                 "对端拒绝或未认证本地 P2P GO 升级确认"
@@ -1312,7 +1340,12 @@ pub(super) fn transition_route_logical_frame(
                         id,
                         &route.keys,
                         Some(go_state.server_available.clone()),
-                    )?;
+                    )
+                    .inspect_err(|_| tracing::warn!("GO 协商：换钥后重发 ServerAvailable 失败"))?;
+                    tracing::info!(
+                        elapsed_ms = go_state.sent_at.elapsed().as_millis() as u64,
+                        "GO 协商：换钥后已重发 ServerAvailable"
+                    );
                     if !request.further_confirm {
                         tracing::info!(
                             service = %route.service,

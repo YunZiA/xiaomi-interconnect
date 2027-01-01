@@ -12,6 +12,7 @@ use interconnect_core::driver_api::wifi_p2p::{
     P2pPrimaryNetworkError, PrimaryNetworkSnapshot, RouteInfo,
 };
 use std::net::{IpAddr, Ipv4Addr};
+use std::time::Instant;
 use windows::core::GUID;
 use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
 use windows::Win32::NetworkManagement::IpHelper::{
@@ -23,18 +24,48 @@ use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN, SOCKADDR_INET};
 
 /// 采集当前主物理无线网卡的网络快照；无可用无线网卡或 WLAN 服务不可用时返回 `None`。
 pub(super) fn snapshot_primary_network() -> Option<PrimaryNetworkSnapshot> {
-    let handle = native::open_handle().ok()?;
+    let started = Instant::now();
+    let handle = native::open_handle().inspect_err(|_| {
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "主网快照：打开 WLAN 句柄失败"
+        );
+    }).ok()?;
     let snapshot = capture_primary_network_with_handle(handle);
     // SAFETY: `handle` 由本函数通过 `native::open_handle()` 打开并独占，所有查询已完成，此处仅关闭一次。
-    unsafe {
-        let _ = WlanCloseHandle(handle, None);
+    let status = unsafe { WlanCloseHandle(handle, None) };
+    if status != ERROR_SUCCESS.0 {
+        tracing::warn!(status = status, "主网快照：关闭 WLAN 句柄失败");
+    }
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if snapshot.is_some() {
+        tracing::debug!(elapsed_ms = elapsed_ms, "主网快照：采集完成");
+    } else {
+        tracing::debug!(elapsed_ms = elapsed_ms, "主网快照：未取得观测值");
     }
     snapshot
 }
 
+/// 持有网卡租约后，若锁前观测无法识别已连接的主网，重新采集以覆盖期间新建的连接。
+pub(super) fn baseline_for_go(
+    baseline: Option<&PrimaryNetworkSnapshot>,
+    capture: impl FnOnce() -> Option<PrimaryNetworkSnapshot>,
+) -> Option<PrimaryNetworkSnapshot> {
+    baseline
+        .filter(|item| item.connected && !item.interface.0.is_empty() && item.network_fingerprint != [0; 32])
+        .cloned()
+        .or_else(capture)
+}
+
 /// 在已打开的 `wlanapi` 句柄上采集主物理无线网卡快照。
 fn capture_primary_network_with_handle(handle: HANDLE) -> Option<PrimaryNetworkSnapshot> {
-    let interfaces = native::enumerate_interfaces(handle).ok()?;
+    let started = Instant::now();
+    let interfaces = native::enumerate_interfaces(handle);
+    tracing::debug!(
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "主网快照：WLAN 接口枚举耗时"
+    );
+    let interfaces = interfaces.ok()?;
     // 优先选择当前已连接的真实物理无线网卡，其次回退到任一就绪物理无线网卡。
     let primary = interfaces
         .iter()
@@ -68,7 +99,13 @@ fn capture_primary_network_with_handle(handle: HANDLE) -> Option<PrimaryNetworkS
     let network_fingerprint = compute_network_fingerprint(&interface_guid, &network_token);
 
     let frequency_mhz = if connected {
-        native::interface_frequency_mhz(handle, &primary.guid)
+        let started = Instant::now();
+        let frequency = native::interface_frequency_mhz(handle, &primary.guid);
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "主网快照：工作频率查询耗时"
+        );
+        frequency
     } else {
         None
     };
@@ -310,6 +347,25 @@ mod tests {
             } else {
                 ConnectivityState::Disconnected
             },
+        }
+    }
+
+    #[test]
+    fn go_reuses_connected_baseline_and_refreshes_unusable_observations() {
+        let online = sample_snapshot(true, Some("primary-guid"));
+        let reused = baseline_for_go(Some(&online), || panic!("有效主网基线不应重复采集"));
+        assert!(reused.unwrap().connected);
+
+        let disconnected = sample_snapshot(false, None);
+        let mut unknown = online.clone();
+        unknown.network_fingerprint = [0; 32];
+        for stale in [None, Some(&disconnected), Some(&unknown)] {
+            let refreshed = baseline_for_go(stale, || Some(online.clone()));
+            assert!(verify_primary_network_intact(
+                refreshed.as_ref(),
+                Some(&disconnected),
+                None,
+            ).is_err());
         }
     }
 
