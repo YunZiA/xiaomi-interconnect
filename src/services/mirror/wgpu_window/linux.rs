@@ -799,11 +799,12 @@ pub(super) fn run_platform_wgpu_window(
             needs_redraw = true;
             true
         } else {
-            if let Some(proto_aspect) = query_protocol_video_aspect(&context, &source_ip) {
-                if !renderer.has_video || (proto_aspect > 1.0) != (renderer.video_aspect > 1.0) {
-                    renderer.video_aspect = proto_aspect;
-                }
-            }
+            let proto_aspect = query_protocol_video_aspect(&context, &source_ip);
+            renderer.video_aspect = super::geometry::resolve_protocol_video_aspect(
+                renderer.video_aspect,
+                renderer.has_video,
+                proto_aspect,
+            );
             if renderer.poll_corner_radii_changed() {
                 needs_redraw = true;
             }

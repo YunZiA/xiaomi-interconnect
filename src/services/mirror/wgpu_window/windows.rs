@@ -579,13 +579,12 @@ pub(super) fn run_platform_wgpu_window(
                 state.renderer.stage_frame(frame);
                 state.redraw.mark_dirty();
             } else {
-                if let Some(proto_aspect) = query_protocol_video_aspect(&context, &source_ip) {
-                    if !state.renderer.has_video
-                        || (proto_aspect > 1.0) != (state.renderer.video_aspect > 1.0)
-                    {
-                        state.renderer.video_aspect = proto_aspect;
-                    }
-                }
+                let proto_aspect = query_protocol_video_aspect(&context, &source_ip);
+                state.renderer.video_aspect = super::geometry::resolve_protocol_video_aspect(
+                    state.renderer.video_aspect,
+                    state.renderer.has_video,
+                    proto_aspect,
+                );
                 if state.renderer.poll_corner_radii_changed() {
                     state.redraw.mark_dirty();
                 }
