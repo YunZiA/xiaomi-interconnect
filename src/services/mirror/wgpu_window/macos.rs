@@ -1020,11 +1020,11 @@ fn tick_render_on_main(controller: &SharedController) -> (u64, bool) {
         } else {
             let proto_aspect = query_protocol_video_aspect(&state.context, &state.source_ip);
             if let Some(renderer) = state.renderer.as_mut() {
-                if let Some(aspect) = proto_aspect {
-                    if !renderer.has_video || (aspect > 1.0) != (renderer.video_aspect > 1.0) {
-                        renderer.video_aspect = aspect;
-                    }
-                }
+                renderer.video_aspect = super::geometry::resolve_protocol_video_aspect(
+                    renderer.video_aspect,
+                    renderer.has_video,
+                    proto_aspect,
+                );
                 if renderer.poll_corner_radii_changed() {
                     needs_redraw = true;
                 }

@@ -182,9 +182,34 @@ pub(super) fn compute_initial_window_geometry(
     compute_initial_window_geometry_for_display(screen_w, screen_h, initial_aspect, 1.0, 0.0)
 }
 
+/// 解码出首帧后以实际画面宽高比为准，避免过期协议比例在帧间把窗口切回旧方向。
+pub(super) fn resolve_protocol_video_aspect(
+    current_aspect: f32,
+    has_decoded_video: bool,
+    protocol_aspect: Option<f32>,
+) -> f32 {
+    if has_decoded_video {
+        current_aspect
+    } else {
+        protocol_aspect.unwrap_or(current_aspect)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_aspect_seeds_geometry_before_first_frame() {
+        let aspect = resolve_protocol_video_aspect(9.0 / 20.0, false, Some(16.0 / 9.0));
+        assert!((aspect - 16.0 / 9.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn protocol_aspect_does_not_override_decoded_frame_orientation() {
+        let aspect = resolve_protocol_video_aspect(16.0 / 9.0, true, Some(9.0 / 20.0));
+        assert!((aspect - 16.0 / 9.0).abs() < f32::EPSILON);
+    }
 
     #[test]
     fn side_inset_is_uniform_without_dead_gutter() {
