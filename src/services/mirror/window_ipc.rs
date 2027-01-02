@@ -210,6 +210,13 @@ pub(crate) enum WindowEvent {
     AndroidCommand {
         cmd_type: i32,
     },
+    TextInput {
+        text: String,
+    },
+    AndroidKey {
+        code: u32,
+        meta_info: u32,
+    },
     RequestIdr,
     ToggleAudio,
     UnlockPhone,
@@ -219,10 +226,7 @@ pub(crate) enum WindowEvent {
 /// 投屏窗口子进程从宿主读取到的消息。
 #[derive(Debug, PartialEq)]
 pub(crate) enum HostMessage {
-    VideoFrame {
-        is_keyframe: bool,
-        data: Vec<u8>,
-    },
+    VideoFrame { is_keyframe: bool, data: Vec<u8> },
     Control(HostControl),
 }
 
@@ -437,10 +441,7 @@ pub(crate) struct MirrorIpcReader {
     #[cfg(unix)]
     stream: std::os::unix::net::UnixStream,
     #[cfg(windows)]
-    rx: std::sync::mpsc::Receiver<(
-        io::Result<(u8, Vec<u8>)>,
-        tokio::sync::OwnedSemaphorePermit,
-    )>,
+    rx: std::sync::mpsc::Receiver<(io::Result<(u8, Vec<u8>)>, tokio::sync::OwnedSemaphorePermit)>,
     #[cfg(windows)]
     read_timeout: Option<Duration>,
 }
@@ -555,7 +556,11 @@ impl MirrorIpcWriter {
     }
 
     /// 宿主侧发送零拷贝二进制视频帧（`tag = 1`）。
-    pub(crate) fn write_video_frame(&mut self, is_keyframe: bool, annex_b: &[u8]) -> io::Result<()> {
+    pub(crate) fn write_video_frame(
+        &mut self,
+        is_keyframe: bool,
+        annex_b: &[u8],
+    ) -> io::Result<()> {
         #[cfg(unix)]
         {
             write_video_frame_raw(&mut self.stream, is_keyframe, annex_b)
@@ -609,7 +614,7 @@ mod unix {
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
-    use super::{MIRROR_IPC_WRITE_TIMEOUT, MirrorIpcReader, MirrorIpcWriter};
+    use super::{MirrorIpcReader, MirrorIpcWriter, MIRROR_IPC_WRITE_TIMEOUT};
 
     /// 为 Unix 写端设置 300ms 写超时；macOS 上若对端已关闭导致 `EINVAL` 则安全忽略。
     fn configure_write_timeout(stream: &UnixStream) -> io::Result<()> {
@@ -732,11 +737,7 @@ mod unix {
                             }
                         };
                         if uid != expected_uid {
-                            tracing::warn!(
-                                peer_uid = uid,
-                                expected_uid,
-                                "投屏通道拒绝跨用户连接"
-                            );
+                            tracing::warn!(peer_uid = uid, expected_uid, "投屏通道拒绝跨用户连接");
                             continue;
                         }
                         // 接受目标子进程连接后立即 unlink，防止第三方再次接入。
@@ -806,22 +807,22 @@ mod windows_pipe {
 
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions};
+    use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_INSUFFICIENT_BUFFER, ERROR_PIPE_BUSY, HANDLE, HLOCAL, LocalFree,
+        CloseHandle, LocalFree, ERROR_INSUFFICIENT_BUFFER, ERROR_PIPE_BUSY, HANDLE, HLOCAL,
     };
     use windows::Win32::Security::Authorization::{
         ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
         SDDL_REVISION_1,
     };
     use windows::Win32::Security::{
-        GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
-        TokenUser,
+        GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY,
+        TOKEN_USER,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    use windows::core::{PCWSTR, PWSTR};
 
     use super::{
-        MAX_MIRROR_FRAME_BYTES, MirrorIpcReader, MirrorIpcWriter, WINDOWS_PIPE_BRIDGE_BOUND,
+        MirrorIpcReader, MirrorIpcWriter, MAX_MIRROR_FRAME_BYTES, WINDOWS_PIPE_BRIDGE_BOUND,
     };
 
     struct HandleGuard(HANDLE);
@@ -858,9 +859,8 @@ mod windows_pipe {
 
         let mut required_len = 0u32;
         // SAFETY: `token_handle` 有效，首轮传入 `None` 与 0 长度以查询所需缓冲区字节数。
-        let first = unsafe {
-            GetTokenInformation(token_handle, TokenUser, None, 0, &mut required_len)
-        };
+        let first =
+            unsafe { GetTokenInformation(token_handle, TokenUser, None, 0, &mut required_len) };
         if let Err(err) = first {
             if err.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult() {
                 return Err(io::Error::other(format!("GetTokenInformation 失败: {err}")));
@@ -940,8 +940,7 @@ mod windows_pipe {
             io::Result<(u8, Vec<u8>)>,
             tokio::sync::OwnedSemaphorePermit,
         )>();
-        let (out_tx, mut out_rx) =
-            tokio::sync::mpsc::channel::<Vec<u8>>(WINDOWS_PIPE_BRIDGE_BOUND);
+        let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(WINDOWS_PIPE_BRIDGE_BOUND);
         let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
 
         crate::host::async_rt::shared_runtime().spawn(async move {
@@ -1106,7 +1105,10 @@ mod tests {
             let (mut reader, mut writer) =
                 connect_mirror_window(&endpoint, &token).expect("客户端握手连接");
 
-            let init = reader.read_host_message().expect("读取 Init").expect("应有 Init");
+            let init = reader
+                .read_host_message()
+                .expect("读取 Init")
+                .expect("应有 Init");
             assert!(matches!(
                 init,
                 HostMessage::Control(HostControl::Init {
@@ -1119,7 +1121,9 @@ mod tests {
                 })
             ));
 
-            writer.write_window_event(&WindowEvent::Ready).expect("发送 Ready");
+            writer
+                .write_window_event(&WindowEvent::Ready)
+                .expect("发送 Ready");
 
             let frame = reader
                 .read_host_message()
@@ -1159,6 +1163,18 @@ mod tests {
             writer
                 .write_window_event(&WindowEvent::UnlockPhone)
                 .expect("发送快捷解锁事件");
+
+            writer
+                .write_window_event(&WindowEvent::TextInput {
+                    text: "中文🙂".into(),
+                })
+                .expect("发送输入法确认文本");
+            writer
+                .write_window_event(&WindowEvent::AndroidKey {
+                    code: 67,
+                    meta_info: 0,
+                })
+                .expect("发送 Android 按键");
 
             writer
                 .write_window_event(&WindowEvent::Finger {
@@ -1220,6 +1236,19 @@ mod tests {
         assert_eq!(
             host_reader.read_window_event().expect("读取快捷解锁事件"),
             Some(WindowEvent::UnlockPhone)
+        );
+        assert_eq!(
+            host_reader.read_window_event().expect("读取输入法确认文本"),
+            Some(WindowEvent::TextInput {
+                text: "中文🙂".into(),
+            })
+        );
+        assert_eq!(
+            host_reader.read_window_event().expect("读取 Android 按键"),
+            Some(WindowEvent::AndroidKey {
+                code: 67,
+                meta_info: 0,
+            })
         );
         assert_eq!(
             host_reader.read_window_event().expect("读取触控事件"),

@@ -7,6 +7,7 @@
 
 mod window;
 
+use super::super::window_ipc::MirrorInitStage;
 use super::geometry::{
     compute_initial_window_geometry_for_display, compute_window_size_for_display,
 };
@@ -16,7 +17,6 @@ use super::renderer::{RenderOutcome, WgpuMirrorRenderer};
 use super::session_control::{
     query_mirror_focus_generation, query_protocol_video_aspect, MirrorWindowBackend,
 };
-use super::super::window_ipc::MirrorInitStage;
 use super::{notify_mirror_window_closed_backend, LatestFrameMailbox, WgpuReadyResult};
 use crate::services::mirror::protocol::command_type;
 use dispatch2::DispatchQueue;
@@ -25,13 +25,15 @@ use objc2::rc::{autoreleasepool, Retained};
 use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
 use objc2::{
     define_class, msg_send, AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly,
+    ProtocolType,
 };
 use objc2_app_kit::{
-    NSApplication, NSEvent, NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSView,
-    NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask,
+    NSApplication, NSEvent, NSScreen, NSTextInputClient, NSTrackingArea, NSTrackingAreaOptions,
+    NSView, NSWindowDelegate, NSWindowOcclusionState, NSWindowStyleMask,
 };
 use objc2_foundation::{
-    NSArray, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSNotification, NSObject, NSObjectProtocol,
+    NSPoint, NSRange, NSRangePointer, NSRect, NSSize, NSString,
 };
 use objc2_quartz_core::{CALayer, CAMetalLayer};
 use raw_window_handle::{
@@ -211,8 +213,7 @@ fn current_frontmost_app_kind() -> FrontmostAppKind {
         // SAFETY: `front` 为有效 `NSRunningApplication` 实例，读取只读 `processIdentifier` 与 `bundleIdentifier`。
         let front_pid: i32 = unsafe { msg_send![&*front, processIdentifier] };
         // SAFETY: `front` 为有效 `NSRunningApplication` 实例，读取可空只读属性 `bundleIdentifier`。
-        let front_bid: Option<Retained<NSString>> =
-            unsafe { msg_send![&*front, bundleIdentifier] };
+        let front_bid: Option<Retained<NSString>> = unsafe { msg_send![&*front, bundleIdentifier] };
         let front_bid_str = front_bid.map(|s| s.to_string());
         classify_frontmost_app(
             front_bid_str.as_deref(),
@@ -537,6 +538,9 @@ impl MainThreadControllerHandle {
 
 struct MirrorViewIvars {
     controller: RefCell<Option<SharedController>>,
+    marked_text: RefCell<String>,
+    marked_selection: RefCell<NSRange>,
+    ime_anchor: RefCell<NSPoint>,
 }
 
 define_class!(
@@ -551,6 +555,36 @@ define_class!(
         #[unsafe(method(wantsUpdateLayer))]
         fn wants_update_layer(&self) -> bool {
             true
+        }
+
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            let Some(window) = self.window() else {
+                return;
+            };
+            if !window.isKeyWindow() {
+                return;
+            }
+            if let Some(code) = macos_android_keycode(event.keyCode()) {
+                let ime_owns_key = !self.ivars().marked_text.borrow().is_empty()
+                    && matches!(event.keyCode(), 36 | 48 | 51 | 123..=126);
+                if !ime_owns_key {
+                    if let Some(controller) = self.controller() {
+                        let state = controller.borrow();
+                        if !state.closed {
+                            state.input.on_android_key(code, 0);
+                        }
+                    }
+                    return;
+                }
+            }
+            let events = NSArray::from_slice(&[event]);
+            self.interpretKeyEvents(&events);
         }
 
         #[unsafe(method_id(makeBackingLayer))]
@@ -568,6 +602,10 @@ define_class!(
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
+            if let Some(window) = self.window() {
+                let _ = window.makeFirstResponder(Some(self));
+            }
+            self.ivars().ime_anchor.replace(event.locationInWindow());
             let Some(controller) = self.controller() else {
                 return;
             };
@@ -721,12 +759,185 @@ define_class!(
                 .send_scroll_swipe(x, y, delta_y > 0.0, rect);
         }
     }
+
+    unsafe impl NSTextInputClient for MirrorMetalView {
+        #[unsafe(method(insertText:replacementRange:))]
+        unsafe fn insertText_replacementRange(
+            &self,
+            string: &AnyObject,
+            _replacement_range: NSRange,
+        ) {
+            let Some(text) = text_from_input_object(string) else {
+                return;
+            };
+            self.ivars().marked_text.borrow_mut().clear();
+            self.ivars().marked_selection.replace(NSRange::new(0, 0));
+            if let Some(controller) = self.controller() {
+                let state = controller.borrow();
+                if !state.closed {
+                    state.input.on_text_input(&text);
+                }
+            }
+        }
+
+        #[unsafe(method(doCommandBySelector:))]
+        unsafe fn doCommandBySelector(&self, selector: objc2::runtime::Sel) {
+            if !self.ivars().marked_text.borrow().is_empty() {
+                return;
+            }
+            let code = if selector == objc2::sel!(deleteBackward:) {
+                Some(67)
+            } else if selector == objc2::sel!(deleteForward:) {
+                Some(112)
+            } else if selector == objc2::sel!(insertNewline:) {
+                Some(66)
+            } else if selector == objc2::sel!(insertTab:) {
+                Some(61)
+            } else if selector == objc2::sel!(moveLeft:) {
+                Some(21)
+            } else if selector == objc2::sel!(moveRight:) {
+                Some(22)
+            } else if selector == objc2::sel!(moveUp:) {
+                Some(19)
+            } else if selector == objc2::sel!(moveDown:) {
+                Some(20)
+            } else if selector == objc2::sel!(moveToBeginningOfLine:) {
+                Some(122)
+            } else if selector == objc2::sel!(moveToEndOfLine:) {
+                Some(123)
+            } else if selector == objc2::sel!(pageUp:) {
+                Some(92)
+            } else if selector == objc2::sel!(pageDown:) {
+                Some(93)
+            } else if selector == objc2::sel!(cancelOperation:) {
+                Some(111)
+            } else {
+                None
+            };
+            if let (Some(code), Some(controller)) = (code, self.controller()) {
+                let state = controller.borrow();
+                if !state.closed {
+                    state.input.on_android_key(code, 0);
+                }
+            }
+        }
+
+        #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
+        unsafe fn setMarkedText_selectedRange_replacementRange(
+            &self,
+            string: &AnyObject,
+            selected_range: NSRange,
+            _replacement_range: NSRange,
+        ) {
+            if let Some(text) = text_from_input_object(string) {
+                self.ivars().marked_text.replace(text);
+                self.ivars().marked_selection.replace(selected_range);
+            }
+        }
+
+        #[unsafe(method(unmarkText))]
+        fn unmarkText(&self) {
+            self.ivars().marked_text.borrow_mut().clear();
+            self.ivars().marked_selection.replace(NSRange::new(0, 0));
+        }
+
+        #[unsafe(method(selectedRange))]
+        fn selectedRange(&self) -> NSRange {
+            *self.ivars().marked_selection.borrow()
+        }
+
+        #[unsafe(method(markedRange))]
+        fn markedRange(&self) -> NSRange {
+            let marked_text = self.ivars().marked_text.borrow();
+            if marked_text.is_empty() {
+                NSRange::new(usize::MAX, 0)
+            } else {
+                NSRange::new(0, marked_text.encode_utf16().count())
+            }
+        }
+
+        #[unsafe(method(hasMarkedText))]
+        fn hasMarkedText(&self) -> bool {
+            !self.ivars().marked_text.borrow().is_empty()
+        }
+
+        #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
+        unsafe fn attributedSubstringForProposedRange_actualRange(
+            &self,
+            _range: NSRange,
+            actual_range: NSRangePointer,
+        ) -> Option<Retained<objc2_foundation::NSAttributedString>> {
+            if !actual_range.is_null() {
+                unsafe { actual_range.write(NSRange::new(usize::MAX, 0)) };
+            }
+            None
+        }
+
+        #[unsafe(method_id(validAttributesForMarkedText))]
+        fn validAttributesForMarkedText(&self) -> Retained<NSArray<NSAttributedStringKey>> {
+            NSArray::from_slice(&[])
+        }
+
+        #[unsafe(method(firstRectForCharacterRange:actualRange:))]
+        unsafe fn firstRectForCharacterRange_actualRange(
+            &self,
+            _range: NSRange,
+            actual_range: NSRangePointer,
+        ) -> NSRect {
+            if !actual_range.is_null() {
+                unsafe { actual_range.write(NSRange::new(usize::MAX, 0)) };
+            }
+            let Some(window) = self.window() else {
+                return NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0));
+            };
+            let anchor = *self.ivars().ime_anchor.borrow();
+            window.convertRectToScreen(NSRect::new(anchor, NSSize::new(1.0, 20.0)))
+        }
+
+        #[unsafe(method(characterIndexForPoint:))]
+        fn characterIndexForPoint(&self, _point: NSPoint) -> usize {
+            usize::MAX
+        }
+    }
 );
+
+fn text_from_input_object(object: &AnyObject) -> Option<String> {
+    object
+        .downcast_ref::<NSString>()
+        .map(NSString::to_string)
+        .or_else(|| {
+            object
+                .downcast_ref::<NSAttributedString>()
+                .map(|text| text.string().to_string())
+        })
+}
+
+fn macos_android_keycode(key_code: u16) -> Option<u32> {
+    match key_code {
+        36 | 76 => Some(66),
+        48 => Some(61),
+        51 => Some(67),
+        53 => Some(111),
+        115 => Some(122),
+        116 => Some(92),
+        117 => Some(112),
+        119 => Some(123),
+        121 => Some(93),
+        123 => Some(21),
+        124 => Some(22),
+        125 => Some(20),
+        126 => Some(19),
+        _ => None,
+    }
+}
 
 impl MirrorMetalView {
     fn new(mtm: MainThreadMarker, frame: NSRect) -> Retained<Self> {
         let this = mtm.alloc::<Self>().set_ivars(MirrorViewIvars {
             controller: RefCell::new(None),
+            marked_text: RefCell::new(String::new()),
+            marked_selection: RefCell::new(NSRange::new(0, 0)),
+            ime_anchor: RefCell::new(NSPoint::new(0.0, 0.0)),
         });
         // SAFETY: 已持有主线程 `MainThreadMarker`，调用父类 `NSView` 的指定初始化器 `initWithFrame:`。
         unsafe { msg_send![super(this), initWithFrame: frame] }
@@ -1430,6 +1641,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mirror_view_registers_as_an_appkit_text_input_client() {
+        let protocol = <dyn NSTextInputClient>::protocol().expect("AppKit 输入法协议已加载");
+        let conforms: bool =
+            unsafe { msg_send![MirrorMetalView::class(), conformsToProtocol: protocol] };
+        assert!(conforms);
+    }
+
+    #[test]
+    fn text_edit_keys_map_to_android_keycodes() {
+        assert_eq!(macos_android_keycode(51), Some(67));
+        assert_eq!(macos_android_keycode(36), Some(66));
+        assert_eq!(macos_android_keycode(123), Some(21));
+        assert_eq!(macos_android_keycode(124), Some(22));
+    }
+
+    #[test]
     fn appkit_bottom_left_points_convert_to_top_left_physical_pixels() {
         // Retina 2x 屏下，视图高度 800pt：
         // 左下角 (0, 0) -> 物理左上角坐标 (0, 1600)
@@ -1506,7 +1733,8 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
         use std::time::Instant;
 
-        let dummy_frame = || DecodedYuvFrame::yuv420p(4, 4, vec![16; 16], vec![128; 4], vec![128; 4]);
+        let dummy_frame =
+            || DecodedYuvFrame::yuv420p(4, 4, vec![16; 16], vec![128; 4], vec![128; 4]);
 
         let mailbox = Arc::new(LatestFrameMailbox::default());
         let alive = Arc::new(AtomicBool::new(true));
@@ -1619,13 +1847,29 @@ mod tests {
         // 1. 收到焦点恢复代次：若系统认证弹窗仍在淡出，先等待；淡出后主窗口抢焦立即收回一次。
         guard.observe_generation(1, t0);
         assert!(guard.is_active());
-        assert!(!guard.step(t0 + Duration::from_millis(20), FrontmostAppKind::SystemAuthAgent, false));
-        assert!(guard.step(t0 + Duration::from_millis(60), FrontmostAppKind::SiblingUiApp, false));
+        assert!(!guard.step(
+            t0 + Duration::from_millis(20),
+            FrontmostAppKind::SystemAuthAgent,
+            false
+        ));
+        assert!(guard.step(
+            t0 + Duration::from_millis(60),
+            FrontmostAppKind::SiblingUiApp,
+            false
+        ));
         // 进入 Settling 后，若尾帧再被同包主窗口抢焦一次，仅做最后一次兜底并立即收口，绝不死循环。
         assert!(guard.is_active());
-        assert!(guard.step(t0 + Duration::from_millis(90), FrontmostAppKind::SiblingUiApp, false));
+        assert!(guard.step(
+            t0 + Duration::from_millis(90),
+            FrontmostAppKind::SiblingUiApp,
+            false
+        ));
         assert!(!guard.is_active());
-        assert!(!guard.step(t0 + Duration::from_millis(120), FrontmostAppKind::SiblingUiApp, false));
+        assert!(!guard.step(
+            t0 + Duration::from_millis(120),
+            FrontmostAppKind::SiblingUiApp,
+            false
+        ));
 
         // 2. Settling 阶段若用户主动切换到其他第三方应用，立即停止守卫且绝不抢焦点。
         guard.observe_generation(2, t0 + Duration::from_secs(1));

@@ -1,22 +1,20 @@
 //! X11 原生窗口及事件循环。
 
+use super::super::window_ipc::MirrorInitStage;
 use super::geometry::{compute_initial_window_geometry, compute_window_size_for_aspect};
+use super::init_telemetry::{self, MirrorInitFailure};
 use super::input::{ChromeAction, MirrorInputHandler};
 use super::renderer::WgpuMirrorRenderer;
 use super::session_control::{query_protocol_video_aspect, MirrorWindowBackend};
-use super::init_telemetry::{self, MirrorInitFailure};
-use super::super::window_ipc::MirrorInitStage;
 use super::{notify_mirror_window_closed_backend, LatestFrameMailbox, WgpuReadyResult};
 use crate::services::mirror::protocol::command_type;
 use libloading::os::unix::{Library, RTLD_GLOBAL, RTLD_LAZY};
-use raw_window_handle::{
-    RawDisplayHandle, RawWindowHandle, XlibDisplayHandle, XlibWindowHandle,
-};
+use raw_window_handle::{RawDisplayHandle, RawWindowHandle, XlibDisplayHandle, XlibWindowHandle};
 use std::ffi::CString;
 use std::ptr::NonNull;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, OnceLock,
 };
 use std::time::Duration;
 use tracing::warn;
@@ -57,6 +55,26 @@ struct XButtonEvent {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct XKeyEvent {
+    type_: libc::c_int,
+    serial: libc::c_ulong,
+    send_event: libc::c_int,
+    display: *mut libc::c_void,
+    window: libc::c_ulong,
+    root: libc::c_ulong,
+    subwindow: libc::c_ulong,
+    time: libc::c_ulong,
+    x: libc::c_int,
+    y: libc::c_int,
+    x_root: libc::c_int,
+    y_root: libc::c_int,
+    state: libc::c_uint,
+    keycode: libc::c_uint,
+    same_screen: libc::c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct XMotionEvent {
     type_: libc::c_int,
     serial: libc::c_ulong,
@@ -88,6 +106,7 @@ union XEvent {
     type_: libc::c_int,
     configure: XConfigureEvent,
     button: XButtonEvent,
+    key: XKeyEvent,
     motion: XMotionEvent,
     client: XClientMessageEvent,
     pad: [libc::c_long; 24],
@@ -217,12 +236,186 @@ type XDestroyWindowFn = unsafe extern "C" fn(*mut libc::c_void, libc::c_ulong) -
 type XFlushFn = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
 type XPendingFn = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
 type XNextEventFn = unsafe extern "C" fn(*mut libc::c_void, *mut XEvent) -> libc::c_int;
+type XLookupKeysymFn = unsafe extern "C" fn(*mut XKeyEvent, libc::c_int) -> libc::c_ulong;
 type XConnectionNumberFn = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
+type XOpenIMFn = unsafe extern "C" fn(
+    *mut libc::c_void,
+    *mut libc::c_void,
+    *mut libc::c_char,
+    *mut libc::c_char,
+) -> *mut libc::c_void;
+type XCloseIMFn = unsafe extern "C" fn(*mut libc::c_void) -> libc::c_int;
+type XCreateICFn = unsafe extern "C" fn(*mut libc::c_void, ...) -> *mut libc::c_void;
+type XDestroyICFn = unsafe extern "C" fn(*mut libc::c_void);
+type XFilterEventFn = unsafe extern "C" fn(*mut XEvent, libc::c_ulong) -> libc::c_int;
+type Xutf8LookupStringFn = unsafe extern "C" fn(
+    *mut libc::c_void,
+    *mut XKeyEvent,
+    *mut libc::c_char,
+    libc::c_int,
+    *mut libc::c_ulong,
+    *mut libc::c_int,
+) -> libc::c_int;
+type XSetICFocusFn = unsafe extern "C" fn(*mut libc::c_void);
+
+struct X11InputMethod {
+    im: *mut libc::c_void,
+    ic: *mut libc::c_void,
+    close_im: XCloseIMFn,
+    destroy_ic: XDestroyICFn,
+    filter_event: XFilterEventFn,
+    utf8_lookup_string: Xutf8LookupStringFn,
+    set_ic_focus: XSetICFocusFn,
+    unset_ic_focus: XSetICFocusFn,
+}
+
+impl X11InputMethod {
+    fn open(library: &Library, display: *mut libc::c_void, window: libc::c_ulong) -> Option<Self> {
+        // SAFETY: 所有符号来自已加载的 Xlib，输入上下文与窗口在同一 X11 display 生命周期内。
+        unsafe {
+            let open_im = *library.get::<XOpenIMFn>(b"XOpenIM\0").ok()?;
+            let close_im = *library.get::<XCloseIMFn>(b"XCloseIM\0").ok()?;
+            let create_ic = *library.get::<XCreateICFn>(b"XCreateIC\0").ok()?;
+            let destroy_ic = *library.get::<XDestroyICFn>(b"XDestroyIC\0").ok()?;
+            let filter_event = *library.get::<XFilterEventFn>(b"XFilterEvent\0").ok()?;
+            let utf8_lookup_string = *library
+                .get::<Xutf8LookupStringFn>(b"Xutf8LookupString\0")
+                .ok()?;
+            let set_ic_focus = *library.get::<XSetICFocusFn>(b"XSetICFocus\0").ok()?;
+            let unset_ic_focus = *library.get::<XSetICFocusFn>(b"XUnsetICFocus\0").ok()?;
+            let set_locale_modifiers = library
+                .get::<unsafe extern "C" fn(*const libc::c_char) -> *mut libc::c_char>(
+                    b"XSetLocaleModifiers\0",
+                )
+                .ok();
+
+            static LOCALE_READY: OnceLock<()> = OnceLock::new();
+            LOCALE_READY.get_or_init(|| {
+                libc::setlocale(libc::LC_CTYPE, b"\0".as_ptr().cast());
+                if let Some(set_locale_modifiers) = set_locale_modifiers {
+                    let _ = set_locale_modifiers(b"\0".as_ptr().cast());
+                }
+            });
+            let im = open_im(
+                display,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            if im.is_null() {
+                return None;
+            }
+            let style: libc::c_ulong = (1 << 3) | (1 << 10);
+            let ic = create_ic(
+                im,
+                b"inputStyle\0".as_ptr().cast::<libc::c_char>(),
+                style,
+                b"clientWindow\0".as_ptr().cast::<libc::c_char>(),
+                window,
+                b"focusWindow\0".as_ptr().cast::<libc::c_char>(),
+                window,
+                std::ptr::null::<libc::c_char>(),
+            );
+            if ic.is_null() {
+                close_im(im);
+                return None;
+            }
+            Some(Self {
+                im,
+                ic,
+                close_im,
+                destroy_ic,
+                filter_event,
+                utf8_lookup_string,
+                set_ic_focus,
+                unset_ic_focus,
+            })
+        }
+    }
+
+    fn filter_event(&self, event: *mut XEvent, window: libc::c_ulong) -> bool {
+        // SAFETY: `event` 指向 `XNextEvent` 提供的有效事件缓冲区。
+        unsafe { (self.filter_event)(event, window) != 0 }
+    }
+
+    fn set_focus(&self) {
+        // SAFETY: `ic` 在所属 X11 窗口会话关闭输入上下文前保持有效。
+        unsafe { (self.set_ic_focus)(self.ic) }
+    }
+
+    fn unset_focus(&self) {
+        // SAFETY: `ic` 在所属 X11 窗口会话关闭输入上下文前保持有效。
+        unsafe { (self.unset_ic_focus)(self.ic) }
+    }
+
+    fn lookup(&self, event: &mut XKeyEvent) -> (libc::c_ulong, Option<String>) {
+        let mut keysym = 0;
+        let mut status = 0;
+        let mut buffer = vec![0_i8; 128];
+        // SAFETY: `event` 是有效按键事件，`buffer` 可按声明长度写入。
+        let mut length = unsafe {
+            (self.utf8_lookup_string)(
+                self.ic,
+                event,
+                buffer.as_mut_ptr(),
+                buffer.len() as libc::c_int,
+                &mut keysym,
+                &mut status,
+            )
+        };
+        if status == -1 && length > 0 && length <= 1_048_576 {
+            buffer.resize(length as usize + 1, 0);
+            // SAFETY: 扩容后的缓冲区可容纳 `Xutf8LookupString` 返回的所需长度。
+            length = unsafe {
+                (self.utf8_lookup_string)(
+                    self.ic,
+                    event,
+                    buffer.as_mut_ptr(),
+                    buffer.len() as libc::c_int,
+                    &mut keysym,
+                    &mut status,
+                )
+            };
+        }
+        let text = if matches!(status, 2 | 4) && length > 0 {
+            let bytes = buffer[..(length as usize).min(buffer.len())]
+                .iter()
+                .map(|byte| *byte as u8)
+                .collect::<Vec<_>>();
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        } else {
+            None
+        };
+        (keysym, text)
+    }
+
+    fn close(&mut self) {
+        if !self.ic.is_null() {
+            self.unset_focus();
+            // SAFETY: 输入上下文在输入法和 display 之前且仅销毁一次。
+            unsafe { (self.destroy_ic)(self.ic) };
+            self.ic = std::ptr::null_mut();
+        }
+        if !self.im.is_null() {
+            // SAFETY: 输入上下文销毁后，输入法仍保持有效。
+            unsafe { (self.close_im)(self.im) };
+            self.im = std::ptr::null_mut();
+        }
+    }
+}
 
 /// 已解码的安全 X11 事件视图，隔离底层 `XEvent` 联合体字段读取。
 enum DecodedX11Event {
     Expose,
-    Configure { width: u32, height: u32 },
+    Configure {
+        width: u32,
+        height: u32,
+    },
+    KeyPress {
+        keysym: libc::c_ulong,
+        state: libc::c_uint,
+        text: Option<String>,
+    },
     ButtonPress {
         button: u32,
         x: f32,
@@ -230,11 +423,29 @@ enum DecodedX11Event {
         x_root: libc::c_int,
         y_root: libc::c_int,
     },
-    ButtonRelease { button: u32, x: f32, y: f32 },
-    Motion { x: f32, y: f32 },
+    ButtonRelease {
+        button: u32,
+        x: f32,
+        y: f32,
+    },
+    Motion {
+        x: f32,
+        y: f32,
+    },
     Leave,
     DeleteWindow,
     Other,
+}
+
+fn text_from_keysym(keysym: libc::c_ulong) -> Option<String> {
+    let scalar = if (0x20..=0xFF).contains(&keysym) {
+        u32::try_from(keysym).ok()?
+    } else if (keysym & 0xFF00_0000) == 0x0100_0000 {
+        u32::try_from(keysym & 0x00FF_FFFF).ok()?
+    } else {
+        return None;
+    };
+    char::from_u32(scalar).map(|character| character.to_string())
 }
 
 /// X11 动态符号表与单窗口生命周期封装；释放前调用方须先释放依赖其句柄的 `WgpuMirrorRenderer`。
@@ -262,6 +473,8 @@ struct X11WindowSession {
     x_flush: XFlushFn,
     x_pending: XPendingFn,
     x_next_event: XNextEventFn,
+    x_lookup_keysym: XLookupKeysymFn,
+    input_method: Option<X11InputMethod>,
 }
 
 impl X11WindowSession {
@@ -318,6 +531,7 @@ impl X11WindowSession {
             let x_flush = required_symbol!(XFlushFn, "XFlush");
             let x_pending = required_symbol!(XPendingFn, "XPending");
             let x_next_event = required_symbol!(XNextEventFn, "XNextEvent");
+            let x_lookup_keysym = required_symbol!(XLookupKeysymFn, "XLookupKeysym");
             let x_connection_number = x11
                 .get::<Option<XConnectionNumberFn>>(b"XConnectionNumber\0")
                 .ok()
@@ -341,8 +555,14 @@ impl X11WindowSession {
             let black = x_black_pixel(dpy, screen);
 
             // 事件掩码：窗口曝光、按键、指针移动、指针离开与结构变化。
-            const EVENT_MASK: libc::c_long =
-                (1 << 15) | (1 << 2) | (1 << 3) | (1 << 5) | (1 << 6) | (1 << 17);
+            const EVENT_MASK: libc::c_long = (1 << 0)
+                | (1 << 2)
+                | (1 << 3)
+                | (1 << 5)
+                | (1 << 6)
+                | (1 << 15)
+                | (1 << 17)
+                | (1 << 21);
             // 创建 32 位 ARGB TrueColor 窗口，让合成器混合 GPU 抗锯齿圆角。
             let mut vinfo: XVisualInfo = std::mem::zeroed();
             let win = if x_match_visual_info(dpy, screen, 32, 4, &mut vinfo) != 0
@@ -382,6 +602,10 @@ impl X11WindowSession {
             if win == 0 {
                 x_close_display(dpy);
                 return None;
+            }
+            let input_method = X11InputMethod::open(&x11, dpy, win);
+            if input_method.is_none() {
+                warn!("X11 输入法上下文不可用，投屏窗口将无法接收桌面输入法组词文本");
             }
 
             // 移除系统窗口装饰（_MOTIF_WM_HINTS：flags = 2，decorations = 0）。
@@ -466,6 +690,8 @@ impl X11WindowSession {
                 x_flush,
                 x_pending,
                 x_next_event,
+                x_lookup_keysym,
+                input_method,
             })
         }
     }
@@ -487,7 +713,40 @@ impl X11WindowSession {
         unsafe {
             let mut ev: XEvent = std::mem::zeroed();
             (self.x_next_event)(self.dpy, &mut ev);
+            if self
+                .input_method
+                .as_ref()
+                .is_some_and(|input_method| input_method.filter_event(&mut ev, self.win))
+            {
+                return DecodedX11Event::Other;
+            }
             match ev.type_ {
+                2 => {
+                    let (keysym, text) = if let Some(input_method) = &self.input_method {
+                        input_method.lookup(&mut ev.key)
+                    } else {
+                        let index = if ev.key.state & 1 != 0 { 1 } else { 0 };
+                        let keysym = (self.x_lookup_keysym)(&mut ev.key, index);
+                        (keysym, text_from_keysym(keysym))
+                    };
+                    DecodedX11Event::KeyPress {
+                        keysym,
+                        state: ev.key.state,
+                        text,
+                    }
+                }
+                9 => {
+                    if let Some(input_method) = &self.input_method {
+                        input_method.set_focus();
+                    }
+                    DecodedX11Event::Other
+                }
+                10 => {
+                    if let Some(input_method) = &self.input_method {
+                        input_method.unset_focus();
+                    }
+                    DecodedX11Event::Other
+                }
                 12 => DecodedX11Event::Expose,
                 22 => DecodedX11Event::Configure {
                     width: ev.configure.width.max(1) as u32,
@@ -613,6 +872,9 @@ impl X11WindowSession {
 impl Drop for X11WindowSession {
     fn drop(&mut self) {
         if !self.dpy.is_null() {
+            if let Some(input_method) = &mut self.input_method {
+                input_method.close();
+            }
             // SAFETY: 销毁独占 X11 窗口并关闭 Display 连接，随后结构体字段按声明顺序释放 `_lib`。
             unsafe {
                 if self.win != 0 {
@@ -766,6 +1028,21 @@ pub(super) fn run_platform_wgpu_window(
                         }
                     }
                 }
+                DecodedX11Event::KeyPress {
+                    keysym,
+                    state,
+                    text,
+                } => {
+                    let meta_info = (if state & (1 << 0) != 0 { 1 } else { 0 })
+                        | (if state & (1 << 3) != 0 { 2 } else { 0 })
+                        | (if state & (1 << 2) != 0 { 0x1000 } else { 0 })
+                        | (if state & (1 << 6) != 0 { 0x10000 } else { 0 });
+                    if let Some(code) = linux_android_keycode(keysym) {
+                        input.on_android_key(code, meta_info);
+                    } else if let Some(text) = text {
+                        input.on_text_input(&text);
+                    }
+                }
                 DecodedX11Event::Motion { x, y } => {
                     let rect = renderer.compute_video_rect();
                     if input.on_pointer_move(x, y, win_w, win_h, rect) {
@@ -843,4 +1120,47 @@ pub(super) fn run_platform_wgpu_window(
     // 必须先释放 wgpu Surface/Renderer，再析构 `x11_win` 销毁 X11 Window 与 Display。
     drop(renderer);
     drop(x11_win);
+}
+
+fn linux_android_keycode(keysym: libc::c_ulong) -> Option<u32> {
+    match keysym {
+        0xFF08 => Some(67),  // 退格键
+        0xFF09 => Some(61),  // Tab 键
+        0xFF0D => Some(66),  // 回车键
+        0xFF1B => Some(111), // Esc 键
+        0xFF50 => Some(122), // 行首
+        0xFF51 => Some(21),  // 左方向键
+        0xFF52 => Some(19),  // 上方向键
+        0xFF53 => Some(22),  // 右方向键
+        0xFF54 => Some(20),  // 下方向键
+        0xFF55 => Some(92),  // 向上翻页
+        0xFF56 => Some(93),  // 向下翻页
+        0xFF57 => Some(123), // 行尾
+        0xFFFF => Some(112), // 向前删除
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod input_tests {
+    use super::{linux_android_keycode, text_from_keysym};
+
+    #[test]
+    fn edit_keysyms_map_to_android_keycodes() {
+        assert_eq!(linux_android_keycode(0xFF08), Some(67));
+        assert_eq!(linux_android_keycode(0xFF0D), Some(66));
+        assert_eq!(linux_android_keycode(0xFF51), Some(21));
+        assert_eq!(linux_android_keycode(0xFF53), Some(22));
+        assert_eq!(linux_android_keycode(0xFE20), None);
+    }
+
+    #[test]
+    fn fallback_keysym_text_supports_ascii_and_unicode_plane_one() {
+        assert_eq!(
+            text_from_keysym(u32::from(b'a') as libc::c_ulong).as_deref(),
+            Some("a")
+        );
+        assert_eq!(text_from_keysym(0x0101_F642).as_deref(), Some("🙂"));
+        assert_eq!(text_from_keysym(0xFF08), None);
+    }
 }

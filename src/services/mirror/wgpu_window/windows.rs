@@ -2,11 +2,11 @@
 
 mod frame;
 
+use super::super::window_ipc::MirrorInitStage;
 use super::init_telemetry::{self, MirrorInitFailure};
-use super::input::{ChromeAction, MirrorInputHandler, Win32ResizeHit};
+use super::input::{ChromeAction, MirrorInputHandler, Utf16InputAssembler, Win32ResizeHit};
 use super::renderer::WgpuMirrorRenderer;
 use super::session_control::{query_protocol_video_aspect, MirrorWindowBackend};
-use super::super::window_ipc::MirrorInitStage;
 use super::windows_redraw::WindowsRedrawState;
 use super::windows_scroll::WheelScroll;
 use super::{notify_mirror_window_closed_backend, LatestFrameMailbox, WgpuReadyResult};
@@ -26,6 +26,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 struct Win32WindowState {
     renderer: WgpuMirrorRenderer,
     input: MirrorInputHandler,
+    utf16_input: Utf16InputAssembler,
+    ime_composing: bool,
     wheel: WheelScroll,
     tracking_mouse_leave: bool,
     alive: Arc<AtomicBool>,
@@ -92,8 +94,9 @@ unsafe extern "system" fn mirror_wnd_proc(
         DefWindowProcW, GetWindowLongPtrW, IsZoomed, SetWindowPos, ShowWindow, GWLP_USERDATA,
         HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
         HTTOPRIGHT, HWND_NOTOPMOST, HWND_TOPMOST, MINMAXINFO, NCCALCSIZE_PARAMS, SWP_NOMOVE,
-        SWP_NOSIZE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
-        WM_ENTERSIZEMOVE, WM_GETMINMAXINFO, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        SWP_NOSIZE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE,
+        WM_DESTROY, WM_ENTERSIZEMOVE, WM_GETMINMAXINFO, WM_IME_ENDCOMPOSITION,
+        WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP,
         WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCHITTEST,
         WM_NCMOUSEMOVE, WM_NCPAINT, WM_RBUTTONDOWN, WM_SIZE,
     };
@@ -134,6 +137,29 @@ unsafe extern "system" fn mirror_wnd_proc(
     // SAFETY: `state_ptr` 指向 `run_platform_wgpu_window` 栈上 `Box<Win32WindowState>`，
     // 窗口过程与消息循环在同一线程串行运行，且释放 `state` 前已清零 `GWLP_USERDATA`。
     let state = unsafe { &mut *state_ptr };
+
+    if msg == WM_IME_STARTCOMPOSITION {
+        state.ime_composing = true;
+    }
+    if msg == WM_IME_ENDCOMPOSITION {
+        state.ime_composing = false;
+    }
+    if msg == WM_KEYDOWN && !state.ime_composing {
+        if let Some(code) = win32_android_keycode(wparam.0 as u32) {
+            state.input.on_android_key(code, 0);
+            return LRESULT(0);
+        }
+    }
+    if msg == WM_CHAR {
+        let unit = wparam.0 as u16;
+        if matches!(unit, 8 | 9 | 13 | 27 | 127) {
+            return LRESULT(0);
+        }
+        if let Some(text) = state.utf16_input.push(unit) {
+            state.input.on_text_input(&text);
+        }
+        return LRESULT(0);
+    }
 
     match msg {
         WM_PAINT => {
@@ -318,15 +344,8 @@ unsafe extern "system" fn mirror_wnd_proc(
                     state.present_now(Instant::now());
                     // SAFETY: `hwnd` 为当前线程有效窗口句柄，切换置顶 Z 序。
                     unsafe {
-                        let _ = SetWindowPos(
-                            hwnd,
-                            Some(z_order),
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOMOVE | SWP_NOSIZE,
-                        );
+                        let _ =
+                            SetWindowPos(hwnd, Some(z_order), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
                     }
                 }
                 ChromeAction::Redraw => {
@@ -345,6 +364,10 @@ unsafe extern "system" fn mirror_wnd_proc(
         }
         WM_CAPTURECHANGED | WM_KILLFOCUS | WM_ENTERSIZEMOVE => {
             state.wheel.finish(&state.input.control);
+            if msg == WM_KILLFOCUS {
+                state.utf16_input.reset();
+                state.ime_composing = false;
+            }
             if msg == WM_CAPTURECHANGED {
                 state
                     .input
@@ -367,6 +390,26 @@ unsafe extern "system" fn mirror_wnd_proc(
             // SAFETY: 未处理的 Win32 消息按契约交由 `DefWindowProcW` 默认处理。
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn win32_android_keycode(virtual_key: u32) -> Option<u32> {
+    match virtual_key {
+        0x08 => Some(67),  // 退格键
+        0x09 => Some(61),  // Tab 键
+        0x0D => Some(66),  // 回车键
+        0x1B => Some(111), // Esc 键
+        0x21 => Some(92),  // 向上翻页
+        0x22 => Some(93),  // 向下翻页
+        0x23 => Some(123), // 行尾
+        0x24 => Some(122), // 行首
+        0x25 => Some(21),  // 左方向键
+        0x26 => Some(19),  // 上方向键
+        0x27 => Some(22),  // 右方向键
+        0x28 => Some(20),  // 下方向键
+        0x2E => Some(112), // 向前删除
+        _ => None,
     }
 }
 
@@ -534,6 +577,8 @@ pub(super) fn run_platform_wgpu_window(
         let mut state = Box::new(Win32WindowState {
             renderer,
             input: MirrorInputHandler::new(source_ip.clone(), context.clone()),
+            utf16_input: Utf16InputAssembler::default(),
+            ime_composing: false,
             wheel: WheelScroll::default(),
             tracking_mouse_leave: false,
             alive: alive.clone(),
