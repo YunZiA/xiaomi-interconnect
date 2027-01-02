@@ -36,6 +36,41 @@ pub(super) struct MirrorInputHandler {
     last_motion_sent: Instant,
 }
 
+#[derive(Default)]
+pub(super) struct Utf16InputAssembler {
+    pending_high_surrogate: Option<u16>,
+}
+
+impl Utf16InputAssembler {
+    pub(super) fn push(&mut self, unit: u16) -> Option<String> {
+        const REPLACEMENT: char = '\u{FFFD}';
+        if (0xD800..=0xDBFF).contains(&unit) {
+            let had_pending = self.pending_high_surrogate.replace(unit).is_some();
+            return had_pending.then(|| REPLACEMENT.to_string());
+        }
+        if (0xDC00..=0xDFFF).contains(&unit) {
+            return Some(match self.pending_high_surrogate.take() {
+                Some(high) => {
+                    let scalar =
+                        0x1_0000 + ((u32::from(high) - 0xD800) << 10) + (u32::from(unit) - 0xDC00);
+                    char::from_u32(scalar).unwrap_or(REPLACEMENT).to_string()
+                }
+                None => REPLACEMENT.to_string(),
+            });
+        }
+        let mut text = String::new();
+        if self.pending_high_surrogate.take().is_some() {
+            text.push(REPLACEMENT);
+        }
+        text.push(char::from_u32(u32::from(unit)).unwrap_or(REPLACEMENT));
+        Some(text)
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.pending_high_surrogate = None;
+    }
+}
+
 impl MirrorInputHandler {
     pub(super) fn new(source_ip: impl Into<String>, context: MirrorWindowBackend) -> Self {
         let now = Instant::now();
@@ -53,6 +88,16 @@ impl MirrorInputHandler {
             last_anim_tick: now,
             last_motion_sent: now,
         }
+    }
+
+    pub(super) fn on_text_input(&self, text: &str) {
+        if !text.is_empty() {
+            self.control.send_text_input(text.to_owned());
+        }
+    }
+
+    pub(super) fn on_android_key(&self, code: u32, meta_info: u32) {
+        self.control.send_android_key(code, meta_info);
     }
 
     /// 围绕 video_rect 的控制栏命中区域：
@@ -345,6 +390,10 @@ impl MirrorInputHandler {
 #[cfg(test)]
 mod tests {
     use super::MirrorInputHandler;
+    use crate::services::mirror::wgpu_window::session_control::{
+        MirrorWindowBackend, RemoteDisplayState, RemoteMirrorBridge,
+    };
+    use crate::services::mirror::window_ipc::WindowEvent;
 
     #[test]
     fn native_titlebar_anchors_tools_to_window_and_leaves_window_controls_to_appkit() {
@@ -371,6 +420,64 @@ mod tests {
                 assert!(!matches!(hit(x as f32, 15.0), 10..=12));
             }
         }
+    }
+
+    #[test]
+    fn committed_text_and_edit_keys_are_forwarded_without_losing_unicode() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let input = MirrorInputHandler::new(
+            "fixture",
+            MirrorWindowBackend::Remote(RemoteMirrorBridge::new(
+                RemoteDisplayState {
+                    aspect: None,
+                    audio_enabled: true,
+                    corner_radii_cfg: None,
+                    phone_locked: false,
+                    unlock_in_progress: false,
+                    focus_generation: 0,
+                },
+                tx,
+            )),
+        );
+
+        input.on_text_input("");
+        assert!(rx.try_recv().is_err());
+        input.on_text_input("中文🙂");
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(WindowEvent::TextInput {
+                text: "中文🙂".into(),
+            })
+        );
+        input.on_android_key(67, 0);
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(WindowEvent::AndroidKey {
+                code: 67,
+                meta_info: 0,
+            })
+        );
+        input.on_android_key(66, 0);
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(WindowEvent::AndroidKey {
+                code: 66,
+                meta_info: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn utf16_input_assembler_keeps_surrogate_pairs_and_recovers_from_invalid_sequences() {
+        let mut assembler = super::Utf16InputAssembler::default();
+        assert_eq!(assembler.push(0xD83D), None);
+        assert_eq!(assembler.push(0xDE42).as_deref(), Some("🙂"));
+        assert_eq!(assembler.push(0xD800), None);
+        assert_eq!(assembler.push(b'A' as u16).as_deref(), Some("\u{FFFD}A"));
+        assert_eq!(assembler.push(0xDC00).as_deref(), Some("\u{FFFD}"));
+        assembler.push(0xD800);
+        assembler.reset();
+        assert_eq!(assembler.push(b'B' as u16).as_deref(), Some("B"));
     }
 
     #[test]

@@ -1,13 +1,15 @@
 //! 窗口与投屏会话之间的协议控制适配器：屏幕属性、声音、逆向输入、IDR 和会话结束。
 
 use crate::services::mirror::protocol::{
-    FingerCoord, MirrorCastMessage, MirrorScreenDisplayConfig, MirrorScreenKey, ProtoCommand,
-    ProtoFinger, ScreenControl,
+    proto_keyboard, FingerCoord, KeyboardKeyEvent, MirrorCastMessage, MirrorScreenDisplayConfig,
+    MirrorScreenKey, ProtoCommand, ProtoFinger, ProtoKeyboard, ScreenControl,
 };
 
 use crate::host::lock_policy::LatchMutex;
 use crate::services::mirror::{
-    protocol::MirrorCastChannelService, session::CastSession, signaling::MiPlaySignalingService,
+    protocol::MirrorCastChannelService,
+    session::CastSession,
+    signaling::MiPlaySignalingService,
     window_ipc::{CornerRadiiSpec, WindowEvent},
 };
 use std::collections::HashMap;
@@ -278,9 +280,9 @@ impl MirrorSessionContext {
 
     /// 返回所属宿主实例的活跃窗口快照，按地址排序以保证快照顺序稳定。
     pub(crate) fn active_window_ips(&self) -> Vec<String> {
-        let mut ips: Vec<_> = self.active_window_ips.with(|windows| {
-            windows.keys().map(|(ip, _)| ip.clone()).collect()
-        });
+        let mut ips: Vec<_> = self
+            .active_window_ips
+            .with(|windows| windows.keys().map(|(ip, _)| ip.clone()).collect());
         ips.sort_unstable();
         ips.dedup();
         ips
@@ -355,6 +357,76 @@ mod window_registry_tests {
         let commands = service.drain_outbound_for(peer);
         assert_eq!(commands.len(), 2);
         assert!(commands.iter().all(|b|matches!(MirrorCastMessage::decode(b).unwrap(),MirrorCastMessage::Command(c) if c.screen_id==3)));
+        control.send_text_input("桌面输入🙂".into());
+        let text = service.drain_outbound_for(peer);
+        assert_eq!(text.len(), 1);
+        assert!(matches!(
+            MirrorCastMessage::decode(&text[0]).unwrap(),
+            MirrorCastMessage::Keyboard(ProtoKeyboard {
+                session_id: 103,
+                screen_id: 3,
+                is_android_key: false,
+                input_type: Some(proto_keyboard::InputType::Text(ref value)),
+            }) if value == "桌面输入🙂"
+        ));
+        control.send_android_key(67, 0);
+        let key = service.drain_outbound_for(peer);
+        assert_eq!(key.len(), 2);
+        assert!(matches!(
+            MirrorCastMessage::decode(&key[0]).unwrap(),
+            MirrorCastMessage::Keyboard(ProtoKeyboard {
+                session_id: 103,
+                screen_id: 3,
+                is_android_key: true,
+                input_type: Some(proto_keyboard::InputType::KeyEvent(KeyboardKeyEvent {
+                    code: 67,
+                    meta_info: 0,
+                    down: true,
+                })),
+            })
+        ));
+        assert!(matches!(
+            MirrorCastMessage::decode(&key[1]).unwrap(),
+            MirrorCastMessage::Keyboard(ProtoKeyboard {
+                session_id: 103,
+                screen_id: 3,
+                is_android_key: true,
+                input_type: Some(proto_keyboard::InputType::KeyEvent(KeyboardKeyEvent {
+                    code: 67,
+                    meta_info: 0,
+                    down: false,
+                })),
+            })
+        ));
+        control.send_android_key(66, 0);
+        let enter = service.drain_outbound_for(peer);
+        assert_eq!(enter.len(), 2);
+        assert!(matches!(
+            MirrorCastMessage::decode(&enter[0]).unwrap(),
+            MirrorCastMessage::Keyboard(ProtoKeyboard {
+                screen_id: 3,
+                is_android_key: true,
+                input_type: Some(proto_keyboard::InputType::KeyEvent(KeyboardKeyEvent {
+                    code: 66,
+                    down: true,
+                    ..
+                })),
+                ..
+            })
+        ));
+        assert!(matches!(
+            MirrorCastMessage::decode(&enter[1]).unwrap(),
+            MirrorCastMessage::Keyboard(ProtoKeyboard {
+                screen_id: 3,
+                is_android_key: true,
+                input_type: Some(proto_keyboard::InputType::KeyEvent(KeyboardKeyEvent {
+                    code: 66,
+                    down: false,
+                    ..
+                })),
+                ..
+            })
+        ));
         control.toggle_audio_routing();
         assert!(!query_mirror_audio_enabled(&app.clone().into(), ip));
         assert!(query_mirror_audio_enabled(&main.clone().into(), ip));
@@ -552,10 +624,7 @@ pub(super) fn query_mirror_unlock_in_progress(
 }
 
 /// 查询宿主下发给当前投屏窗口的焦点恢复代次（`0` 表示尚未请求恢复）。
-pub(super) fn query_mirror_focus_generation(
-    backend: &MirrorWindowBackend,
-    source_ip: &str,
-) -> u64 {
+pub(super) fn query_mirror_focus_generation(backend: &MirrorWindowBackend, source_ip: &str) -> u64 {
     let context = match backend {
         MirrorWindowBackend::InProcess(ctx) => ctx,
         MirrorWindowBackend::Remote(bridge) => {
@@ -721,11 +790,7 @@ impl MirrorWindowControl {
                 let (ew, eh) = cfg.effective_dimensions();
                 (ew.max(1), eh.max(1), cfg.screen_id)
             })
-            .unwrap_or((
-                1080,
-                2400,
-                context.screen().map_or(0, |key| key.screen_id),
-            ));
+            .unwrap_or((1080, 2400, context.screen().map_or(0, |key| key.screen_id)));
         let vw = video_rect[2];
         let vh = video_rect[3];
         if (vw > vh && w < h) || (vw < vh && w > h) {
@@ -794,6 +859,71 @@ impl MirrorWindowControl {
                             command_type: cmd_type,
                         }),
                     );
+                    let _ = host.flush_outbound();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn send_text_input(&self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        match &self.backend {
+            MirrorWindowBackend::Remote(bridge) => {
+                bridge.send_event(WindowEvent::TextInput { text });
+            }
+            MirrorWindowBackend::InProcess(context) => {
+                if let Some(host) = context.handles() {
+                    let screen = context.screen();
+                    let screen_id = screen.map_or_else(
+                        || self.phone_screen_geometry([0.0, 0.0, 720.0, 1600.0]).2,
+                        |key| key.screen_id,
+                    );
+                    self.send_input(
+                        &host.mirror_cast,
+                        MirrorCastMessage::Keyboard(ProtoKeyboard {
+                            session_id: screen.map_or(0, |key| key.session_id),
+                            screen_id,
+                            is_android_key: false,
+                            input_type: Some(proto_keyboard::InputType::Text(text)),
+                        }),
+                    );
+                    let _ = host.flush_outbound();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn send_android_key(&self, code: u32, meta_info: u32) {
+        match &self.backend {
+            MirrorWindowBackend::Remote(bridge) => {
+                bridge.send_event(WindowEvent::AndroidKey { code, meta_info });
+            }
+            MirrorWindowBackend::InProcess(context) => {
+                if let Some(host) = context.handles() {
+                    let screen = context.screen();
+                    let screen_id = screen.map_or_else(
+                        || self.phone_screen_geometry([0.0, 0.0, 720.0, 1600.0]).2,
+                        |key| key.screen_id,
+                    );
+                    for down in [true, false] {
+                        self.send_input(
+                            &host.mirror_cast,
+                            MirrorCastMessage::Keyboard(ProtoKeyboard {
+                                session_id: screen.map_or(0, |key| key.session_id),
+                                screen_id,
+                                is_android_key: true,
+                                input_type: Some(proto_keyboard::InputType::KeyEvent(
+                                    KeyboardKeyEvent {
+                                        code,
+                                        meta_info,
+                                        down,
+                                    },
+                                )),
+                            }),
+                        );
+                    }
                     let _ = host.flush_outbound();
                 }
             }
@@ -888,11 +1018,7 @@ impl MirrorWindowControl {
                 let (px, py, screen_id) = self.map_to_phone_coords(x, y, video_rect);
 
                 if let Some(host) = context.handles() {
-                    if action == 2
-                        && context
-                            .screen()
-                            .is_none_or(|k| k.signaling_lease.is_none())
-                    {
+                    if action == 2 && context.screen().is_none_or(|k| k.signaling_lease.is_none()) {
                         host.mirror_cast.queue_coalesced_finger_move_for(
                             &self.source_ip,
                             screen_id,
@@ -991,6 +1117,8 @@ pub(crate) fn dispatch_remote_window_event(control: &MirrorWindowControl, event:
             video_rect,
         } => control.send_scroll_swipe(x, y, scroll_up, video_rect),
         WindowEvent::AndroidCommand { cmd_type } => control.send_android_command(cmd_type),
+        WindowEvent::TextInput { text } => control.send_text_input(text),
+        WindowEvent::AndroidKey { code, meta_info } => control.send_android_key(code, meta_info),
         WindowEvent::RequestIdr => control.request_idr_keyframe(),
         WindowEvent::ToggleAudio => control.toggle_audio_routing(),
         WindowEvent::UnlockPhone => control.request_phone_unlock(),
@@ -1005,7 +1133,7 @@ pub(crate) fn dispatch_remote_window_event(control: &MirrorWindowControl, event:
 mod corner_radii_tests {
     use super::*;
     use crate::services::mirror::protocol::{
-        ProtoScreenConfigurationChanged, ScreenCornerRect, screen_config,
+        screen_config, ProtoScreenConfigurationChanged, ScreenCornerRect,
     };
 
     #[test]
@@ -1176,7 +1304,8 @@ mod corner_radii_tests {
         };
 
         let make_ctx = |screen_id: u32, port: u16| {
-            let key = MirrorScreenKey::new(peer, &mirror_cast.screen_config(peer, screen_id).unwrap());
+            let key =
+                MirrorScreenKey::new(peer, &mirror_cast.screen_config(peer, screen_id).unwrap());
             let ticket = cast.fixture_screen(key, port);
             base_ctx.for_media(Some(ticket))
         };
@@ -1309,7 +1438,8 @@ mod corner_radii_tests {
             signaling: Arc::downgrade(&signaling),
             ..Default::default()
         };
-        let sub_b_key = MirrorScreenKey::new(peer_b, &mirror_cast.screen_config(peer_b, 1).unwrap());
+        let sub_b_key =
+            MirrorScreenKey::new(peer_b, &mirror_cast.screen_config(peer_b, 1).unwrap());
         let sub_b_ctx = base_ctx.for_media(Some(cast.fixture_screen(sub_b_key, 7237)));
 
         let expected_fallback = (600.0_f32.min(1300.0) * 0.082).clamp(20.0, 74.0);
@@ -1329,7 +1459,7 @@ mod corner_radii_tests {
     #[test]
     fn phone_locked_state_syncs_in_snapshot_and_unlock_event_dispatches_callback() {
         use crate::services::mirror::protocol::{
-            MirrorCastMessage, ProtoValueChanged, proto_simple_event,
+            proto_simple_event, MirrorCastMessage, ProtoValueChanged,
         };
         let cast = Arc::new(CastSession::new());
         let mirror_cast = Arc::new(MirrorCastChannelService::new("FIXTURE_PC", "测试电脑"));
